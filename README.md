@@ -22,7 +22,11 @@ cores run Linux/PYNQ as the trusted host and loader. The WPU cores live in the P
 | `docs/toolchain.md` | Host toolchain: versions, sources, rebuild instructions |
 | `docs/research/prior-art.md` | Survey of native Wasm hardware and hardware-assisted Wasm isolation, with takeaways |
 | `docs/hardware/ultra96-v2.md` | Board bring-up notes: connections, JTAG, UART, PYNQ, how to load bitstreams |
-| `tools/board/` | `uart.py` (run commands on the board console), `jtag_scan.sh` (list the JTAG chain) |
+| `Makefile` | `make test-rtl`, `make hello` (Vivado batch build), `make hello-board` (load and check on the board) |
+| `rtl/shell/axi/` | Board-independent AXI shell RTL (M0: `axil_hello.sv`) |
+| `boards/ultra96v2/` | Ultra96-v2 wrappers and Vivado build scripts |
+| `tests/` | cocotb tests (`tests/rtl`) and shared helpers (`tests/common/axil.py`, an AXI-Lite master) |
+| `tools/board/` | `uart.py` (run commands on the board console), `jtag_scan.sh` (list the JTAG chain), `hello_pl.py` (M0 on-board check) |
 
 ## Status
 
@@ -30,7 +34,8 @@ cores run Linux/PYNQ as the trusted host and loader. The WPU cores live in the P
 - [x] Board reachable over JTAG and UART (PYNQ 3.0.1)
 - [x] USB-gadget Ethernet + SSH to the board (`ssh xilinx@192.168.3.1`)
 - [x] Prototype plan (`docs/prototype-plan.md`)
-- [ ] M0: toolchain install + "Hello PL" design: AXI-Lite register block loaded via a PYNQ Overlay
+- [x] M0: toolchain + "hello PL": AXI-Lite register block, cocotb/Verilator tests, scripted
+      Vivado build, loaded through a PYNQ Overlay and checked on the board (`make hello-board`)
 - [ ] Feature profile v0 and executable reference model (Python), with loader side tables
 - [ ] Single-context integer core RTL + cocotb/Verilator tests + spec-test subset
 - [ ] Protected memory descriptors, fuel, traps, host-call mailbox

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """M0 "hello PL" check. Runs ON THE BOARD, as root, in the PYNQ venv:
 
-    sudo bash -c 'source /etc/profile.d/pynq_venv.sh; python3 hello_pl.py hello.bit <build_id_hex>'
+    sudo bash -c 'source /etc/profile.d/pynq_venv.sh; source /etc/profile.d/xrt_setup.sh; python3 hello_pl.py hello.bit <build_id_hex>'
 
 Loads the overlay, then reads and writes every register of axil_hello through
 MMIO and compares with the expected values. Exit status 0 means all passed.

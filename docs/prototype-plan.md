@@ -226,7 +226,7 @@ isolation and density story holds up. Every Zynq-family board reuses
 
 | # | Milestone | Done when |
 |---|---|---|
-| **M0** | Infrastructure | Toolchain installed (`toolchain.md`: done except Yosys build in progress); repo skeleton; **"hello PL"** AXI-Lite register block built in Vivado, loaded through a PYNQ Overlay, read and written from Python on the board; scripted, repeatable build |
+| **M0** | Infrastructure | **Done 2026-12-11.** Toolchain installed (`toolchain.md`); repo skeleton; **"hello PL"** AXI-Lite register block built in Vivado, loaded through a PYNQ Overlay, read and written from Python on the board; scripted, repeatable build |
 | **M1** | Converter + reference model | Bit layouts and opcode map defined (D-013). Python converter parses, validates (cross-checked with `wasm-tools`) and emits images (full forms; PC → Wasm-offset map). The reference model executes images, emits the **commit log**, and matches **Wasmtime** (results + trap kinds) on the corpus and the selected spec tests |
 | **M2** | Core v0 in simulation | Single context (state banked for N), multi-cycle core; full-form decode; integer profile, calls, BRAM memory; all hardware safety checks and traps (D-009); halt/step/inspect; passes the M1 tests in Verilator + cocotb via `SimTransport`, with **lockstep commit-log comparison** against the model; random-image fuzzing shows no escapes |
 | **M3** | Core v0 on the board | Runs on Ultra96 at ≥100 MHz from Jupyter; LUT/BRAM/Fmax recorded; same tests pass on hardware; basic checkpoint + host-call log + **reverse step** from Python |

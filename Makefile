@@ -34,7 +34,7 @@ $(HELLO_OUT)/hello.bit: rtl/shell/axi/axil_hello.sv boards/ultra96v2/hello/hello
 hello-board: $(HELLO_OUT)/hello.bit
 	ssh $(BOARD) 'mkdir -p wpu/hello'
 	scp -q $(HELLO_OUT)/hello.bit $(HELLO_OUT)/hello.hwh tools/board/hello_pl.py $(BOARD):wpu/hello/
-	ssh $(BOARD) "cd wpu/hello && sudo bash -c 'source /etc/profile.d/pynq_venv.sh && python3 hello_pl.py hello.bit $$(cat $(HELLO_OUT)/build_id)'"
+	ssh $(BOARD) "cd wpu/hello && sudo bash -c 'source /etc/profile.d/pynq_venv.sh && source /etc/profile.d/xrt_setup.sh && python3 hello_pl.py hello.bit $$(cat $(HELLO_OUT)/build_id)'"
 
 clean:
 	rm -rf build

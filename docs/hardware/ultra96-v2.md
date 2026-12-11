@@ -124,3 +124,18 @@ carries over.
 ## Tools in this repo
 - `tools/board/uart.py`: send shell commands over the UART and print the output.
 - `tools/board/jtag_scan.sh`: list the JTAG chain and targets with xsdb.
+
+## M0 "hello PL" result (2026-12-11)
+- `make hello` builds `build/ultra96v2/hello/hello.{bit,hwh}` in about 10 minutes
+  (4 jobs): 907 LUTs, 1110 FFs (mostly the PS SmartConnect), WNS +6.27 ns at 100 MHz.
+- `make hello-board` copies it to `~/wpu/hello` on the board and runs
+  `tools/board/hello_pl.py`: ID/VERSION/BUILD correct, 10,000 SCRATCH round trips and
+  10,000 A+B sums correct, PL clock measured at 100.00 MHz with the cycle counter. PASS.
+- **PYNQ 3.0.1 (built for 2022.1) loads Vivado 2025.1 `.bit`/`.hwh` without problems.**
+- **PYNQ needs the XRT environment** as well as its venv, or `Overlay()` fails with
+  "No Devices Found": run as root with
+  `source /etc/profile.d/pynq_venv.sh && source /etc/profile.d/xrt_setup.sh`.
+  (A login shell gets both; `sudo bash -c` does not.)
+- Our block is at **0xA000_0000** (M_AXI_HPM0_FPD), 4 KiB. Overlay download takes 1.6 s.
+- An MMIO read from Python costs about **7 µs**, almost all of it Python. The host
+  driver must therefore move bulk data through shared DDR buffers, not register pokes.
