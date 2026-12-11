@@ -64,15 +64,15 @@ through the mailbox and the trusted host. Recording a run is therefore just
    linear memory** while servicing the call (for example file-read buffers), and
    `memory.grow` results.
 3. **Step back k instructions:** restore the last checkpoint before the target and
-   run forward, feeding the logged host results. Stop at retired count N − k,
-   using the fuel counter.
+   run forward, feeding the logged host results. Stop at retired count N − k
+   with the STOP register (D-040; M3 does this from Python: `wpu.device.Session`).
 
 ### 2.3 Hardware requirements
 
 | Need | Hardware |
 |---|---|
 | exact position in time | per-context **64-bit retired-instruction counter** |
-| stop at exactly instruction N | **fuel counter** |
+| stop at exactly instruction N | **STOP register**: halt when RETIRED reaches it (M3, D-040; fuel stays a tenant budget) |
 | save and restore snapshots | host read/write of all context state |
 | cheap snapshots of large memories | **dirty bit per linear-memory page**, set on store and cleared by the host. Snapshots copy only changed pages (needed once memory is in DDR, M5) |
 | determinism | **architecture rule (D-019):** an instruction's result depends only on the context's own state and host-call responses, never on timing, scheduling or other tenants |
@@ -109,8 +109,9 @@ more logic and on-chip memory. Add it only if replay turns out too slow.
 - **Lockstep / commit-log comparison (the most valuable one):** the RTL and the
   Python reference model both emit one log line per retired instruction (context,
   PC, opcode, result, SP, trap), and we compare them line by line. A bug shows up
-  at the exact instruction where they first disagree. Used in simulation, and on
-  the board if we stream the log out.
+  at the exact instruction where they first disagree. Used in simulation. On the
+  board (no log port), the core keeps a **commit signature**: a 64-bit hash of every
+  commit-log line (SIG register, D-039), which must equal the model's after each call.
   The model's format (M1, `python -m wpu run --trace`):
   `<retired> <pc hex> <MNEMONIC> sp=<sp> tos=<top of stack hex | -> [M[<addr>]/<size>=<value>]`,
   where the last field appears for stores. `ENTER` is not a separate line: it is
@@ -122,7 +123,7 @@ more logic and on-chip memory. Add it only if replay turns out too slow.
 |---|---|
 | **Now (design)** | reserve the `HALTED` state, the `BRK` opcode and the debug capability bit. Guarantee host access to all context state. Keep the PC → Wasm-offset map in the converter. Adopt the determinism rule. 64-bit retired counter; stop-at-count via fuel |
 | **M2–M3** | halt / step / inspect from Python; lockstep commit log. We need these to bring up the core |
-| **M3–M4** | basic checkpoint and host-call log; reverse step from Python |
+| **M3–M4** | basic checkpoint and host-call log; reverse step from Python (**done in M3**: `Session` in `sw/wpu/device.py`, `notebooks/wpu_m3.ipynb`) |
 | **M4** | hardware breakpoints/watchpoints; debug capability checks (part of the isolation story) |
 | **M5** | dirty-page bits (with DDR memory) |
 | **M5+** | GDB-remote stub, source-level debugging, reverse-step from GDB/LLDB |

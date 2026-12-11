@@ -7,9 +7,13 @@
 #   make fuzz          long differential fuzzing run (FUZZ_COUNT modules)
 #   make hello         M0: build the Ultra96-v2 "hello PL" bitstream (Vivado, batch)
 #   make hello-board   M0: copy it to the board, load it with PYNQ, check every register
+#   make wpu           M3: build the core v0 overlay for the Ultra96-v2 (Vivado, batch)
+#   make board-test    M3: copy the overlay and tests to the board and run them there
+#   make board-notebook M3: install the demo notebook in the board's Jupyter and execute it
 #   make clean         remove build/
 
 SHELL      := /bin/bash
+.SECONDEXPANSION:
 VIVADO_DIR ?= $(HOME)/Xilinx/2025.1/Vivado
 BOARD      ?= xilinx@192.168.3.1
 JOBS       ?= $(shell nproc)
@@ -21,10 +25,14 @@ GIT_DIRTY  := $(shell git status --porcelain -- rtl boards 2>/dev/null | head -c
 BUILD_ID   := $(if $(GIT_DIRTY),D,0)$(GIT_HASH)
 
 HELLO_OUT  := build/ultra96v2/hello
+WPU_OUT    := build/ultra96v2/wpu
+PL_MHZ     ?= 100
+WPU_RTL    := rtl/core/wpu_isa_pkg.sv rtl/core/wpu_ram.sv rtl/core/wpu_core.sv \
+              rtl/shell/axi/axil_wpu.sv boards/ultra96v2/wpu/wpu_top.v boards/ultra96v2/wpu/build.tcl
 
 FUZZ_COUNT ?= 2000
 
-.PHONY: test-rtl test-sw spec fuzz corpus mutate isa-doc hello hello-board clean
+.PHONY: test-rtl test-sw spec fuzz corpus mutate isa-doc hello hello-board wpu board-files board-test board-notebook clean
 
 test-rtl:
 	.venv/bin/pytest -q tests/rtl
@@ -64,6 +72,51 @@ hello-board: $(HELLO_OUT)/hello.bit
 	ssh $(BOARD) 'mkdir -p wpu/hello'
 	scp -q $(HELLO_OUT)/hello.bit $(HELLO_OUT)/hello.hwh tools/board/hello_pl.py $(BOARD):wpu/hello/
 	ssh $(BOARD) "cd wpu/hello && sudo bash -c 'source /etc/profile.d/pynq_venv.sh && source /etc/profile.d/xrt_setup.sh && python3 hello_pl.py hello.bit $$(cat $(HELLO_OUT)/build_id)'"
+
+wpu: $(WPU_OUT)/wpu.bit
+
+$(WPU_OUT)/wpu.bit: $(WPU_RTL)
+	@mkdir -p $(WPU_OUT)
+	set -o pipefail; source $(VIVADO_DIR)/settings64.sh && cd $(WPU_OUT) && \
+	  vivado -mode batch -nojournal -log vivado.log -source $(CURDIR)/boards/ultra96v2/wpu/build.tcl \
+	         -tclargs $(CURDIR)/$(WPU_OUT) $(BUILD_ID) $(JOBS) $(PL_MHZ) | grep -E 'WPU-BUILD|ERROR|CRITICAL'
+	@echo $(BUILD_ID) > $(WPU_OUT)/build_id
+
+BOARD_DIR  := build/board
+PROGS      := $(foreach p,fib crc32 sha256 sort,$(foreach o,O0 O2,$(BOARD_DIR)/programs/$(p).$(o).wasm))
+EVERY      ?= 1
+
+$(BOARD_DIR)/programs/%.wasm: tests/programs/$$(basename $$(*F)).c
+	@mkdir -p $(@D)
+	clang --target=wasm32 -mcpu=mvp -$(subst .,,$(suffix $*)) -nostdlib -Wl,--no-entry \
+	      -Wl,--export-memory -o $@ $<
+
+$(BOARD_DIR)/%_demo.wasm: tests/programs/%_demo.wat
+	@mkdir -p $(@D)
+	wasm-tools parse $< -o $@
+
+# Copy the overlay, the manager (sw/wpu), the corpus and the programs to the board
+board-files: $(WPU_OUT)/wpu.bit $(PROGS) $(BOARD_DIR)/debug_demo.wasm $(BOARD_DIR)/poke_demo.wasm
+	test -f build/corpus/m1.pkl || $(MAKE) corpus
+	ssh $(BOARD) 'mkdir -p wpu/m3/tests/common && touch wpu/m3/tests/__init__.py wpu/m3/tests/common/__init__.py'
+	rsync -a --exclude __pycache__ sw/wpu/ $(BOARD):wpu/m3/wpu/
+	rsync -a $(WPU_OUT)/wpu.bit $(WPU_OUT)/wpu.hwh tools/board/wpu_board.py build/corpus/m1.pkl \
+	      $(BOARD_DIR)/programs $(BOARD_DIR)/debug_demo.wasm $(BOARD_DIR)/poke_demo.wasm \
+	      $(BOARD):wpu/m3/
+	rsync -a tests/common/record.py $(BOARD):wpu/m3/tests/common/
+
+# Run the M3 checks on the board (EVERY=n: every n-th corpus record; BOARD_ARGS=--skip ...)
+board-test: board-files
+	ssh $(BOARD) "cd wpu/m3 && sudo bash -c 'source /etc/profile.d/pynq_venv.sh && source /etc/profile.d/xrt_setup.sh && python3 wpu_board.py wpu.bit $$(cat $(WPU_OUT)/build_id) --every $(EVERY) $(BOARD_ARGS)'" \
+	  | tee $(WPU_OUT)/board-test.log
+	scp -q $(BOARD):wpu/m3/board-results.json $(WPU_OUT)/
+
+# Install the demo notebook in the board's Jupyter (http://192.168.3.1:9090) and execute it
+board-notebook: board-files
+	ssh $(BOARD) 'mkdir -p jupyter_notebooks/wpu'
+	scp -q notebooks/wpu_m3.ipynb $(BOARD):jupyter_notebooks/wpu/
+	ssh $(BOARD) "cd jupyter_notebooks/wpu && sudo bash -c 'source /etc/profile.d/pynq_venv.sh && source /etc/profile.d/xrt_setup.sh && jupyter nbconvert --to notebook --execute --output wpu_m3.ipynb wpu_m3.ipynb'"
+	scp -q $(BOARD):jupyter_notebooks/wpu/wpu_m3.ipynb $(WPU_OUT)/wpu_m3.executed.ipynb
 
 clean:
 	rm -rf build

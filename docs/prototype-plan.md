@@ -231,7 +231,7 @@ isolation and density story holds up. Every Zynq-family board reuses
 | **M0** | Infrastructure | **Done 2026-12-11.** Toolchain installed (`toolchain.md`); repo skeleton; **"hello PL"** AXI-Lite register block built in Vivado, loaded through a PYNQ Overlay, read and written from Python on the board; scripted, repeatable build |
 | **M1** | Converter + reference model | **Done 2026-12-11** (`isa.md`; results in §5). Bit layouts and opcode map defined (D-013). Python converter parses, validates (cross-checked with `wasm-tools`) and emits images (full forms; PC → Wasm-offset map). The reference model executes images, emits the **commit log**, and matches **Wasmtime** (results + trap kinds) on the corpus and the selected spec tests |
 | **M2** | Core v0 in simulation | **Done 2026-12-11** (`core.md`; results in §5; context banking moved to M4, D-036). Single context (state banked for N), multi-cycle core; full-form decode; integer profile, calls, BRAM memory; all hardware safety checks and traps (D-009); halt/step/inspect; passes the M1 tests in Verilator + cocotb via `SimTransport`, with **lockstep commit-log comparison** against the model; random-image fuzzing shows no escapes |
-| **M3** | Core v0 on the board | Runs on Ultra96 at ≥100 MHz from Jupyter; LUT/BRAM/Fmax recorded; same tests pass on hardware; basic checkpoint + host-call log + **reverse step** from Python |
+| **M3** | Core v0 on the board | **Done 2026-12-11** (`core.md` §6; status below). Runs on Ultra96 at ≥100 MHz from Jupyter; LUT/BRAM/Fmax recorded; same tests pass on hardware; basic checkpoint + host-call log + **reverse step** from Python |
 | **M4** | **Isolation + multi-tenancy (the demo)** | N=4–8 contexts, round-robin; descriptors, fuel/preemption, capability-checked host calls, typed `call_indirect`; hardware breakpoints/watchpoints + debug capability; isolation test suite (each `evil_*` traps, neighbours bit-exact); **SymbiYosys proofs** of the memory-bounds and descriptor-protection properties; **demo notebook** |
 | **M5** | Performance + DDR | Linear memory in DDR over AXI HP (+ per-core cache, dirty-page bits, XMPU/SMMU fence); compact encodings + expander; top-of-stack caching, pipelining; measured instruction fusion; benchmarks against Wasm3, WAMR and Wasmtime on the A53 (compute-only *and* end-to-end); GDB-remote stub, source-level and reverse debugging |
 | **M6** | Port to board #2 | New shell; same tests pass; scaled-up contexts/cores and measurements |
@@ -250,6 +250,32 @@ with `wasm-tools json-from-wast`; wabt's `wast2json` could not parse 29 of them,
 including `call_indirect.wast`); and on about 6,000 random
 integer-only modules from `wasm-tools smith` (all agree). Fuzzing found two converter bugs the
 hand-written tests had missed; both are fixed and have regression tests.
+
+**M3 status (2026-12-11):** core v0 runs on the Ultra96-v2 behind an AXI4-Lite shell
+(`make wpu`, `make board-test`, `make board-notebook`):
+- **Resources** (xczu3eg, Vivado 2025.1): the WPU uses **7,674 LUTs (11 %), 2,223
+  flip-flops, 188 of 216 BRAM36, 10 DSPs**. **Timing met at 100 MHz with WNS +1.76 ns**
+  (Fmax ≈ 121 MHz); the critical path is decode → ALU → result (15 logic levels).
+  The 64-bit multiplier is pipelined (3 stages); one ALU instance serves all operators.
+- **Same tests on hardware:** the whole M1 corpus, replayed on the model (on the A53)
+  and the board call by call with the configuration clamped to the board's RAM sizes:
+  **1,315 contexts, 57,285 calls, 11,993,543 instructions, 0 differences** in outcomes,
+  **commit signatures** (a hash of the commit log, D-039), retired counts, globals,
+  memory size and all of linear memory. One context is skipped (its initial memory
+  is larger than 512 KiB) besides the 18 that fail instantiation in the manager.
+- **Known-answer programs** from C (fib, crc32, sha256, sort at -O0/-O2) equal Python's
+  zlib/hashlib; the core runs **~9–10 M Wasm instructions/s (10–12 cycles each)** at
+  100 MHz. The model on the A53 manages ~37 k/s.
+- **Debugging from Python** (`Session`): halt at entry, step, run to instruction N
+  (STOP register), checkpoints, **reverse step** and jumps by restoring a checkpoint
+  and re-executing with host calls answered from the log. On the board, all 218
+  instruction counts of a host-calling loop, forward, backward and 8 jumps, equal the
+  model's SP and commit signature; the host function runs once per call.
+- **Jupyter:** `notebooks/wpu_m3.ipynb` (fib, crc32, an out-of-bounds store trapping
+  `OOB_MEMORY` with the Wasm offset, a reverse-debugging session) executes on the board.
+- In simulation, the same manager code (`sw/wpu/device.py`) runs against the shell
+  through a cocotb AXI master (`tests/rtl/test_shell.py`), and the core lockstep now
+  also checks the commit signature on every corpus call.
 
 **M2 status (2026-12-11):** the core v0 RTL (`core.md`) runs in Verilator + cocotb
 and matches the model **in lockstep, line for line**:

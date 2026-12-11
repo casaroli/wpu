@@ -1,6 +1,7 @@
-"""SimTransport: drives rtl/core/wpu_core.sv in a cocotb simulation, acting as the manager.
+"""SimCore: drives rtl/core/wpu_core.sv's host port in a cocotb simulation (the manager).
 
-The same register protocol will run over AXI-Lite on the board (BoardTransport, M3).
+The board runs the same register protocol over AXI-Lite with wpu.device.Device;
+tests/rtl/test_shell.py runs that driver against the AXI-Lite shell in simulation.
 Also the lockstep replayer: a recorded model context (tests/common/record.py) runs on
 the reference model and on the RTL side by side; every retired instruction's commit-log
 line, every call outcome and the context state must match exactly.
@@ -9,59 +10,18 @@ line, every call outcome and the context state must match exactly.
 from __future__ import annotations
 
 import dataclasses
-from dataclasses import dataclass
 from pathlib import Path
 
 from cocotb.triggers import ClockCycles, FallingEdge, First, Timer
 
 from wpu import isa
 from wpu.image import I32, Image, Import
-from wpu.isa import Trap
-from wpu.model import HOST_RETURN, PAGE, Context, Halted, TrapError
+from wpu.model import HOST_RETURN, PAGE, Context, TrapError
 
-M32, M64 = (1 << 32) - 1, (1 << 64) - 1
-
-# regions and registers (rtl/core/wpu_core.sv)
-REG, CODE, STACK, CSTACK, GLOBALS, TABLE, MEM = (0x00 << 24, 0x01 << 24, 0x02 << 24,
-                                                 0x03 << 24, 0x04 << 24, 0x05 << 24, 0x08 << 24)
-R = dict(ID=0x000, VERSION=0x004, STATE=0x008, TRAP=0x00C, TRAP_PC=0x010, CMD=0x014,
-         CTRL=0x018, ENTRY=0x01C, PC=0x020, FP=0x024, NLOC=0x028, SP=0x02C, CSP=0x030,
-         RET_LO=0x034, RET_HI=0x038, FUEL_LO=0x03C, FUEL_HI=0x040, CODE_LEN=0x044,
-         STACK_LIM=0x048, CSTACK_LIM=0x04C, N_GLOBALS=0x050, TABLE_LEN=0x054, MEM=0x058,
-         CAP_LO=0x060, CAP_HI=0x064, HC_KIND=0x068, HC_IDX=0x06C, HC_NARGS=0x070,
-         HC_NRES=0x074, CODE_MAX=0x078, STACK_MAX=0x07C, CSTACK_MAX=0x080,
-         GLOBALS_MAX=0x084, TABLE_MAX=0x088, MEM_MAX=0x08C, CYC_LO=0x090, CYC_HI=0x094,
-         FILL_ADDR=0x098, FILL_LEN=0x09C)
-CMD_INVOKE, CMD_RESUME, CMD_HALT, CMD_FILL = 1, 2, 3, 4
-S_READY, S_RUNNING, S_DONE, S_TRAPPED, S_HOSTCALL, S_HALTED = range(6)
-
-
-class ReplayEnd(Exception):
-    """The recorded run stopped here (the original host function raised)."""
-
-
-class HostAbort(Exception):
-    """The host could not complete a host call (wrong result count, log exhausted)."""
-
-
-class Mismatch(AssertionError):
-    pass
-
-
-@dataclass(frozen=True)
-class Outcome:
-    kind: str                      # ok, trap, halted, aborted
-    values: tuple = ()
-    trap: int = 0
-    pc: int = 0
-    retired: int = 0
-
-    def __str__(self):
-        if self.kind == "ok":
-            return f"ok {[hex(v) for v in self.values]}"
-        if self.kind == "trap":
-            return f"trap {Trap(self.trap).name} pc={self.pc:#x} retired={self.retired}"
-        return f"{self.kind} pc={self.pc:#x}"
+from wpu.device import (CMD_FILL, CMD_INVOKE, CMD_HALT, CMD_RESUME, CODE, CSTACK,  # noqa: F401
+                        GLOBALS, M32, M64, MEM, REG, R, S_DONE, S_HALTED, S_HOSTCALL,
+                        S_READY, S_RUNNING, S_TRAPPED, STACK, TABLE, HostAbort, Mismatch,
+                        Outcome, ReplayEnd, ReplayStats, model_outcome, replay_hosts)
 
 
 class SimCore:
@@ -185,6 +145,8 @@ class SimCore:
         await self.set("FP", 0)
         await self.set("NLOC", 0)
         await self.set("CSP", 0)
+        await self.set("SIG_LO", 0)
+        await self.set("SIG_HI", 0)
         await self.set("CTRL", (int(fuel is not None) << 1) | int(step))
         if fuel is not None:
             await self.set("FUEL_LO", fuel & M32)
@@ -277,34 +239,6 @@ def compare_traces(model_lines: list[str], rtl_lines: list[str], what: str):
                        f"rtl {len(rtl_lines)}; next: {extra}")
 
 
-def replay_hosts(rec, keys):
-    """Host functions that return the recorded results, in order."""
-    events = iter([e for e in rec.host_log if e.kind == "call"])
-
-    def make(k):
-        def f(args):
-            e = next(events, None)
-            if e is None:
-                raise ReplayEnd()
-            if e.index != k or list(e.args) != list(args):
-                raise Mismatch(f"host call {k}{tuple(args)} but the log has "
-                               f"{e.index}{tuple(e.args)}")
-            return list(e.results)
-        return f
-    return {k: make(k) for k in keys}
-
-
-@dataclass
-class ReplayStats:
-    jobs: int = 0
-    calls: int = 0
-    retired: int = 0
-    skipped: dict = dataclasses.field(default_factory=dict)
-
-    def skip(self, why):
-        self.skipped[why] = self.skipped.get(why, 0) + 1
-
-
 def fits(rec, img: Image, caps: dict) -> str | None:
     if len(img.code) > caps["CODE_MAX"]:
         return "code too large for the RTL configuration"
@@ -319,17 +253,6 @@ def fits(rec, img: Image, caps: dict) -> str | None:
         if min(mx, rec.max_pages) * PAGE > caps["MEM_MAX"]:
             return "memory too large"
     return None
-
-
-def model_outcome(ctx: Context, fn) -> Outcome:
-    try:
-        return Outcome("ok", tuple(fn()))
-    except TrapError as t:
-        return Outcome("trap", trap=int(t.code), pc=t.pc & M32, retired=t.retired)
-    except Halted as h:
-        return Outcome("halted", pc=h.args[0])
-    except (ReplayEnd, RuntimeError):            # the host gave up (as SimCore.call does)
-        return Outcome("aborted")
 
 
 async def replay(sim: SimCore, rec, caps: dict, stats: ReplayStats, step: bool = False,
@@ -351,7 +274,7 @@ async def replay(sim: SimCore, rec, caps: dict, stats: ReplayStats, step: bool =
     try:
         ctx = Context(img0, imports=m_hosts, import_cap=rec.import_cap,
                       stack_slots=rec.stack_slots, call_depth=rec.call_depth,
-                      max_pages=rec.max_pages, trace=lines.append)
+                      max_pages=rec.max_pages, trace=lines.append, sign=True)
     except (TrapError, ValueError):
         stats.skip("instantiation fails in the manager")
         return
@@ -372,6 +295,7 @@ async def replay(sim: SimCore, rec, caps: dict, stats: ReplayStats, step: bool =
         before = ctx.retired
         lines.clear()
         ctx.fuel = c.fuel
+        ctx.signature = 0
         mo = model_outcome(ctx, lambda: ctx.call_index(c.wasm_index, c.args))
         budget = 400 * (ctx.retired - before + 10) + 4 * rec.stack_slots
         ro = await sim.call(entry, c.args, ft.params, ft.results, c.fuel, budget, step=step)
@@ -382,6 +306,9 @@ async def replay(sim: SimCore, rec, caps: dict, stats: ReplayStats, step: bool =
         stats.retired += ctx.retired - before
         if mo.kind == "aborted":
             return                                      # the host stopped this run
+        rsig = await sim.reg("SIG_LO") | await sim.reg("SIG_HI") << 32
+        if rsig != ctx.signature:
+            raise Mismatch(f"{what}: commit signature model {ctx.signature:#x}, rtl {rsig:#x}")
         rret = await sim.reg("RET_LO") | await sim.reg("RET_HI") << 32
         if rret != ctx.retired:
             raise Mismatch(f"{what}: retired model {ctx.retired}, rtl {rret}")

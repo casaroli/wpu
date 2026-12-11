@@ -1,7 +1,8 @@
 """cocotb tests for rtl/core/wpu_core.sv (M2: core v0 in simulation).
 
 Lockstep against the reference model (D-024): every retired instruction's commit-log
-line, every call outcome, the retired count, memory size and globals must match.
+line, every call outcome, the commit signature (M3), the retired count, memory size
+and globals must match.
 
     .venv/bin/pytest tests/rtl/test_core.py          # corpus + random images + debug
 Environment:
@@ -53,6 +54,10 @@ async def registers(dut):
     assert await sim.reg("MEM") == caps["MEM_MAX"]
     await sim.set("STATE", 1)                              # cannot force RUNNING
     assert await sim.reg("STATE") == S_READY
+    assert await sim.reg("VERSION") == 3
+    await sim.set("STATE", 5)                              # HALTED: allowed (checkpoints)
+    assert await sim.reg("STATE") == 5
+    await sim.set("STATE", S_READY)
 
 
 @cocotb.test()

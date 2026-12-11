@@ -48,6 +48,15 @@ Status values: **agreed**, **proposed** (awaiting agreement),
 | D-037 | 2026-12-11 | **Host port**: a 32-bit request/acknowledge bus (the AXI-Lite shell wraps it in M3), region-mapped (registers, code, stack, call stack, globals, table, linear memory). Memories are host-accessible only when the context is not running; limit registers are clamped to the physical RAM sizes; STATE can only be reset to READY. Commands INVOKE (host places args, call sequence returns to "host"), RESUME, HALT, FILL (zero memory). `HOSTCALL` and `memory.grow` stop the context in HOSTCALL with a kind/index/arg-count mailbox; the manager writes results to the stack and resumes | **proposed** | One protocol for simulation (`SimTransport`) and the board; every outside input arrives as a host-call response (D-019) |
 | D-038 | 2026-12-11 | **RTL verification**: (1) *corpus replay*: `WPU_RECORD` records every model context the M1 suite creates (image, configuration, calls, host-call log); cocotb replays each on the model and the RTL in lockstep, with host results from the log; (2) *random hostile images* straight into the core (not from the converter) in lockstep; (3) *"no escape" assertions* on every RAM port against the descriptor limits; (4) single-step and halt/inspect tests. The simulation top generates its clock inside Verilator (4× faster than a cocotb clock) | **proposed** | Reuses all M1 tests without porting them; replaying the host-call log is the record/replay design (D-020) applied to verification. The assertions are the properties M4 will prove formally |
 
+### Added while implementing M3 (2026-12-11)
+
+| ID | Date | Decision | Status | Why / notes |
+|---|---|---|---|---|
+| D-039 | 2026-12-11 | **Commit signature** (SIG register): the core folds every commit-log line (pc, opcode, sp, top of stack, store address/size/value) into a 64-bit hash; the model computes the same (`commit_sig`). The manager zeroes it before each call and compares after | **proposed** | Lockstep on the board without streaming a log out (D-024): equal signatures mean equal commit logs. Two adders and XORs per commit; checked against the model on every corpus call in simulation too |
+| D-040 | 2026-12-11 | **Run to instruction N with a STOP register** (halt when RETIRED reaches STOP) instead of the fuel counter; INVOKE with step or a stop at the current count halts at the entry; STATE writable to HALTED so a restored checkpoint resumes with RESUME. **Reverse stepping is done by the manager**: full snapshots (checkpoints) + host-call log + STOP | **proposed** | Refines D-020: fuel stays a tenant budget (a trap), not a debugger mechanism. Snapshots are whole-state copies for now; dirty-page bits come with DDR (M5) |
+| D-041 | 2026-12-11 | **Board manager in Python on the A53** (`sw/wpu/device.py`, synchronous, Python 3.10), over the AXI-Lite window with 32-bit element accesses. The same code runs against the simulated shell through cocotb `bridge`/`resume` | **proposed** | One driver for simulation and board, so the board path is tested before the hardware. Element accesses because bulk numpy copies can use wide or unaligned loads, which fault on device memory |
+| D-042 | 2026-12-11 | **Board test = the M1 corpus replayed on the model and the board, call by call**, with the recorded configuration **clamped to the board's RAM sizes on both sides** (the board has 16 K stack slots, 1 K frames, 512 KiB memory) | **proposed** | Contexts that rely on a larger configuration still run, model and hardware agree on the smaller one |
+
 ## Memory system and isolation (`prototype-plan.md` §2)
 
 | ID | Date | Decision | Status | Why / notes |
@@ -85,4 +94,4 @@ Status values: **agreed**, **proposed** (awaiting agreement),
 - XMPU/SMMU configuration for PL masters on Ultra96 under PYNQ (D-016).
 - Upstream LLDB/GDB support for Wasm targets and reverse execution (D-021, D-020).
 - Name: "WPU" is also used by Kim et al., ASP-DAC 2026. Fine internally; check before any public use.
-- Review the M1 proposals D-013 and D-031 to D-035, and the M2 proposals D-036 to D-038.
+- Review the M1 proposals D-013 and D-031 to D-035, the M2 proposals D-036 to D-038 and the M3 proposals D-039 to D-042.

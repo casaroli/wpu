@@ -1,4 +1,5 @@
-// wpu_core: WPU core v0 (M2). One context, multi-cycle, full-form instructions.
+// wpu_core: WPU core v0 (M2, board additions M3). One context, multi-cycle, full-form
+// instructions.
 //
 // Executes WPU images exactly like sw/wpu/model.py: same state, same checks in the
 // same order, same trap codes (docs/isa.md). Verified in lockstep against the model
@@ -17,6 +18,11 @@
 //   0x05_000000  indirect-call table   (64-bit entries {16'b0, type_id[15:0], entry_pc[31:0]})
 //   0x08_000000  linear memory         (bytes; 32-bit little-endian word access)
 // Memories are host-accessible only while the core is not RUNNING.
+//
+// M3 additions for the board, where there is no commit log: a commit signature (a hash
+// of every commit-log line, SIG), a stop at a retired-instruction count (STOP, CTRL bit
+// 2: run-to-instruction for reverse stepping) and STATE writable to HALTED (restoring a
+// checkpoint, then RESUME).
 
 `default_nettype none
 
@@ -28,7 +34,8 @@ module wpu_core
     parameter int CSTACK_AW  = 8,    // call-stack entries
     parameter int GLOBALS_AW = 6,
     parameter int TABLE_AW   = 10,
-    parameter int MEM_AW     = 20    // linear-memory bytes = 2**MEM_AW
+    parameter int MEM_AW     = 20,   // linear-memory bytes = 2**MEM_AW
+    parameter logic [31:0] BUILD_ID = 32'h0  // git hash of the build (BUILD register)
 ) (
     input  wire         clk,
     input  wire         rst_n,
@@ -64,7 +71,9 @@ module wpu_core
         R_HC_KIND = 12'h068, R_HC_IDX = 12'h06C, R_HC_NARGS = 12'h070, R_HC_NRES = 12'h074,
         R_CODE_MAX = 12'h078, R_STACK_MAX = 12'h07C, R_CSTACK_MAX = 12'h080,
         R_GLOBALS_MAX = 12'h084, R_TABLE_MAX = 12'h088, R_MEM_MAX = 12'h08C,
-        R_CYC_LO = 12'h090, R_CYC_HI = 12'h094, R_FILL_ADDR = 12'h098, R_FILL_LEN = 12'h09C;
+        R_CYC_LO = 12'h090, R_CYC_HI = 12'h094, R_FILL_ADDR = 12'h098, R_FILL_LEN = 12'h09C,
+        R_SIG_LO = 12'h0A0, R_SIG_HI = 12'h0A4, R_STOP_LO = 12'h0A8, R_STOP_HI = 12'h0AC,
+        R_BUILD = 12'h0B0;
     // INVOKE: call ENTRY with the arguments the host placed on the stack (sp/fp/nloc/csp
     //         set by the host). RESUME: continue after HALTED or a host call.
     // HALT: stop after the current instruction. FILL: zero FILL_LEN bytes of linear
@@ -79,7 +88,8 @@ module wpu_core
     logic [SW-1:0]   sp, fp, nloc;
     logic [CSW-1:0]  csp;
     logic [63:0]     retired, fuel, cycles;
-    logic            step_mode, fuel_en, halt_req;
+    logic            step_mode, fuel_en, stop_en, halt_req;
+    logic [63:0]     sig, stop_at;       // commit signature; stop when retired == stop_at
     logic [31:0]     fill_addr, fill_len;
     // descriptor (written by the trusted host/manager)
     logic [31:0]     code_len;
@@ -99,7 +109,7 @@ module wpu_core
         U_IDLE, U_F0, U_F1, U_F2, U_F3, U_F4, U_DISP, U_POP, U_POPW, U_EXEC,
         U_LG, U_LGW, U_GG, U_GGW, U_LS, U_GS, U_PUSH, U_RETIRE, U_COMMIT,
         U_MR, U_MRW, U_MW, U_DIV, U_BT1, U_BT2, U_BT3, U_MVR, U_MVW, U_MVDONE,
-        U_RETPOP, U_RETW, U_CI, U_CIW, U_CF0, U_CF1, U_CF2, U_CZ, U_CPUSH, U_HCR
+        U_RETPOP, U_RETW, U_CI, U_CIW, U_CF0, U_CF1, U_CF2, U_CZ, U_CPUSH, U_HCR, U_MUL
     } ustate_t;
     ustate_t us;
 
@@ -133,6 +143,9 @@ module wpu_core
     logic [35:0]   bt_ent;
     logic [3:0]    bt_k;
     logic [15:0]   bt_a;
+    // multiplier (pipelined: inputs, product, 2 more stages, so DSP48 cascades meet timing)
+    logic [63:0]   mul_a, mul_b, mul_s0, mul_s1, mul_s2;
+    logic [1:0]    mul_cnt;
     // divider
     logic [63:0]   dv_q, dv_r, dv_d;
     logic [6:0]    dv_cnt;
@@ -255,7 +268,7 @@ module wpu_core
             end
             5'd3:  r = a + b;
             5'd4:  r = a - b;
-            5'd5:  r = a * b;
+            // 5'd5 (mul): pipelined multiplier, see U_MUL
             5'd10: r = a & b;
             5'd11: r = a | b;
             5'd12: r = a ^ b;
@@ -270,6 +283,40 @@ module wpu_core
     endfunction
 
     wire is_div = (icls == CLS_ALU) && (iop[4:0] >= 5'd6) && (iop[4:0] <= 5'd9);
+    wire is_mul = (icls == CLS_ALU) && (iop[4:0] == 5'd5);
+    // one ALU: unary ops take the top of stack, binary ops (a = second popped, b = top)
+    wire        alu_unary = (icls == CLS_CONV) || (icls == CLS_ALU && iop[4:0] < 5'd3) ||
+                            (icls == CLS_CMP && iop[4:0] == 5'd0);
+    wire [63:0] alu_y = alu(icls, iop, alu_unary ? p0 : p1, alu_unary ? 64'd0 : p0);
+
+    always_ff @(posedge clk) begin
+        mul_a  <= p1;              // the low bits of a product depend only on the low bits
+        mul_b  <= p0;
+        mul_s0 <= mul_a * mul_b;
+        mul_s1 <= mul_s0;
+        mul_s2 <= mul_s1;
+    end
+
+    // Commit signature: folds one commit-log line into a 64-bit hash (sw/wpu/model.py
+    // commit_sig computes the same from the model's state).
+    function automatic logic [63:0] rotl64(input logic [63:0] v, input int n);
+        return (v << n) | (v >> (64 - n));
+    endfunction
+    function automatic logic [63:0] sig_next(
+            input logic [63:0] s, input logic [31:0] cpc, input logic [9:0] code,
+            input logic [15:0] csp_, input logic tos_v, input logic [63:0] tos,
+            input logic stv, input logic [32:0] stea, input logic [3:0] stsz,
+            input logic [63:0] stval);
+        logic [63:0] a, b, c, d, t;
+        a = {cpc, tos_v, stv, 4'd0, code, csp_};
+        b = tos_v ? tos : 64'd0;
+        c = stv ? {27'd0, stea, stsz} : 64'd0;
+        d = stv ? stval : 64'd0;
+        t = rotl64(s, 7) ^ a;
+        t = t + b;
+        t = rotl64(t, 17) ^ (c << 20);
+        return t + d;
+    endfunction
     wire [32:0] ea_i = ea + 33'(mi);              // address of the current byte
 
     // ------------------------------------------------------------ host port state
@@ -369,11 +416,11 @@ module wpu_core
     function automatic logic [31:0] reg_read(input logic [11:0] a);
         case (a)
             R_ID:          return 32'h5750_5531;          // "WPU1"
-            R_VERSION:     return 32'h0000_0002;          // M2
+            R_VERSION:     return 32'h0000_0003;          // M3
             R_STATE:       return {29'd0, state};
             R_TRAP:        return {27'd0, trap_code};
             R_TRAP_PC:     return trap_pc;
-            R_CTRL:        return {30'd0, fuel_en, step_mode};
+            R_CTRL:        return {29'd0, stop_en, fuel_en, step_mode};
             R_ENTRY:       return entry;
             R_PC:          return pc;
             R_FP:          return 32'(fp);
@@ -406,6 +453,11 @@ module wpu_core
             R_CYC_HI:      return cycles[63:32];
             R_FILL_ADDR:   return fill_addr;
             R_FILL_LEN:    return fill_len;
+            R_SIG_LO:      return sig[31:0];
+            R_SIG_HI:      return sig[63:32];
+            R_STOP_LO:     return stop_at[31:0];
+            R_STOP_HI:     return stop_at[63:32];
+            R_BUILD:       return BUILD_ID;
             default:       return 32'd0;
         endcase
     endfunction
@@ -452,7 +504,8 @@ module wpu_core
             pc <= '0; next_pc <= '0; entry <= '0;
             sp <= '0; fp <= '0; nloc <= '0; csp <= '0;
             retired <= '0; fuel <= '0; cycles <= '0;
-            step_mode <= 0; fuel_en <= 0; halt_req <= 0; fill_addr <= '0; fill_len <= '0;
+            step_mode <= 0; fuel_en <= 0; stop_en <= 0; halt_req <= 0;
+            fill_addr <= '0; fill_len <= '0; sig <= '0; stop_at <= '0;
             code_len <= '0; stack_limit <= '0; cstack_limit <= '0;
             n_globals <= '0; table_len <= '0; mem_bytes <= '0; import_cap <= '0;
             hc_kind <= 0; hc_idx <= '0; hc_nargs <= '0; hc_nres <= '0;
@@ -484,7 +537,8 @@ module wpu_core
                         end
                     end else if (h_we && !running) begin
                         case (h_addr[11:0])
-                            R_CTRL:       begin step_mode <= h_wdata[0]; fuel_en <= h_wdata[1]; end
+                            R_CTRL:       begin step_mode <= h_wdata[0]; fuel_en <= h_wdata[1];
+                                                stop_en <= h_wdata[2]; end
                             R_ENTRY:      entry <= h_wdata;
                             R_PC:         pc <= h_wdata;
                             R_FP:         fp <= SW'(h_wdata);
@@ -505,7 +559,13 @@ module wpu_core
                             R_FILL_LEN:   fill_len <= {h_wdata[31:2], 2'b00};
                             R_CAP_LO:     import_cap[31:0] <= h_wdata;
                             R_CAP_HI:     import_cap[63:32] <= h_wdata;
-                            R_STATE:      if (h_wdata[2:0] == S_READY) state <= S_READY;
+                            R_SIG_LO:     sig[31:0] <= h_wdata;
+                            R_SIG_HI:     sig[63:32] <= h_wdata;
+                            R_STOP_LO:    stop_at[31:0] <= h_wdata;
+                            R_STOP_HI:    stop_at[63:32] <= h_wdata;
+                            // READY, or HALTED to continue at PC with RESUME (checkpoints)
+                            R_STATE:      if (h_wdata[2:0] == S_READY || h_wdata[2:0] == S_HALTED)
+                                              state <= h_wdata[2:0];
                             default: ;
                         endcase
                     end
@@ -646,7 +706,10 @@ module wpu_core
                     U_EXEC: begin
                         case (icls)
                             CLS_ALU, CLS_CMP, CLS_CONV: begin
-                                if (is_div) begin
+                                if (is_mul) begin
+                                    mul_cnt <= 2'd3;
+                                    us      <= U_MUL;
+                                end else if (is_div) begin
                                     // a = p1 (second popped), b = p0 (top)
                                     logic [63:0] a, b, mask;
                                     logic w, sgn;
@@ -675,9 +738,7 @@ module wpu_core
                                         us      <= U_DIV;
                                     end
                                 end else begin
-                                    result <= (icls == CLS_CONV) ? alu(icls, iop, p0, 64'd0)
-                                            : ((icls == CLS_ALU && iop[4:0] < 3) || (icls == CLS_CMP && iop[4:0] == 0))
-                                              ? alu(icls, iop, p0, 64'd0) : alu(icls, iop, p1, p0);
+                                    result <= alu_y;
                                     us <= U_PUSH;
                                 end
                             end
@@ -803,6 +864,14 @@ module wpu_core
                         end else mi <= mi + 1'b1;
                     end
 
+                    U_MUL: begin
+                        if (mul_cnt != 0) mul_cnt <= mul_cnt - 1'b1;
+                        else begin
+                            result <= iop[5] ? mul_s2 : {32'd0, mul_s2[31:0]};
+                            us <= U_PUSH;
+                        end
+                    end
+
                     // ---------------------------------------- divider (restoring)
                     U_DIV: begin
                         if (dv_cnt != 0) begin
@@ -900,8 +969,13 @@ module wpu_core
                         nloc    <= SW'(c_nparams) + SW'(c_nlocals);
                         next_pc <= c_target + 32'd8;
                         if (c_invoke) begin
+                            // INVOKE: the frame is set up, nothing has retired. With step
+                            // (or a stop at the current count) halt at the entry.
                             pc <= c_target + 32'd8;
-                            us <= U_F0;
+                            if (step_mode || (stop_en && retired == stop_at)) begin
+                                state <= S_HALTED; us <= U_IDLE;
+                            end else
+                                us <= U_F0;
                         end else
                             us <= U_RETIRE;
                     end
@@ -926,10 +1000,13 @@ module wpu_core
 `ifdef WPU_TRACE
                         trace_line();
 `endif
+                        sig <= sig_next(sig, pc, opc, 16'(sp),
+                                        {{(34-SW){1'b0}}, sp} > frame_base, stk_rdata,
+                                        st_valid, st_ea, st_size, st_val);
                         pc <= next_pc;
                         if (r_done) begin
                             state <= S_DONE; us <= U_IDLE;
-                        end else if (step_mode || halt_req) begin
+                        end else if (step_mode || halt_req || (stop_en && retired == stop_at)) begin
                             state <= S_HALTED; us <= U_IDLE; halt_req <= 0;
                         end else
                             us <= U_F0;

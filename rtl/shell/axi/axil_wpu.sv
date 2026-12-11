@@ -1,0 +1,118 @@
+// axil_wpu: the WPU core behind an AXI4-Lite slave port (M3 board shell).
+//
+// Bridges AXI4-Lite to the core's request/acknowledge host port. The AXI byte address
+// is the host-port address: the 256 MiB window holds the core's regions at
+// 0x00_00000 (registers), 0x01_000000 (code) ... 0x08_000000 (linear memory); see
+// rtl/core/wpu_core.sv and docs/core.md.
+//
+// 32-bit accesses only: a write whose WSTRB is not 4'hF is acknowledged and dropped
+// (the core has no byte enables on its host port). Never SLVERR: a bus error on the
+// PS side can be fatal. One transaction at a time; a pending write goes first.
+// A FILL command holds its write response until the fill completes.
+
+`default_nettype none
+
+module axil_wpu #(
+    parameter int ADDR_W     = 28,
+    parameter int CODE_AW    = 16,
+    parameter int STACK_AW   = 14,
+    parameter int CSTACK_AW  = 10,
+    parameter int GLOBALS_AW = 10,
+    parameter int TABLE_AW   = 12,
+    parameter int MEM_AW     = 19,
+    parameter logic [31:0] BUILD_ID = 32'h0
+) (
+    input  wire               clk,
+    input  wire               rst_n,
+
+    input  wire [ADDR_W-1:0]  s_axil_awaddr,
+    input  wire               s_axil_awvalid,
+    output logic              s_axil_awready,
+    input  wire [31:0]        s_axil_wdata,
+    input  wire [3:0]         s_axil_wstrb,
+    input  wire               s_axil_wvalid,
+    output logic              s_axil_wready,
+    output logic [1:0]        s_axil_bresp,
+    output logic              s_axil_bvalid,
+    input  wire               s_axil_bready,
+
+    input  wire [ADDR_W-1:0]  s_axil_araddr,
+    input  wire               s_axil_arvalid,
+    output logic              s_axil_arready,
+    output logic [31:0]       s_axil_rdata,
+    output logic [1:0]        s_axil_rresp,
+    output logic              s_axil_rvalid,
+    input  wire               s_axil_rready,
+
+    output logic              o_running
+);
+    // ---------------------------------------------------------------- core
+    logic        h_valid, h_we, h_ready;
+    logic [31:0] h_addr, h_wdata, h_rdata;
+
+    wpu_core #(.CODE_AW(CODE_AW), .STACK_AW(STACK_AW), .CSTACK_AW(CSTACK_AW),
+               .GLOBALS_AW(GLOBALS_AW), .TABLE_AW(TABLE_AW), .MEM_AW(MEM_AW),
+               .BUILD_ID(BUILD_ID)) u_core (
+        .clk, .rst_n, .h_valid, .h_we, .h_addr, .h_wdata, .h_ready, .h_rdata, .o_running);
+
+    // ---------------------------------------------------------------- AXI side
+    logic              aw_have, w_have, ar_have;
+    logic [ADDR_W-1:0] aw_addr, ar_addr;
+    logic [31:0]       w_data;
+    logic [3:0]        w_strb;
+    logic              busy, busy_we;
+
+    assign s_axil_awready = !aw_have;
+    assign s_axil_wready  = !w_have;
+    assign s_axil_arready = !ar_have;
+    assign s_axil_bresp   = 2'b00;
+    assign s_axil_rresp   = 2'b00;
+
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            aw_have <= 0; w_have <= 0; ar_have <= 0;
+            busy <= 0; busy_we <= 0;
+            h_valid <= 0; h_we <= 0; h_addr <= '0; h_wdata <= '0;
+            s_axil_bvalid <= 0; s_axil_rvalid <= 0; s_axil_rdata <= '0;
+        end else begin
+            if (s_axil_awvalid && s_axil_awready) begin aw_have <= 1; aw_addr <= s_axil_awaddr; end
+            if (s_axil_wvalid && s_axil_wready) begin
+                w_have <= 1; w_data <= s_axil_wdata; w_strb <= s_axil_wstrb;
+            end
+            if (s_axil_arvalid && s_axil_arready) begin ar_have <= 1; ar_addr <= s_axil_araddr; end
+            if (s_axil_bvalid && s_axil_bready) s_axil_bvalid <= 0;
+            if (s_axil_rvalid && s_axil_rready) s_axil_rvalid <= 0;
+
+            if (busy) begin
+                // h_valid is held until h_ready, then dropped in the same edge
+                if (h_ready) begin
+                    h_valid <= 0;
+                    busy    <= 0;
+                    if (busy_we) begin
+                        s_axil_bvalid <= 1;
+                        aw_have <= 0; w_have <= 0;
+                    end else begin
+                        s_axil_rvalid <= 1;
+                        s_axil_rdata  <= h_rdata;
+                        ar_have <= 0;
+                    end
+                end
+            end else if (aw_have && w_have && !s_axil_bvalid) begin
+                if (w_strb == 4'hF) begin
+                    busy <= 1; busy_we <= 1;
+                    h_valid <= 1; h_we <= 1;
+                    h_addr  <= 32'(aw_addr); h_wdata <= w_data;
+                end else begin                    // partial write: acknowledge, drop
+                    s_axil_bvalid <= 1;
+                    aw_have <= 0; w_have <= 0;
+                end
+            end else if (ar_have && !s_axil_rvalid) begin
+                busy <= 1; busy_we <= 0;
+                h_valid <= 1; h_we <= 0;
+                h_addr  <= 32'(ar_addr);
+            end
+        end
+    end
+endmodule
+
+`default_nettype wire

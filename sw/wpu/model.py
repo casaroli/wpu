@@ -61,6 +61,26 @@ def _sx(v: int, bits: int) -> int:
     return v - (1 << bits) if v >> (bits - 1) else v
 
 
+def _rotl64(v: int, n: int) -> int:
+    return ((v << n) | (v >> (64 - n))) & M64
+
+
+def commit_sig(sig: int, pc: int, code: int, sp: int, tos: int | None,
+               store: tuple[int, int, int] | None) -> int:
+    """Fold one commit-log line into the 64-bit commit signature (debugging.md).
+
+    Bit-exact with sig_next in rtl/core/wpu_core.sv: the board has no commit log, but
+    equal signatures after a call mean equal commit logs (up to hash collisions)."""
+    a = ((pc & M32) << 32 | (tos is not None) << 31 | (store is not None) << 30
+         | code << 16 | (sp & 0xFFFF))
+    t = (_rotl64(sig, 7) ^ a) + (tos or 0)
+    if store:
+        ea, size, val = store
+        t = _rotl64(t & M64, 17) ^ (((ea << 4 | size) << 20) & M64)
+        return (t + val) & M64
+    return _rotl64(t & M64, 17)
+
+
 @dataclass
 class Context:
     image: Image
@@ -71,6 +91,7 @@ class Context:
     max_pages: int = DEFAULT_MAX_PAGES
     fuel: int | None = None
     trace: Callable[[str], None] | None = None
+    sign: bool = False                 # keep `signature` (commit_sig over every commit)
 
     def __post_init__(self):
         img = self.image
@@ -212,18 +233,24 @@ class Context:
             self.retired += 1
             if self.fuel is not None:
                 self.fuel -= 1
-            if self.trace:
-                self._trace_line(pc, insn)
+            if self.trace or self.sign:
+                self._commit(pc, insn)
             if done:
                 return
 
-    def _trace_line(self, pc: int, insn: isa.Insn):
-        tos = f"{self.stack[self.sp - 1]:x}" if self.sp > self.fp + self.nloc else "-"
-        self.trace(f"{self.retired} {pc:06x} {insn.info.name} sp={self.sp} tos={tos}"
-                   + (f" {self._last_store}" if self._last_store else ""))
+    def _commit(self, pc: int, insn: isa.Insn):
+        tos = self.stack[self.sp - 1] if self.sp > self.fp + self.nloc else None
+        st = self._last_store
+        if self.sign:
+            self.signature = commit_sig(self.signature, pc, insn.info.code, self.sp, tos, st)
+        if self.trace:
+            self.trace(f"{self.retired} {pc:06x} {insn.info.name} sp={self.sp} "
+                       f"tos={'-' if tos is None else f'{tos:x}'}"
+                       + (f" M[{st[0]:x}]/{st[1]}={st[2]:x}" if st else ""))
         self._last_store = None
 
-    _last_store: str | None = None
+    _last_store: tuple[int, int, int] | None = None     # (ea, size, value) of a store
+    signature: int = 0
 
     def _exec(self, i: isa.Insn, pc: int) -> bool:
         info = i.info
@@ -296,8 +323,8 @@ class Context:
             v = self._pop()
             ea = self._mem_ea(self._pop(), i.b, size)
             self.mem[ea:ea + size] = (v & ((1 << 8 * size) - 1)).to_bytes(size, "little")
-            if self.trace:
-                self._last_store = f"M[{ea:x}]/{size}={v & ((1 << 8 * size) - 1):x}"
+            if self.trace or self.sign:
+                self._last_store = (ea, size, v & ((1 << 8 * size) - 1))
         elif cls == isa.Cls.CONV:
             v = self._pop()
             r = (v & M32,                       # i32.wrap_i64
