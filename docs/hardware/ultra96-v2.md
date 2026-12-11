@@ -1,0 +1,70 @@
+# Ultra96-v2 bring-up notes
+
+First connected 2026-12-11.
+
+## Board
+- Avnet Ultra96-v2, Zynq UltraScale+ **xczu3eg-sbva484-1-i**: 4× Cortex-A53,
+  2× Cortex-R5F, Mali-400 GPU and PL fabric. 2 GB LPDDR4.
+- PL resources: 70,560 LUTs, 141,120 FFs, 216 BRAM36, 360 DSP, no URAM.
+- Vivado board part: `avnet-tria:ultra96v2:part0:1.3` (installed with Vivado 2025.1).
+
+## Host toolchain
+- Vivado / Vitis 2025.1 at `~/Xilinx/2025.1`. Run
+  `source ~/Xilinx/2025.1/Vivado/settings64.sh`.
+- FTDI/Digilent udev rules are installed (`/etc/udev/rules.d/52-xilinx-*.rules`).
+- The user is in `dialout`, and pyserial 3.5 is available.
+
+## Connections
+
+| Link | Host device | Notes |
+|---|---|---|
+| JTAG | FT2232H interface 0 (`/dev/ttyUSB0` until hw_server claims it) | Avnet USB-to-JTAG/UART Pod V1, serial `1234-oj1` |
+| UART console | `/dev/ttyUSB1`, 115200 8N1 | `/dev/serial/by-id/usb-Xilinx_JTAG+Serial_1234-oj1-if01-port0` |
+| USB gadget Ethernet | not yet working | The board configures `usb0` = 192.168.3.1/24. It needs the board's **micro-USB 3.0 device port** cabled to the host with a data cable. |
+| Wi-Fi | `wlan0` on the board | Not configured (down) |
+
+### USB gadget troubleshooting (2026-12-11)
+- Host: the Genesys hub (USB 2 side `1-1`, USB 3 side `4-1`) shows only the JTAG
+  pod on `1-1` port 2. Every other port is `not attached`.
+- Board: `/sys/class/udc/fe200000.usb/state` = `not attached`, meaning no VBUS from
+  a host. The gadget `g` is bound to the UDC with functions `rndis.usb0`,
+  `acm.usb0` and `mass_storage.ms0`.
+- The host has `rndis_host` and `cdc_ether`, so drivers are not the problem.
+- Conclusion: a physical link problem (cable, port or seating). Once it enumerates,
+  expect an RNDIS network device plus a `/dev/ttyACM*` and a mass-storage device
+  on the host.
+
+JTAG scan (`tools/board/jtag_scan.sh`):
+```
+1  Avnet USB-to-JTAG/UART Pod V1 1234-oj1A
+   2  xczu3 (idcode 14710093 irlen 12 fpga)
+   3  arm_dap (idcode 5ba00477 irlen 4)
+```
+and the targets PS TAP / PMU / PL.
+
+## Software on the SD card
+- **PYNQ 3.0.1** ("PynqLinux 3.0 Belfast"), kernel `5.15.19-xilinx-v2022.1`, aarch64.
+- Auto-logged-in shell on the UART as `xilinx` (default password `xilinx`).
+- Root on `/dev/mmcblk0p2`, 59 GB (48 GB free). About 1.7 GB RAM available.
+- USB gadget configfs `g` on UDC `fe200000.usb`.
+
+## Ways to load our hardware
+1. **PYNQ Overlay (preferred for iteration).** Build the Vivado block design (Zynq
+   MPSoC + our IP), then copy `design.bit` and `design.hwh` (same basename) to the
+   board and run:
+   ```python
+   from pynq import Overlay
+   ol = Overlay("/home/xilinx/wpu/wpu.bit")
+   ol.wpu_0.write(0x0, 1)   # AXI-Lite registers
+   ```
+   No PetaLinux rebuild is needed. Use `pynq.allocate` for DMA-able buffers shared
+   with the PL.
+2. **JTAG** from Vivado Hardware Manager or xsdb (`fpga -file x.bit`). This works
+   even with Linux running, but PYNQ won't know the PL changed. Good for ILA
+   debugging.
+3. Later: a bare-metal or R5 trusted manager via Vitis if we want a smaller trusted
+   computing base than Linux.
+
+## Tools in this repo
+- `tools/board/uart.py`: send shell commands over the UART and print the output.
+- `tools/board/jtag_scan.sh`: list the JTAG chain and targets with xsdb.

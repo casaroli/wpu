@@ -1,0 +1,37 @@
+# WPU: WebAssembly Processing Unit (prototype)
+
+Research prototype of a processor that **executes WebAssembly natively in FPGA
+fabric** and **isolates mutually untrusted Wasm modules in hardware**: per-context
+protected descriptors, bounds-checked linear memory, fuel/preemption, and
+host calls checked against an allowed-imports list.
+
+The development platform is the **Avnet Ultra96-v2** (Zynq UltraScale+ ZU3EG). The A53
+cores run Linux/PYNQ as the trusted host and loader. The WPU cores live in the PL.
+
+> Naming note: "WPU" is also used by Kim et al., ASP-DAC 2026, for a single-tenant
+> pipelined Wasm core. See `docs/research/prior-art.md`.
+
+## Repository layout
+
+| Path | Contents |
+|---|---|
+| `docs/research/prior-art.md` | Survey of native Wasm hardware and hardware-assisted Wasm isolation, with takeaways |
+| `docs/hardware/ultra96-v2.md` | Board bring-up notes: connections, JTAG, UART, PYNQ, how to load bitstreams |
+| `tools/board/` | `uart.py` (run commands on the board console), `jtag_scan.sh` (list the JTAG chain) |
+
+## Status
+
+- [x] Prior-art survey
+- [x] Board reachable over JTAG and UART (PYNQ 3.0.1)
+- [ ] USB-gadget Ethernet / SSH to the board (cable not enumerating yet)
+- [ ] "Hello PL" design: AXI-Lite register block loaded via a PYNQ Overlay
+- [ ] Feature profile v0 and executable reference model (Python), with loader side tables
+- [ ] Single-context integer core RTL + cocotb/Verilator tests + spec-test subset
+- [ ] Protected memory descriptors, fuel, traps, host-call mailbox
+- [ ] Multiple hardware contexts (barrel scheduling), isolation tests
+- [ ] Benchmarks vs Wasm3 / WAMR / Wasmtime on the Ultra96's own A53 cores
+
+## Toolchain
+
+Vivado/Vitis 2025.1 (`source ~/Xilinx/2025.1/Vivado/settings64.sh`), board part
+`avnet-tria:ultra96v2:part0:1.3`.

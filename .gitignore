@@ -1,0 +1,31 @@
+# Vivado / Vitis outputs
+*.jou
+*.log
+*.str
+.Xil/
+*.cache/
+*.hw/
+*.runs/
+*.sim/
+*.ip_user_files/
+*.gen/
+*.srcs/sources_1/bd/*/ip/
+*.srcs/sources_1/bd/*/ipshared/
+vivado_pid*.zip
+webtalk*
+xsim.dir/
+.hbs/
+# Simulation
+obj_dir/
+*.vcd
+*.fst
+*.wdb
+# Python
+__pycache__/
+*.pyc
+.venv/
+# Editors / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
