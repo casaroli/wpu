@@ -38,7 +38,15 @@ First connected 2026-12-11.
   (USB5744; USB2 half `0424:2744` plus hub controller `0424:2740`) was "disabled
   by hub (EMI?)" and disconnected. Its USB3 half (`0424:5744`) is still there.
   This only affects the board's USB-A ports; a reboot restores it.
-- Conclusion: a physical link problem (cable, port or seating). Once it enumerates,
+- Deeper check (same day): the board's dwc3 debugfs shows `mode: device`,
+  `link_state: Disconnected`. Unbinding and rebinding the gadget
+  (`echo '' > g/UDC; echo fe200000.usb > g/UDC`) works but changes nothing. It
+  logs a harmless `dwc3_stop_active_transfer` WARN (a -ETIMEDOUT on teardown, with
+  no link up).
+- The host's kernel journal, going back to 2025-08 (36 boots), has **never**
+  logged the gadget (vendor 0x03fd), so this Linux install has never enumerated it.
+- Conclusion: the board-side configuration is correct and the controller has no
+  electrical link. This is a physical link problem (cable, port or seating). Once it enumerates,
   expect an RNDIS network device plus a `/dev/ttyACM*` and a mass-storage device
   on the host.
 
