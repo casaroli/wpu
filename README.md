@@ -41,7 +41,7 @@ cores run Linux/PYNQ as the trusted host and loader. The WPU cores live in the P
 - [x] M0: toolchain + "hello PL": AXI-Lite register block, cocotb/Verilator tests, scripted
       Vivado build, loaded through a PYNQ Overlay and checked on the board (`make hello-board`)
 - [x] M1: ISA defined (`docs/isa.md`); converter, image format and reference model in Python;
-      agrees with Wasmtime on every operator, the demo C programs, 3,751 official spec
+      agrees with Wasmtime on every operator, the demo C programs, 4,317 official spec
       assertions (0 failures) and thousands of random modules (`make test-sw`, `make fuzz`)
 - [ ] Single-context integer core RTL + cocotb/Verilator tests + spec-test subset
 - [ ] Protected memory descriptors, fuel, traps, host-call mailbox

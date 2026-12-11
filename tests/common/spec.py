@@ -32,6 +32,12 @@ TRAP_TEXT = {
 INT_TYPES = {"i32", "i64"}
 
 
+def _bits(v: dict) -> int:
+    """A spec value as its unsigned bit pattern (wasm-tools writes signed decimals,
+    wast2json unsigned ones)."""
+    return int(v["value"]) & ((1 << 32) - 1 if v["type"] == "i32" else (1 << 64) - 1)
+
+
 @dataclass
 class Result:
     passed: int = 0
@@ -101,6 +107,14 @@ def run_file(json_path: Path) -> Result:
             if "name" in cmd:
                 named[cmd["name"]] = current
             continue
+        if t == "module_definition":
+            continue                    # defines a module without instantiating it
+        if t == "module_instance":
+            current = "module instances (instantiating a definition)"
+            if cmd.get("instance"):
+                named[cmd["instance"]] = current
+            poison()
+            continue
         if t == "register":
             inst = named.get(cmd.get("name")) if cmd.get("name") else current
             if isinstance(inst, Context):
@@ -166,10 +180,17 @@ def run_file(json_path: Path) -> Result:
             except KeyError:
                 res.fail(line, f"export {act['field']!r} not found")
                 continue
-            if ex.kind == 0 and ex.index in ctx.image.tainted:
-                res.skip("function uses unsupported features")
+        try:
+            if act["type"] == "get":
+                e = ctx.image.export(act["field"])
+                got = [ctx.globals[e.index]]
+            else:
+                got = ctx.invoke(act["field"], [_bits(a) for a in args])
+        except TrapError as te:
+            if te.pc in ctx.image.stub_pcs:
+                # Reached a function with unsupported features: no verdict possible.
+                res.skip("reached a function with unsupported features")
                 if ctx.scan is None or ctx.scan.may_write_state(ex.index):
-                    # The skipped call may have changed state later assertions read.
                     stale = "state depends on a skipped call"
                     for k, v in named.items():
                         if v is ctx:
@@ -177,13 +198,6 @@ def run_file(json_path: Path) -> Result:
                     if current is ctx:
                         current = stale
                 continue
-        try:
-            if act["type"] == "get":
-                e = ctx.image.export(act["field"])
-                got = [ctx.globals[e.index]]
-            else:
-                got = ctx.invoke(act["field"], [int(a["value"]) for a in args])
-        except TrapError as te:
             if t == "assert_trap" and _trap_matches(cmd["text"], te.code):
                 res.passed += 1
             elif t == "assert_exhaustion" and te.code in (Trap.STACK_OVERFLOW, Trap.CALL_DEPTH):
@@ -196,7 +210,7 @@ def run_file(json_path: Path) -> Result:
             res.fail(line, f"export {act['field']!r} not found")
             continue
         if t == "assert_return":
-            want = [int(e["value"]) for e in expected]
+            want = [_bits(e) for e in expected]
             if got == want:
                 res.passed += 1
             else:
@@ -221,17 +235,17 @@ def _instantiate(path: Path, res: Result, line: int) -> Context | str:
     hosts = _spectest_hosts(img)
     if hosts is None:
         return "imports from other modules"
-    if img.start is not None and img.start in img.tainted:
-        return "start function uses unsupported features"
     try:
         ctx = Context(img, imports=hosts)
     except TrapError as e:
+        if e.pc in img.stub_pcs:
+            return "start function uses unsupported features"
         res.fail(line, f"instantiation trapped: {e}")
         return "instantiation trap"
     except ValueError as e:
         return f"manager limit: {e}"
     try:
-        ctx.scan = ModuleScan(path.read_bytes()) if img.tainted else None
+        ctx.scan = ModuleScan(path.read_bytes()) if img.stub_pcs else None
     except ConvertError:
         ctx.scan = None
     return ctx

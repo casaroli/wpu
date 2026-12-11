@@ -244,9 +244,11 @@ M0–M3 are prerequisites, kept as small as possible.
 **M1 status (2026-12-11):** the converter + reference model agree with Wasmtime on
 every v0 operator (edge-case and random operands), control flow, calls, tables and
 host calls; on fib/crc32/sort/sha256 compiled at -O0 and -O2 (also checked against
-Python's zlib/hashlib); on **3,751 official spec-test assertions with 0 failures**
-(pinned testsuite commit, `tools/spec/COMMIT`); and on thousands of random
-integer-only modules from `wasm-tools smith`. Fuzzing found two converter bugs the
+Python's zlib/hashlib); on **4,317 official spec-test assertions with 0 failures**
+(all 259 core files of the pinned testsuite commit, `tools/spec/COMMIT`, converted
+with `wasm-tools json-from-wast`; wabt's `wast2json` could not parse 29 of them,
+including `call_indirect.wast`); and on about 6,000 random
+integer-only modules from `wasm-tools smith` (all agree). Fuzzing found two converter bugs the
 hand-written tests had missed; both are fixed and have regression tests.
 
 - **Golden reference:** Wasmtime runs the original `.wasm`. Our Python pWasm

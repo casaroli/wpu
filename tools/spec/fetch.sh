@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Fetch the official WebAssembly spec test suite into build/spec/testsuite and
-# convert every core .wast to JSON + .wasm with wabt's wast2json.
+# convert every core .wast to JSON + .wasm with `wasm-tools json-from-wast`
+# (it parses the newer syntax that wabt's wast2json cannot, e.g. call_indirect.wast).
 # Usage: tools/spec/fetch.sh [commit]   (default: the commit recorded in tools/spec/COMMIT)
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
@@ -18,10 +19,11 @@ ok=0; bad=0
 for f in "$dst"/testsuite/*.wast; do
   n=$(basename "$f" .wast)
   mkdir -p "$dst/json/$n"
-  if wast2json --enable-all "$f" -o "$dst/json/$n/$n.json" 2>"$dst/json/$n/wast2json.err"; then
+  if wasm-tools json-from-wast "$f" -o "$dst/json/$n/$n.json" --wasm-dir "$dst/json/$n" \
+       2>"$dst/json/$n/convert.err"; then
     ok=$((ok+1))
   else
     bad=$((bad+1)); rm -rf "$dst/json/$n"
   fi
 done
-echo "testsuite $(cat "$root/tools/spec/COMMIT"): $ok files converted, $bad not parseable by wast2json"
+echo "testsuite $(cat "$root/tools/spec/COMMIT"): $ok files converted, $bad not parseable by wasm-tools"

@@ -1,6 +1,7 @@
 """Official WebAssembly spec tests on converter + reference model.
 
-Needs `tools/spec/fetch.sh` to have been run (it fills build/spec). Every file
+Needs `tools/spec/fetch.sh` to have been run (it fills build/spec using
+`wasm-tools json-from-wast`, which parses all 259 core .wast files). Every file
 must have zero failures, and the total number of passing assertions must not
 drop below the recorded floor, so a regression cannot hide as a skip.
 """
@@ -17,7 +18,7 @@ sys.path.insert(0, str(ROOT / "tests"))
 from common.spec import run_file  # noqa: E402
 
 JSON = ROOT / "build" / "spec" / "json"
-PASS_FLOOR = 3751          # passing assertions at testsuite commit in tools/spec/COMMIT
+PASS_FLOOR = 4317          # passing assertions at testsuite commit in tools/spec/COMMIT
 
 FILES = sorted(p.name for p in JSON.iterdir()) if JSON.exists() else []
 _totals = {"passed": 0, "files": 0}

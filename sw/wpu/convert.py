@@ -551,8 +551,6 @@ class FuncConverter:
         self.vals: list[int | None] = []
         self.ctrls: list[Ctrl] = []
         self.max_stack = 0
-        self.callees: set[int] = set()
-        self.uses_indirect = False
 
     # -- validation helpers (spec appendix algorithm) ---------------------------
     def err(self, msg: str, off: int) -> InvalidModule:
@@ -737,7 +735,6 @@ class FuncConverter:
                 if len(t.results) > 1:
                     raise Unsupported("calls to multi-value functions are not in profile v0")
                 self.pop_vals(t.params, off)
-                self.callees.add(f)
                 if self.live():
                     if f < m.n_imported_funcs:
                         e.emit("HOSTCALL", off, b=f, a=len(t.params), k=len(t.results))
@@ -758,7 +755,6 @@ class FuncConverter:
                 if len(t.results) > 1:
                     raise Unsupported("calls to multi-value functions are not in profile v0")
                 self.pop_vals(t.params, off)
-                self.uses_indirect = True
                 self.emit("CALL_INDIRECT", off, b=self.c.canon_type(t), a=0)
                 for t_ in t.results:
                     self.push(t_)
@@ -944,15 +940,13 @@ class Converter:
                 e.emit("RETURN", None, k=len(t.results))
             img.imports.append(imp)
 
-        stubbed: set[int] = set()
-        graph: dict[int, tuple[set[int], bool]] = {}
+        stub_pcs: set[int] = set()
         for i, body in enumerate(m.bodies):
             fidx = m.n_imported_funcs + i
             fc = FuncConverter(self, fidx, body)
             mark = (len(e.code), dict(e.pcmap), len(self.call_fixups))
             try:
                 img.funcs.append(fc.run())
-                graph[fidx] = (fc.callees, fc.uses_indirect)
             except Unsupported:
                 if not self.permissive:
                     raise
@@ -963,10 +957,9 @@ class Converter:
                 t = m.func_type(fidx)
                 pc = e.emit("ENTER", body.offset, a=len(t.params), b=0,
                             k=min(len(t.results), 15))
-                e.emit("UNREACHABLE", body.offset)
+                stub_pcs.add(e.emit("UNREACHABLE", body.offset))
                 img.funcs.append(Func(fidx, pc, self.canon_type(t), len(t.params), 0,
                                       len(t.results), 0))
-                stubbed.add(fidx)
 
         entry = {f.wasm_index: f.entry_pc for f in img.funcs}
         for pc, f in self.call_fixups:
@@ -997,28 +990,12 @@ class Converter:
         img.custom = [(n, d) for n, d in m.custom if n.startswith(".debug") or n == "name"]
         img.flags = 0x2 if self.debug else 0
         if self.permissive:
-            img.tainted = _taint(stubbed, graph, {f for _, fs in m.elems for f in fs})
-            # Imports with types outside v0 can only be reached through stubs or taint.
+            img.stub_pcs = stub_pcs
         return img
-
-
-def _taint(stubbed: set[int], graph: dict[int, tuple[set[int], bool]],
-           in_table: set[int]) -> set[int]:
-    """Functions that are stubs or can reach one (directly, or through the table)."""
-    tainted = set(stubbed)
-    changed = True
-    while changed:
-        changed = False
-        table_tainted = bool(tainted & in_table)
-        for f, (callees, indirect) in graph.items():
-            if f not in tainted and (callees & tainted or (indirect and table_tainted)):
-                tainted.add(f)
-                changed = True
-    return tainted
 
 
 def convert(data: bytes, debug: bool = False, permissive: bool = False) -> Image:
     """Convert a module. permissive=True is for tests only: functions that use
-    unsupported features become trapping stubs, listed in image.tainted together
-    with every function that can reach them."""
+    unsupported features become stubs whose UNREACHABLE addresses are listed in
+    image.stub_pcs, so a test can tell "reached a stub" from a genuine trap."""
     return Converter(data, debug, permissive).run()

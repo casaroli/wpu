@@ -33,8 +33,8 @@ cocotb and wasmtime), **Rust later** for speed and for embedding in host runtime
 Implemented in `sw/wpu/convert.py` (M1): `python -m wpu convert|disasm|run`.
 
 **Test-only permissive mode** (`convert(..., permissive=True)`, D-035): functions
-that use features outside the profile become trapping stubs, and every function
-that can reach one is listed as tainted. It lets the official spec tests exercise
+that use features outside the profile become trapping stubs, whose addresses are
+listed in `image.stub_pcs`, so a test can tell "reached a stub" from a real trap. It lets the official spec tests exercise
 the integer code in files that also contain floats. Never used for real images.
 
 ## 3. What the converter does to the code

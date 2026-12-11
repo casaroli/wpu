@@ -104,27 +104,49 @@ class ModuleScan:
             except (_Opaque, InvalidModule):
                 self.bodies[self.n_imports + i] = None
         self._writes: dict[int, bool] = {}
+        # An indirect call can only reach functions placed by element segments, unless
+        # some function changes the table (table.set/init/copy/grow/fill) or can't be scanned.
+        self.table_funcs = {f for _, fs in self.m.elems for f in fs if f is not None}
+        self.table_mutable = any(
+            body is None or any(op == 0x26 or (op == 0xFC and arg in (12, 14, 15, 17))
+                                for op, arg in body)
+            for body in self.bodies.values())
 
     def may_write_state(self, fidx: int) -> bool:
         """Conservative: True unless the function provably writes no memory, global
-        or table, directly or through anything it calls."""
-        if fidx in self._writes:
-            return self._writes[fidx]
-        self._writes[fidx] = True                     # cycles: assume the worst first
-        if fidx < self.n_imports:
-            return True
-        body = self.bodies.get(fidx)
-        if body is None:
-            return True
-        for op, arg in body:
-            if op in STATE_WRITERS or (op == 0xFC and arg in FC_WRITERS):
-                return True
-            if op in (0x11, 0x13, 0x14, 0x15):       # indirect calls: anything
-                return True
-            if op in (0x10, 0x12) and self.may_write_state(arg):
-                return True
-        self._writes[fidx] = False
-        return False
+        or table, directly or through anything it can call."""
+        if not self._writes:
+            self._writes = self._writers_fixpoint()
+        return fidx in self._writes
+
+    def _writers_fixpoint(self) -> dict[int, bool]:
+        # Least fixed point over the call graph: a function may write if it writes
+        # directly, can't be scanned, calls an import or a writer, or calls indirectly
+        # while the table is mutable or holds a writer.
+        writers: set[int] = set(range(self.n_imports))       # imports: unknown effects
+        calls: dict[int, set[int]] = {}
+        indirect: set[int] = set()
+        for f, body in self.bodies.items():
+            if body is None:
+                writers.add(f)
+                continue
+            calls[f] = set()
+            for op, arg in body:
+                if op in STATE_WRITERS or (op == 0xFC and arg in FC_WRITERS) or op in (0x14, 0x15):
+                    writers.add(f)
+                elif op in (0x10, 0x12):
+                    calls[f].add(arg)
+                elif op in (0x11, 0x13):
+                    indirect.add(f)
+        changed = True
+        while changed:
+            changed = False
+            table_writes = self.table_mutable or bool(self.table_funcs & writers)
+            for f, callees in calls.items():
+                if f not in writers and (callees & writers or (f in indirect and table_writes)):
+                    writers.add(f)
+                    changed = True
+        return {f: True for f in writers} or {-1: True}
 
     def opcode_counts(self) -> Counter:
         c: Counter = Counter()
