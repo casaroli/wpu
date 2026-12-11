@@ -36,4 +36,6 @@ cores run Linux/PYNQ as the trusted host and loader. The WPU cores live in the P
 ## Toolchain
 
 Vivado/Vitis 2025.1 (`source ~/Xilinx/2025.1/Vivado/settings64.sh`), board part
-`avnet-tria:ultra96v2:part0:1.3`.
+`avnet-tria:ultra96v2:part0:1.3`. Plus Verilator, Yosys/SymbiYosys with solvers,
+clang/wasm-ld, wabt and wasm-tools, all at their latest releases. Details and
+versions are in `docs/toolchain.md`. Python: `python3 -m venv .venv && .venv/bin/pip install -r requirements.txt`.
