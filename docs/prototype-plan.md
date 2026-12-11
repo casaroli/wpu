@@ -230,7 +230,7 @@ isolation and density story holds up. Every Zynq-family board reuses
 |---|---|---|
 | **M0** | Infrastructure | **Done 2026-12-11.** Toolchain installed (`toolchain.md`); repo skeleton; **"hello PL"** AXI-Lite register block built in Vivado, loaded through a PYNQ Overlay, read and written from Python on the board; scripted, repeatable build |
 | **M1** | Converter + reference model | **Done 2026-12-11** (`isa.md`; results in §5). Bit layouts and opcode map defined (D-013). Python converter parses, validates (cross-checked with `wasm-tools`) and emits images (full forms; PC → Wasm-offset map). The reference model executes images, emits the **commit log**, and matches **Wasmtime** (results + trap kinds) on the corpus and the selected spec tests |
-| **M2** | Core v0 in simulation | Single context (state banked for N), multi-cycle core; full-form decode; integer profile, calls, BRAM memory; all hardware safety checks and traps (D-009); halt/step/inspect; passes the M1 tests in Verilator + cocotb via `SimTransport`, with **lockstep commit-log comparison** against the model; random-image fuzzing shows no escapes |
+| **M2** | Core v0 in simulation | **Done 2026-12-11** (`core.md`; results in §5; context banking moved to M4, D-036). Single context (state banked for N), multi-cycle core; full-form decode; integer profile, calls, BRAM memory; all hardware safety checks and traps (D-009); halt/step/inspect; passes the M1 tests in Verilator + cocotb via `SimTransport`, with **lockstep commit-log comparison** against the model; random-image fuzzing shows no escapes |
 | **M3** | Core v0 on the board | Runs on Ultra96 at ≥100 MHz from Jupyter; LUT/BRAM/Fmax recorded; same tests pass on hardware; basic checkpoint + host-call log + **reverse step** from Python |
 | **M4** | **Isolation + multi-tenancy (the demo)** | N=4–8 contexts, round-robin; descriptors, fuel/preemption, capability-checked host calls, typed `call_indirect`; hardware breakpoints/watchpoints + debug capability; isolation test suite (each `evil_*` traps, neighbours bit-exact); **SymbiYosys proofs** of the memory-bounds and descriptor-protection properties; **demo notebook** |
 | **M5** | Performance + DDR | Linear memory in DDR over AXI HP (+ per-core cache, dirty-page bits, XMPU/SMMU fence); compact encodings + expander; top-of-stack caching, pipelining; measured instruction fusion; benchmarks against Wasm3, WAMR and Wasmtime on the A53 (compute-only *and* end-to-end); GDB-remote stub, source-level and reverse debugging |
@@ -250,6 +250,25 @@ with `wasm-tools json-from-wast`; wabt's `wast2json` could not parse 29 of them,
 including `call_indirect.wast`); and on about 6,000 random
 integer-only modules from `wasm-tools smith` (all agree). Fuzzing found two converter bugs the
 hand-written tests had missed; both are fixed and have regression tests.
+
+**M2 status (2026-12-11):** the core v0 RTL (`core.md`) runs in Verilator + cocotb
+and matches the model **in lockstep, line for line**:
+- **every model context the M1 test suite creates** (1,316 contexts, 57,297 calls,
+  **11,993,862 retired instructions**: all operator tests, control flow, the C programs
+  at -O0/-O2, 1,242 spec-test instances, the smith fuzz modules), with host calls
+  replayed from the recorded log;
+- **1,000 hostile random images** (built directly, not by the converter): 2,941 calls,
+  33,016 instructions, ending in every trap code except `INT_OVERFLOW` (covered by the
+  corpus) and `BAD_CONVERSION` (floats only), plus completions, halts and aborted host calls; the "no escape" assertions on every RAM port never fire;
+- **single step** (20,799 calls, one RESUME per instruction) and **halt/inspect/resume**
+  with a full read-back of linear memory.
+
+A **mutation check** (`make mutate`) removes each of 17 hardware safety checks in turn.
+Every mutant is caught: 11 by the escape assertions, 6 by lockstep. The first run found
+two coverage gaps (push overflow at the exact limit; `br_table` entries past the end
+of code); both are now covered by the random images. 18 recorded contexts fail at
+instantiation in the manager (Python, by design) and never reach the core. The
+simulation runs at about 0.3 M cycles/s; v0 averages about 11 cycles per instruction.
 
 - **Golden reference:** Wasmtime runs the original `.wasm`. Our Python pWasm
   model must agree, and the RTL must agree with the model (differential testing,

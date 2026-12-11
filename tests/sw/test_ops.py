@@ -144,3 +144,11 @@ def test_isa_doc_tables_are_current():
     root = Path(__file__).resolve().parents[2]
     r = subprocess.run([sys.executable, str(root / "tools" / "gen_isa_tables.py"), "--check"])
     assert r.returncode == 0, "run tools/gen_isa_tables.py"
+
+
+def test_isa_sv_package_is_current():
+    """rtl/core/wpu_isa_pkg.sv is generated from isa.py."""
+    import subprocess
+    root = Path(__file__).resolve().parents[2]
+    r = subprocess.run([sys.executable, str(root / "tools" / "gen_isa_sv.py"), "--check"])
+    assert r.returncode == 0, "run tools/gen_isa_sv.py"

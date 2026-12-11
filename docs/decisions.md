@@ -40,6 +40,14 @@ Status values: **agreed**, **proposed** (awaiting agreement),
 | D-034 | 2026-12-11 | **Trap codes** (`isa.md` §5): adds `INDIRECT_NULL` (uninitialized table entry), `GLOBAL_OOB`, `BAD_CALL_TARGET` (replaces `FUNC_OOB`); `CODE_OOB` also covers misaligned PCs | **proposed** | Wasm distinguishes null from out-of-range table entries; globals need an index check like locals |
 | D-035 | 2026-12-11 | **Verification set for the converter + model (M1):** Wasmtime differential tests (every operator on edge/random values, control flow, calls, host calls, real C programs), the **official spec test suite** (pinned commit, all 259 core files via `wasm-tools json-from-wast`, zero failures, a pass-count floor: 4,317 assertions), and **`wasm-tools smith` differential fuzzing** (integer-only modules). A **permissive converter mode, for tests only**, turns functions with unsupported features into trapping stubs so spec files that mix floats with integer code still test the integer code; the runner detects at run time when a call reaches a stub, skips only that assertion, and invalidates the instance only if the call may have written state (call-graph analysis) | **proposed** | The fuzzer found two real bugs the hand-written tests missed (return arity of `br` to the function label; element segments out of range) |
 
+### Added while implementing M2 (2026-12-11)
+
+| ID | Date | Decision | Status | Why / notes |
+|---|---|---|---|---|
+| D-036 | 2026-12-11 | **Core v0 microarchitecture** (`core.md`): a multi-cycle FSM that mirrors the model's helpers one to one; one RAM per region (code, operand stack, call stack, globals, table, linear memory), each bounded by a descriptor register; byte-serial loads/stores; a 64-cycle restoring divider; about 11 cycles per instruction. The ISA package is generated from `isa.py`. Context registers are flip-flops for N = 1; **banking them for N contexts moves to M4** with the scheduler | **proposed** | Simplest thing that can be checked exactly against the model; speed is M5. Banking without a scheduler adds nothing testable |
+| D-037 | 2026-12-11 | **Host port**: a 32-bit request/acknowledge bus (the AXI-Lite shell wraps it in M3), region-mapped (registers, code, stack, call stack, globals, table, linear memory). Memories are host-accessible only when the context is not running; limit registers are clamped to the physical RAM sizes; STATE can only be reset to READY. Commands INVOKE (host places args, call sequence returns to "host"), RESUME, HALT, FILL (zero memory). `HOSTCALL` and `memory.grow` stop the context in HOSTCALL with a kind/index/arg-count mailbox; the manager writes results to the stack and resumes | **proposed** | One protocol for simulation (`SimTransport`) and the board; every outside input arrives as a host-call response (D-019) |
+| D-038 | 2026-12-11 | **RTL verification**: (1) *corpus replay*: `WPU_RECORD` records every model context the M1 suite creates (image, configuration, calls, host-call log); cocotb replays each on the model and the RTL in lockstep, with host results from the log; (2) *random hostile images* straight into the core (not from the converter) in lockstep; (3) *"no escape" assertions* on every RAM port against the descriptor limits; (4) single-step and halt/inspect tests. The simulation top generates its clock inside Verilator (4× faster than a cocotb clock) | **proposed** | Reuses all M1 tests without porting them; replaying the host-call log is the record/replay design (D-020) applied to verification. The assertions are the properties M4 will prove formally |
+
 ## Memory system and isolation (`prototype-plan.md` §2)
 
 | ID | Date | Decision | Status | Why / notes |
@@ -77,4 +85,4 @@ Status values: **agreed**, **proposed** (awaiting agreement),
 - XMPU/SMMU configuration for PL masters on Ultra96 under PYNQ (D-016).
 - Upstream LLDB/GDB support for Wasm targets and reverse execution (D-021, D-020).
 - Name: "WPU" is also used by Kim et al., ASP-DAC 2026. Fine internally; check before any public use.
-- Review the M1 proposals D-013 and D-031 to D-035.
+- Review the M1 proposals D-013 and D-031 to D-035, and the M2 proposals D-036 to D-038.

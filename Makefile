@@ -1,5 +1,7 @@
 # WPU top-level build. Targets:
-#   make test-rtl      cocotb + Verilator tests of all RTL
+#   make test-rtl      cocotb + Verilator tests of all RTL (core: lockstep vs the model)
+#   make corpus        re-record the M1 contexts the core tests replay
+#   make mutate        mutation check: every core safety check must be covered by a test
 #   make test-sw       converter + reference model vs Wasmtime, spec tests, fuzz smoke test
 #   make spec          fetch the official spec test suite (needed once for test-sw)
 #   make fuzz          long differential fuzzing run (FUZZ_COUNT modules)
@@ -22,7 +24,7 @@ HELLO_OUT  := build/ultra96v2/hello
 
 FUZZ_COUNT ?= 2000
 
-.PHONY: test-rtl test-sw spec fuzz isa-doc hello hello-board clean
+.PHONY: test-rtl test-sw spec fuzz corpus mutate isa-doc hello hello-board clean
 
 test-rtl:
 	.venv/bin/pytest -q tests/rtl
@@ -38,6 +40,16 @@ fuzz:
 
 isa-doc:
 	.venv/bin/python tools/gen_isa_tables.py
+	.venv/bin/python tools/gen_isa_sv.py
+
+# Remove each core safety check in turn; random images must catch every mutant (~25 min)
+mutate:
+	.venv/bin/python tools/mutate_core.py
+
+# Record every model context of the M1 suite for lockstep replay on the RTL
+corpus:
+	rm -f build/corpus/m1.pkl
+	WPU_RECORD=build/corpus/m1.pkl .venv/bin/pytest -q -p no:cacheprovider tests/sw
 
 hello: $(HELLO_OUT)/hello.bit
 
