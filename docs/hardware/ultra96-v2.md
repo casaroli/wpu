@@ -31,8 +31,10 @@ First connected 2026-12-11.
 - **The board has no RTC.** After each boot, set the clock with
   `ssh xilinx@192.168.3.1 "sudo date -u -s '$(date -u '+%F %T')'"`.
 - **ModemManager on the laptop probes `/dev/ttyUSB1` with "AT" commands**, which
-  types into the board's console. Stop it, or tell it to ignore the FTDI pod with a
-  udev rule (`ENV{ID_MM_DEVICE_IGNORE}="1"` for 0403:6010).
+  types into the board's console. **Fixed (2026-12-11)** with the udev rule
+  `tools/host/77-mm-ignore-ultra96-pod.rules`, installed in `/etc/udev/rules.d/`.
+  It sets `ID_MM_DEVICE_IGNORE=1` for 0403:6010. To reinstall:
+  `sudo cp tools/host/77-mm-ignore-ultra96-pod.rules /etc/udev/rules.d/ && sudo udevadm control --reload-rules && sudo udevadm trigger && sudo systemctl restart ModemManager`
 - **If the board hangs** (for example after reading an unmapped PL address such as
   0xA0000000 with no bitstream loaded), recover over JTAG with xsdb:
   `connect; targets -set -filter {name =~ "PSU"}; rst -por`

@@ -1,0 +1,3 @@
+# Keep ModemManager from probing the Avnet/Xilinx JTAG+UART pod (FT2232H), which types "AT" into the Ultra96 console.
+ACTION=="add|change", SUBSYSTEM=="usb", ATTRS{idVendor}=="0403", ATTRS{idProduct}=="6010", ENV{ID_MM_DEVICE_IGNORE}="1"
+ACTION=="add|change", SUBSYSTEM=="tty", ATTRS{idVendor}=="0403", ATTRS{idProduct}=="6010", ENV{ID_MM_DEVICE_IGNORE}="1"
