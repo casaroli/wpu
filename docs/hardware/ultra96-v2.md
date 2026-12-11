@@ -20,10 +20,24 @@ First connected 2026-12-11.
 |---|---|---|
 | JTAG | FT2232H interface 0 (`/dev/ttyUSB0` until hw_server claims it) | Avnet USB-to-JTAG/UART Pod V1, serial `1234-oj1` |
 | UART console | `/dev/ttyUSB1`, 115200 8N1 | `/dev/serial/by-id/usb-Xilinx_JTAG+Serial_1234-oj1-if01-port0` |
-| USB gadget Ethernet | not yet working | The board configures `usb0` = 192.168.3.1/24. It needs the board's **micro-USB 3.0 device port** cabled to the host with a data cable. |
+| USB gadget Ethernet | `enx56af18b3aa3c`, host gets 192.168.3.10x by DHCP from the board | Board `usb0` = **192.168.3.1**; `ssh xilinx@192.168.3.1` (key auth works). Gadget shows as `03fd:010c Xilinx PYNQ-USB`. Micro-USB 3.0 cable plugged **straight into the laptop**; the JTAG pod is on the Genesys hub. |
 | Wi-Fi | `wlan0` on the board | Not configured (down) |
 
-### USB gadget troubleshooting (2026-12-11)
+### Operational rules (learned the hard way)
+- **Never unbind/rebind `/sys/kernel/config/usb_gadget/g/UDC` to "fix" the link.**
+  On this kernel (5.15.19-xilinx-v2022.1) it can wedge the dwc3 controller: the
+  gadget stays "bound" but never pulls up D+, so no host sees it. **Power-cycle the
+  board instead.**
+- **The board has no RTC.** After each boot, set the clock with
+  `ssh xilinx@192.168.3.1 "sudo date -u -s '$(date -u '+%F %T')'"`.
+- **ModemManager on the laptop probes `/dev/ttyUSB1` with "AT" commands**, which
+  types into the board's console. Stop it, or tell it to ignore the FTDI pod with a
+  udev rule (`ENV{ID_MM_DEVICE_IGNORE}="1"` for 0403:6010).
+- **If the board hangs** (for example after reading an unmapped PL address such as
+  0xA0000000 with no bitstream loaded), recover over JTAG with xsdb:
+  `connect; targets -set -filter {name =~ "PSU"}; rst -por`
+
+### USB gadget troubleshooting (2026-12-11), resolved
 - Host: the Genesys hub (USB 2 side `1-1`, USB 3 side `4-1`) shows only the JTAG
   pod on `1-1` port 2. Every other port is `not attached`.
 - Board: `/sys/class/udc/fe200000.usb/state` = `not attached`, meaning no VBUS from
@@ -45,8 +59,11 @@ First connected 2026-12-11.
   no link up).
 - The host's kernel journal, going back to 2025-08 (36 boots), has **never**
   logged the gadget (vendor 0x03fd), so this Linux install has never enumerated it.
-- Conclusion: the board-side configuration is correct and the controller has no
-  electrical link. This is a physical link problem (cable, port or seating). Once it enumerates,
+- My conclusion at the time ("physical link problem") was **wrong**. The
+  controller was wedged; the rebind above at ~971 s probably caused or prolonged
+  it, and it behaved the same with the hub and with a direct connection.
+  **A power-cycle of the board fixed it.** Afterwards the host enumerated `PYNQ-USB`
+  and got 192.168.3.104, and SSH works. Once it enumerates,
   expect an RNDIS network device plus a `/dev/ttyACM*` and a mass-storage device
   on the host.
 

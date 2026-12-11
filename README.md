@@ -24,7 +24,7 @@ cores run Linux/PYNQ as the trusted host and loader. The WPU cores live in the P
 
 - [x] Prior-art survey
 - [x] Board reachable over JTAG and UART (PYNQ 3.0.1)
-- [ ] USB-gadget Ethernet / SSH to the board (cable not enumerating yet)
+- [x] USB-gadget Ethernet + SSH to the board (`ssh xilinx@192.168.3.1`)
 - [x] Prototype plan (`docs/prototype-plan.md`)
 - [ ] M0: toolchain install + "Hello PL" design: AXI-Lite register block loaded via a PYNQ Overlay
 - [ ] Feature profile v0 and executable reference model (Python), with loader side tables
