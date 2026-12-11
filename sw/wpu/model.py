@@ -85,7 +85,7 @@ class Context:
         self.retired = 0
         self.host_log: list[HostEvent] = []
         self.globals = [g.init for g in img.globals]
-        self.table = list(img.table)
+        self.table = [(NULL_PC, 0xFFFF)] * (img.table_size or 0)
         self._import_results = {im.wasm_index: img.types[im.type_id].results
                                 for im in img.imports}
         if img.memory is not None:
@@ -97,6 +97,10 @@ class Context:
         else:
             self.mem_max_pages = 0
             self.mem = bytearray()
+        for seg in img.elems:                         # Wasm 2.0 order: elements, data, start
+            if seg.offset + len(seg.entries) > len(self.table):
+                raise TrapError(Trap.INDIRECT_OOB, 0, 0)   # instantiation fails
+            self.table[seg.offset:seg.offset + len(seg.entries)] = seg.entries
         for seg in img.data:
             if seg.offset + len(seg.data) > len(self.mem):
                 raise TrapError(Trap.OOB_MEMORY, 0, 0)   # instantiation fails (Wasm 2.0)

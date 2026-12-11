@@ -17,15 +17,19 @@ cores run Linux/PYNQ as the trusted host and loader. The WPU cores live in the P
 |---|---|
 | `docs/prototype-plan.md` | **The prototype plan**: demo, architecture, isolation mechanisms, portability, milestones M0–M6 |
 | `docs/decisions.md` | **Decision log**: every agreed decision (D-xxx) with its reasoning, plus open items |
+| `docs/isa.md` | **Instruction set** (D-013): encodings, opcode map, frames/branches/calls semantics, compact-form measurements, generated opcode and trap tables |
 | `docs/converter.md` | Converter/predecoder spec: pipeline, branch resolution, image format, full/compact encoding, trust model, fusion, feature profile |
 | `docs/debugging.md` | Debugging design: halt/step/breakpoints/watchpoints, source-level via GDB remote, debug security, record/replay and reverse stepping, lockstep verification |
 | `docs/toolchain.md` | Host toolchain: versions, sources, rebuild instructions |
 | `docs/research/prior-art.md` | Survey of native Wasm hardware and hardware-assisted Wasm isolation, with takeaways |
 | `docs/hardware/ultra96-v2.md` | Board bring-up notes: connections, JTAG, UART, PYNQ, how to load bitstreams |
 | `Makefile` | `make test-rtl`, `make hello` (Vivado batch build), `make hello-board` (load and check on the board) |
+| `sw/wpu/` | Python package: `isa.py` (single source of truth for the ISA), `convert.py` (Wasm → WPU image), `image.py` (image format), `model.py` (reference model). CLI: `python -m wpu convert|disasm|run` |
 | `rtl/shell/axi/` | Board-independent AXI shell RTL (M0: `axil_hello.sv`) |
 | `boards/ultra96v2/` | Ultra96-v2 wrappers and Vivado build scripts |
-| `tests/` | cocotb tests (`tests/rtl`) and shared helpers (`tests/common/axil.py`, an AXI-Lite master) |
+| `tests/` | `tests/rtl`: cocotb tests. `tests/sw`: converter + model vs Wasmtime, spec tests, fuzzing. `tests/programs`: demo C programs. `tests/common`: AXI-Lite master, differential harness, spec runner, fuzzer, Wasm scanner |
+| `tools/spec/` | `fetch.sh`: official spec test suite (pinned in `COMMIT`) → `build/spec` |
+| `tools/gen_isa_tables.py` | regenerates the tables in `docs/isa.md` from `isa.py` |
 | `tools/board/` | `uart.py` (run commands on the board console), `jtag_scan.sh` (list the JTAG chain), `hello_pl.py` (M0 on-board check) |
 
 ## Status
@@ -36,7 +40,9 @@ cores run Linux/PYNQ as the trusted host and loader. The WPU cores live in the P
 - [x] Prototype plan (`docs/prototype-plan.md`)
 - [x] M0: toolchain + "hello PL": AXI-Lite register block, cocotb/Verilator tests, scripted
       Vivado build, loaded through a PYNQ Overlay and checked on the board (`make hello-board`)
-- [ ] Feature profile v0 and executable reference model (Python), with loader side tables
+- [x] M1: ISA defined (`docs/isa.md`); converter, image format and reference model in Python;
+      agrees with Wasmtime on every operator, the demo C programs, 3,751 official spec
+      assertions (0 failures) and thousands of random modules (`make test-sw`, `make fuzz`)
 - [ ] Single-context integer core RTL + cocotb/Verilator tests + spec-test subset
 - [ ] Protected memory descriptors, fuel, traps, host-call mailbox
 - [ ] Multiple hardware contexts (barrel scheduling), isolation tests

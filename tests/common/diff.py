@@ -159,7 +159,7 @@ def compare(wasm: bytes, calls: list[tuple[str, list[int]]], **kw) -> tuple[Run,
     got = run_wpu(wasm, calls, trace=trace, **kw)
     stop = len(ref.outcomes)
     for i, (r, g) in enumerate(zip(ref.outcomes, got.outcomes)):
-        if r.kind == "trap" and r.trap in RESOURCE or g.kind == "trap" and g.trap in RESOURCE:
+        if r.kind != "ok" and r.trap in RESOURCE or g.kind != "ok" and g.trap in RESOURCE:
             stop = i            # engines differ legitimately; state after this may differ
             break
         call = calls[i] if i < len(calls) and r.kind != "instantiate-trap" else ("<instantiate>", [])

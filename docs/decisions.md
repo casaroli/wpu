@@ -28,7 +28,17 @@ Status values: **agreed**, **proposed** (awaiting agreement),
 | D-010 | 2026-12-11 | Converter / manager / reference model language: **Python first**, **Rust later** | agreed | Runs on PYNQ, shares the test harness; Rust for speed and for embedding in host runtimes |
 | D-011 | 2026-12-11 | **Our own validator** (it must compute stack heights anyway), cross-checked against `wasm-tools validate` during development | agreed | |
 | D-012 | 2026-12-11 | **Feature profile v0:** wasm32 MVP integer subset (no float, SIMD, bulk memory, reference types, multi-value, threads, GC, exceptions, tail calls, memory64). Unsupported modules are rejected with a clear message | agreed | `converter.md` §8 |
-| D-013 | 2026-12-11 | Exact bit layouts, opcode map and the compact subset: define in **M1**, choosing the compact subset from instruction-frequency measurements | open | |
+| D-013 | 2026-12-11 | **Bit layouts and opcode map defined** (`isa.md`, source of truth `sw/wpu/isa.py`): length code in bits [1:0] (size = 16 << len: 16/32/64/128 bits); full form = `class[5:2] op[11:6] K[15:12] A[31:16] B[63:32]`; `I64_CONST` = 128 bits with imm64 in [127:64]; PC = byte offset in the code region, 4-byte alignment; 7 classes (CTRL, VAR, LOAD, STORE, CMP, ALU, CONV), 8 reserved for floats/fusion/extensions; integer `op` bits decode width/sign/size directly. **Compact form (M5):** same 10-bit opcode + a 20-bit field, so the compact "subset" is every opcode whose operand fits: **measured ≈94 % of instructions** on the demo programs; size vs Wasm ≈2× compact, ≈3.5–4× full | **proposed** (implemented in M1, awaiting review) | Was open. Frequencies measured on fib/crc32/sort/sha256 -O2: LOCAL_GET 28 %, I32_CONST 17 %, I32_ADD 13 %, LOCAL_SET 9 %, LOCAL_TEE 8 % of retired instructions |
+
+### Added while implementing M1 (2026-12-11)
+
+| ID | Date | Decision | Status | Why / notes |
+|---|---|---|---|---|
+| D-031 | 2026-12-11 | Branches carry **`keep` (K) and `drop` (A) relative to `sp`** instead of a frame-relative target height. Taken branch: move the top `keep` values down by `drop` slots. `keep = drop = 0` is the plain jump. `BR_TABLE` entries are BR-format words that follow the instruction | **proposed** | Needs no frame-base arithmetic in hardware; equally checkable (underflow check on the dropped range) |
+| D-032 | 2026-12-11 | **`ENTER` landing pads instead of a run-time function table.** Every function starts with `ENTER params, locals, results`; `CALL`/`CALL_INDIRECT` trap `BAD_CALL_TARGET` unless the target is an `ENTER`; executing `ENTER` in sequence traps. Indirect-table entries hold `(entry pc, type ID)` directly. Frames are `fp`/`nloc`/`sp`; the hardware call stack holds `(return pc, fp, nloc)`; underflow is checked against the **frame's** operand base `fp + nloc` | **proposed** | A direct call needs no table lookup (`converter.md` §3), the callee's frame shape arrives with its first fetch, and a forged call target can't land mid-function (like CET `ENDBR`). Replaces the descriptor's `ftab_base/ftab_len` and the `FUNC_OOB` trap |
+| D-033 | 2026-12-11 | The manager applies **element segments, then data segments, then the start function** at instantiation, bounds-checked (Wasm 2.0 semantics: out of range → instantiation trap). The image carries element segments; the table starts all-null | **proposed** | Found by fuzzing: the converter had rejected such modules. Matches Wasmtime |
+| D-034 | 2026-12-11 | **Trap codes** (`isa.md` §5): adds `INDIRECT_NULL` (uninitialized table entry), `GLOBAL_OOB`, `BAD_CALL_TARGET` (replaces `FUNC_OOB`); `CODE_OOB` also covers misaligned PCs | **proposed** | Wasm distinguishes null from out-of-range table entries; globals need an index check like locals |
+| D-035 | 2026-12-11 | **Verification set for the converter + model (M1):** Wasmtime differential tests (every operator on edge/random values, control flow, calls, host calls, real C programs), the **official spec test suite** (pinned commit, zero failures, a pass-count floor), and **`wasm-tools smith` differential fuzzing** (integer-only modules). A **permissive converter mode, for tests only**, turns functions with unsupported features into trapping stubs so spec files that mix floats with integer code still test the integer code | **proposed** | The fuzzer found two real bugs the hand-written tests missed (return arity of `br` to the function label; element segments out of range) |
 
 ## Memory system and isolation (`prototype-plan.md` §2)
 
@@ -67,4 +77,4 @@ Status values: **agreed**, **proposed** (awaiting agreement),
 - XMPU/SMMU configuration for PL masters on Ultra96 under PYNQ (D-016).
 - Upstream LLDB/GDB support for Wasm targets and reverse execution (D-021, D-020).
 - Name: "WPU" is also used by Kim et al., ASP-DAC 2026. Fine internally; check before any public use.
-- Bit layouts and opcode map (D-013).
+- Review the M1 proposals D-013 and D-031 to D-035.

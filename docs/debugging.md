@@ -111,6 +111,10 @@ more logic and on-chip memory. Add it only if replay turns out too slow.
   PC, opcode, result, SP, trap), and we compare them line by line. A bug shows up
   at the exact instruction where they first disagree. Used in simulation, and on
   the board if we stream the log out.
+  The model's format (M1, `python -m wpu run --trace`):
+  `<retired> <pc hex> <MNEMONIC> sp=<sp> tos=<top of stack hex | -> [M[<addr>]/<size>=<value>]`,
+  where the last field appears for stores. `ENTER` is not a separate line: it is
+  part of the call.
 
 ## 4. Schedule
 

@@ -15,8 +15,8 @@ import struct
 from dataclasses import dataclass, field
 
 from . import isa
-from .image import (I32, I64, NULL_PC, NULL_TYPE, DataSegment, Export, Func, FuncType,
-                    Global, Image, Import)
+from .image import (I32, I64, NULL_PC, NULL_TYPE, DataSegment, ElemSegment, Export, Func,
+                    FuncType, Global, Image, Import)
 
 PAGE = 65536
 MAX_PAGES = 65536
@@ -612,7 +612,8 @@ class FuncConverter:
         if not self.live():
             return
         if name == "BR" and target.kind == "func":
-            self.e.emit("RETURN", off, k=keep)
+            # A return always moves the results to the frame base, whatever the drop.
+            self.e.emit("RETURN", off, k=len(target.results))
             return
         if target.kind == "loop":
             self.e.emit(name, off, k=keep, a=drop, b=target.loop_pc)
@@ -971,24 +972,19 @@ class Converter:
         for pc, f in self.call_fixups:
             e.patch_b(pc, entry[f])
 
-        # Table: entries are (entry pc, canonical type id); uninitialized = null.
+        # Table: starts all-null; active element segments are applied by the manager at
+        # instantiation (bounds-checked there, as Wasm 2.0 requires), before data segments.
         if m.table is not None:
-            mn, mx = m.table
-            table = [(NULL_PC, NULL_TYPE)] * mn
-            for off, fs in m.elems:
-                if off + len(fs) > mn:
-                    # Wasm 2.0: instantiation fails ("out of bounds table access"). The
-                    # converter cannot report that as a trap, so it rejects the module.
-                    raise ConvertError("element segment does not fit in the table "
-                                       "(instantiation would trap)")
-                for j, f in enumerate(fs):
-                    if f is None:
-                        table[off + j] = (NULL_PC, NULL_TYPE)
-                        continue
+            img.table_size, img.table_max = m.table
+        for off, fs in m.elems:
+            ents = []
+            for f in fs:
+                if f is None:
+                    ents.append((NULL_PC, NULL_TYPE))
+                else:
                     pc = entry[f] if f in entry else img.imports[f].stub_pc
-                    table[off + j] = (pc, self.canon_type(m.func_type(f)))
-            img.table = table
-            img.table_max = mx
+                    ents.append((pc, self.canon_type(m.func_type(f))))
+            img.elems.append(ElemSegment(off, ents))
 
         img.code = bytes(e.code)
         img.pcmap = e.pcmap

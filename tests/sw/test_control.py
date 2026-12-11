@@ -132,8 +132,12 @@ def test_branches_to_function_label():
         block (result i32)
           i32.const 1 local.get 0 br_table 1 1 0
         end
-        i32.const 2 i32.add))''')
-    compare(wasm, [("f", [0]), ("f", [1]), ("g", [0]), ("g", [1]), ("g", [2]), ("g", [3])])
+        i32.const 2 i32.add)
+      (func (export "h") (param i64) (result i64)
+        local.get 0
+        br 0))                  ;; found by fuzzing: br to the function label = return 1''')
+    compare(wasm, [("f", [0]), ("f", [1]), ("g", [0]), ("g", [1]), ("g", [2]), ("g", [3]),
+                   ("h", [0x1234_5678_9ABC])])
 
 
 def test_calls_and_recursion():

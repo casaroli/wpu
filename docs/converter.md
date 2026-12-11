@@ -30,6 +30,12 @@ of time on a build server. It is **not trusted for isolation** (D-008), see §6.
 
 Language: **Python first** (it runs on PYNQ and shares the test harness with
 cocotb and wasmtime), **Rust later** for speed and for embedding in host runtimes (D-010).
+Implemented in `sw/wpu/convert.py` (M1): `python -m wpu convert|disasm|run`.
+
+**Test-only permissive mode** (`convert(..., permissive=True)`, D-035): functions
+that use features outside the profile become trapping stubs, and every function
+that can reach one is listed as tainted. It lets the official spec tests exercise
+the integer code in files that also contain floats. Never used for real images.
 
 ## 3. What the converter does to the code
 
@@ -38,13 +44,14 @@ cocotb and wasmtime), **Rust later** for speed and for embedding in host runtime
 | `block`, `loop`, `end` (not function end) | **nothing**: no run-time effect. Loop start = address of the next instruction. Wasmtime's fuel metering also charges these 0, so instruction counts stay comparable |
 | `br L` / `br_if L` backward (to a `loop`) | jump to the known loop-start address |
 | `br L` / `br_if L` forward (out of a `block`/`if`) | jump with a **fixup**, patched when the matching `end` is reached (one-pass assembler technique) |
-| Stack effect of a branch | the converter knows the stack height. If no cleanup is needed (the common case for compiler output), it emits a **plain jump**. Otherwise `BR target, keep=k, height=h` (drop down to frame-relative height h, keeping the top k values) |
-| `br_table` | `BR_TABLE n` followed by n+1 target entries (address, keep, height) |
+| Stack effect of a branch | the converter knows the stack height. If no cleanup is needed (the common case for compiler output), it emits a **plain jump** (keep = drop = 0). Otherwise `BR target, keep=k, drop=d`: discard the d values under the top k (D-031; an earlier draft used a frame-relative height) |
+| `br_table` | `BR_TABLE n` followed by n+1 entries in `BR` format (target, keep, drop) |
+| function entry | **`ENTER params, locals, results`**: the landing pad every call must hit (D-032) |
 | `if` / `else` | `if` → jump-if-zero to the else part (or end); `else` → unconditional jump to end |
 | function `end` / `return` | `RETURN` with result count |
 | unreachable code after `br`/`return`/`unreachable` | **dropped** (dead code) |
-| `call f` (defined function) | `CALL` with the **direct entry address** (no table lookup) |
-| `call f` (import) | `HOSTCALL import_index` (checked by hardware against the context's capability bitmap) |
+| `call f` (defined function) | `CALL` with the **direct entry address** of f's `ENTER` (no table lookup) |
+| `call f` (import) | `HOSTCALL import_index` (checked by hardware against the context's capability bitmap). Imports reachable through the table, exports or `start` also get a stub `ENTER; LOCAL_GET…; HOSTCALL; RETURN` |
 | `call_indirect` | `CALL_INDIRECT type_id, table`. Hardware checks the table bounds and the entry's type ID |
 | constants | fixed-width immediates (no LEB128 in the image) |
 | opcodes | **renumbered for the hardware**: `0xFC`-prefixed ops are folded in, and related ops are grouped so opcode bits select the functional unit and operation directly |
@@ -99,12 +106,13 @@ Size: 16 × 8 B = 128 B in full forms; 16 × 4 B = **64 B** with compact forms
 |---|---|
 | Header | magic, image format version, converter version, feature profile, flags (which encodings are used, debug build yes/no) |
 | Code | the encoded instructions |
-| Function table | per function: entry address, n_params, n_locals, n_results, max stack depth, type ID |
+| Function table | per function: entry address, n_params, n_locals, n_results, max stack depth, type ID. **Manager metadata only** (exports, invocation); the hardware never reads it (D-032) |
 | Type table | canonical type IDs |
 | Globals | initial values and mutability |
 | Memory | initial and maximum size (pages) |
 | Data segments | contents copied into linear memory at instantiation |
-| Indirect-call table | entries = (function, type ID); from the element segments |
+| Indirect-call table | initial size and maximum; it starts all-null |
+| Element segments | (offset, [(entry pc, type ID) or null]); applied by the manager at instantiation, before data segments, bounds-checked (D-033) |
 | Imports | import index → (module, name, signature). The **trusted manager** decides which ones a context may call (capability bitmap) |
 | Exports, start | entry points |
 | **PC → Wasm-offset map** | for traps, debugging, fuel accounting and DWARF source mapping (D-022) |
@@ -140,8 +148,8 @@ Size: 16 × 8 B = 128 B in full forms; 16 × 4 B = **64 B** with compact forms
   **capability register** tells the converter, which then emits full forms only.
 - **Order of work:** full forms first (M2). The expander and compact forms come
   later as a self-contained addition.
-- Exact bit layouts and the opcode map: **to be defined** in M1, with the compact
-  subset chosen from instruction-frequency measurements on real modules.
+- Exact bit layouts and the opcode map: **defined in `isa.md`** (D-013). Measured:
+  ≈94 % of instructions fit a 32-bit compact form (same opcode + 20-bit field).
 
 ## 6. Trust model (D-008, D-009)
 
@@ -155,7 +163,9 @@ stays safe whatever machine code it is given:
 | fetch or jump outside `[code_base, code_base+code_len)` | `CODE_OOB` |
 | operand stack overflow **and underflow**, checked on every push/pop (one comparator) | `STACK_OVERFLOW` / `STACK_UNDERFLOW` |
 | local index beyond the current frame | `LOCAL_OOB` |
-| function index or table index out of range | `FUNC_OOB` / `INDIRECT_OOB` |
+| call target is not an `ENTER` instruction (D-032) | `BAD_CALL_TARGET` |
+| `call_indirect` index ≥ table length / null entry | `INDIRECT_OOB` / `INDIRECT_NULL` |
+| global index out of range | `GLOBAL_OOB` |
 | `call_indirect` type ID mismatch | `INDIRECT_TYPE` |
 | linear-memory access outside `[0, mem_bytes)`, with physical = `mem_base + ea` | `OOB_MEMORY` |
 | host call not in the capability bitmap | `IMPORT_DENIED` |

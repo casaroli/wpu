@@ -27,7 +27,7 @@ I32, I64 = 0x7F, 0x7E
 VALTYPE_NAME = {I32: "i32", I64: "i64"}
 
 (S_CODE, S_TYPES, S_FUNCS, S_IMPORTS, S_TABLE, S_MEMORY, S_GLOBALS, S_DATA,
- S_EXPORTS, S_START, S_PCMAP, S_CUSTOM) = range(1, 13)
+ S_EXPORTS, S_START, S_PCMAP, S_CUSTOM, S_ELEMS) = range(1, 14)
 
 
 @dataclass
@@ -75,6 +75,14 @@ class DataSegment:
 
 
 @dataclass
+class ElemSegment:
+    """Active element segment: table[offset + i] = entries[i] at instantiation.
+    An entry is (entry_pc, type_id), or (NULL_PC, NULL_TYPE) for a null reference."""
+    offset: int
+    entries: list[tuple[int, int]]
+
+
+@dataclass
 class Export:
     name: str
     kind: int              # 0 func, 1 table, 2 memory, 3 global (Wasm export kinds)
@@ -87,8 +95,9 @@ class Image:
     types: list[FuncType] = field(default_factory=list)
     funcs: list[Func] = field(default_factory=list)
     imports: list[Import] = field(default_factory=list)
-    table: list[tuple[int, int]] = field(default_factory=list)   # (entry_pc, type_id)
+    table_size: int | None = None                                # None: no table
     table_max: int | None = None
+    elems: list[ElemSegment] = field(default_factory=list)       # applied at instantiation
     memory: tuple[int, int | None] | None = None                 # (min pages, max pages)
     globals: list[Global] = field(default_factory=list)
     data: list[DataSegment] = field(default_factory=list)
@@ -136,11 +145,17 @@ class Image:
             w.u32(im.wasm_index); w.u16(im.type_id); w.u32(im.stub_pc)
             w.str(im.module); w.str(im.name)
         secs.append((S_IMPORTS, w.get()))
+        if self.table_size is not None:
+            w = _W()
+            w.u32(self.table_size); w.u32(NULL_PC if self.table_max is None else self.table_max)
+            secs.append((S_TABLE, w.get()))
         w = _W()
-        w.u32(len(self.table)); w.u32(NULL_PC if self.table_max is None else self.table_max)
-        for pc, tid in self.table:
-            w.u32(pc); w.u16(tid)
-        secs.append((S_TABLE, w.get()))
+        w.u32(len(self.elems))
+        for seg in self.elems:
+            w.u32(seg.offset); w.u32(len(seg.entries))
+            for pc, tid in seg.entries:
+                w.u32(pc); w.u16(tid)
+        secs.append((S_ELEMS, w.get()))
         if self.memory is not None:
             w = _W()
             w.u32(self.memory[0]); w.u32(NULL_PC if self.memory[1] is None else self.memory[1])
@@ -207,9 +222,12 @@ class Image:
                     wi, tid, stub = s.u32(), s.u16(), s.u32()
                     img.imports.append(Import(wi, tid, s.str(), s.str(), stub))
             elif sid == S_TABLE:
-                n_ent, mx = s.u32(), s.u32()
+                img.table_size, mx = s.u32(), s.u32()
                 img.table_max = None if mx == NULL_PC else mx
-                img.table = [(s.u32(), s.u16()) for _ in range(n_ent)]
+            elif sid == S_ELEMS:
+                for _ in range(s.u32()):
+                    off, n = s.u32(), s.u32()
+                    img.elems.append(ElemSegment(off, [(s.u32(), s.u16()) for _ in range(n)]))
             elif sid == S_MEMORY:
                 mn, mx = s.u32(), s.u32()
                 img.memory = (mn, None if mx == NULL_PC else mx)

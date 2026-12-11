@@ -136,3 +136,11 @@ def test_globals():
         global.get $b i64.const 1 i64.shl global.set $b
         global.get $a global.get $c i32.add))'''
     compare(wasmtime.wat2wasm(wat), [("bump", [v]) for v in (1, 2, 0xFFFF_FFFF, 100)])
+
+
+def test_isa_doc_tables_are_current():
+    """docs/isa.md's opcode and trap tables are generated from isa.py."""
+    import subprocess
+    root = Path(__file__).resolve().parents[2]
+    r = subprocess.run([sys.executable, str(root / "tools" / "gen_isa_tables.py"), "--check"])
+    assert r.returncode == 0, "run tools/gen_isa_tables.py"

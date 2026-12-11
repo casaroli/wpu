@@ -1,5 +1,8 @@
 # WPU top-level build. Targets:
 #   make test-rtl      cocotb + Verilator tests of all RTL
+#   make test-sw       converter + reference model vs Wasmtime, spec tests, fuzz smoke test
+#   make spec          fetch the official spec test suite (needed once for test-sw)
+#   make fuzz          long differential fuzzing run (FUZZ_COUNT modules)
 #   make hello         M0: build the Ultra96-v2 "hello PL" bitstream (Vivado, batch)
 #   make hello-board   M0: copy it to the board, load it with PYNQ, check every register
 #   make clean         remove build/
@@ -17,10 +20,24 @@ BUILD_ID   := $(if $(GIT_DIRTY),D,0)$(GIT_HASH)
 
 HELLO_OUT  := build/ultra96v2/hello
 
-.PHONY: test-rtl hello hello-board clean
+FUZZ_COUNT ?= 2000
+
+.PHONY: test-rtl test-sw spec fuzz isa-doc hello hello-board clean
 
 test-rtl:
 	.venv/bin/pytest -q tests/rtl
+
+test-sw:
+	.venv/bin/pytest -q tests/sw
+
+spec:
+	tools/spec/fetch.sh
+
+fuzz:
+	.venv/bin/python -m tests.common.fuzz --count $(FUZZ_COUNT)
+
+isa-doc:
+	.venv/bin/python tools/gen_isa_tables.py
 
 hello: $(HELLO_OUT)/hello.bit
 

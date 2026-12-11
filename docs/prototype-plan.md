@@ -82,12 +82,13 @@ hardware.
   instruction**. The hardware fetches aligned 64-bit chunks, and a front-end
   **expander** turns compact forms into full ones. Full forms first.
 - **Branches carry everything precomputed.** `br L` becomes
-  `{target_pc, keep (arity 0/1), target_sp (frame-relative)}`. Wasm validation
+  `{target_pc, keep, drop}` (D-031). Wasm validation
   gives exact stack heights, so **the hardware needs no control stack and no
   skip-walk**, unlike Kim et al.'s design. `br_table` points to a jump table in
   code memory.
-- **Calls:** a function table entry holds `{entry_pc, n_params, n_locals,
-  n_results, max_stack, type_id}`. A direct `call` carries the entry address.
+- **Calls:** every function starts with an `ENTER params, locals, results`
+  landing pad (D-032); a direct `call` carries its address, and a call to
+  anything else traps. Indirect-table entries are `(entry_pc, type_id)`.
   **Stack overflow and underflow are checked by hardware on every push/pop**
   (one comparator, D-009). This superseded an earlier "check once per call using
   `max_stack`" idea, which would have trusted the converter.
@@ -123,17 +124,18 @@ with `clang --target=wasm32 -mcpu=mvp -nostdlib`, or with Rust
 | Debug access | per-context debug capability bit; debug writes bounds-checked; compile-time removable (D-018) |
 | DDR protection (defence in depth) | XMPU and/or SMMU restrict the PL's AXI masters to the WPU carve-out (D-016, details to verify) |
 
-Trap codes: `UNREACHABLE, DIV_ZERO, INT_OVERFLOW, BAD_CONVERSION, OOB_MEMORY,
-INDIRECT_OOB, INDIRECT_TYPE, STACK_OVERFLOW, STACK_UNDERFLOW, LOCAL_OOB,
-FUNC_OOB, CALL_DEPTH, FUEL, IMPORT_DENIED, CODE_OOB, ILLEGAL_OP` (plus debug
-stops: `BREAKPOINT, WATCHPOINT, STEP`).
+Trap codes (numbered in `isa.md` §5, D-034): `UNREACHABLE, DIV_ZERO,
+INT_OVERFLOW, BAD_CONVERSION, OOB_MEMORY, INDIRECT_OOB, INDIRECT_NULL,
+INDIRECT_TYPE, STACK_OVERFLOW, STACK_UNDERFLOW, LOCAL_OOB, GLOBAL_OOB,
+BAD_CALL_TARGET, CALL_DEPTH, FUEL, IMPORT_DENIED, CODE_OOB, ILLEGAL_OP` (plus
+debug stops: `BREAKPOINT, WATCHPOINT, STEP`).
 
 ### 2.5 Context descriptor (host-writable only)
-`state, generation, code_base, code_len, ftab_base, ftab_len, ttab_base, ttab_len,
-types_base, globals_base, n_globals, mem_base, mem_bytes, mem_max_bytes,
-stack_base, stack_limit, cstack_base, cstack_limit, import_cap[63:0], fuel,
-debug_en, pc, fp, sp, trap_code, trap_pc, retired[63:0], cycles,
-hostcall{idx,args,ret}`.
+`state, generation, code_base, code_len, ttab_base, ttab_len, globals_base,
+n_globals, mem_base, mem_bytes, mem_max_bytes, stack_base, stack_limit,
+cstack_base, cstack_limit, import_cap[63:0], fuel, debug_en, pc, fp, nloc, sp,
+trap_code, trap_pc, retired[63:0], cycles, hostcall{idx,args,ret}`.
+(No function table: `ENTER` landing pads replace it, D-032.)
 
 States: `FREE → LOADED → READY ⇄ RUNNING → {DONE | TRAPPED | HOSTCALL | PREEMPTED | HALTED}`.
 `HALTED` is the debugger's stop state (breakpoint, watchpoint, step, host request);
@@ -227,7 +229,7 @@ isolation and density story holds up. Every Zynq-family board reuses
 | # | Milestone | Done when |
 |---|---|---|
 | **M0** | Infrastructure | **Done 2026-12-11.** Toolchain installed (`toolchain.md`); repo skeleton; **"hello PL"** AXI-Lite register block built in Vivado, loaded through a PYNQ Overlay, read and written from Python on the board; scripted, repeatable build |
-| **M1** | Converter + reference model | Bit layouts and opcode map defined (D-013). Python converter parses, validates (cross-checked with `wasm-tools`) and emits images (full forms; PC → Wasm-offset map). The reference model executes images, emits the **commit log**, and matches **Wasmtime** (results + trap kinds) on the corpus and the selected spec tests |
+| **M1** | Converter + reference model | **Done 2026-12-11** (`isa.md`; results in §5). Bit layouts and opcode map defined (D-013). Python converter parses, validates (cross-checked with `wasm-tools`) and emits images (full forms; PC → Wasm-offset map). The reference model executes images, emits the **commit log**, and matches **Wasmtime** (results + trap kinds) on the corpus and the selected spec tests |
 | **M2** | Core v0 in simulation | Single context (state banked for N), multi-cycle core; full-form decode; integer profile, calls, BRAM memory; all hardware safety checks and traps (D-009); halt/step/inspect; passes the M1 tests in Verilator + cocotb via `SimTransport`, with **lockstep commit-log comparison** against the model; random-image fuzzing shows no escapes |
 | **M3** | Core v0 on the board | Runs on Ultra96 at ≥100 MHz from Jupyter; LUT/BRAM/Fmax recorded; same tests pass on hardware; basic checkpoint + host-call log + **reverse step** from Python |
 | **M4** | **Isolation + multi-tenancy (the demo)** | N=4–8 contexts, round-robin; descriptors, fuel/preemption, capability-checked host calls, typed `call_indirect`; hardware breakpoints/watchpoints + debug capability; isolation test suite (each `evil_*` traps, neighbours bit-exact); **SymbiYosys proofs** of the memory-bounds and descriptor-protection properties; **demo notebook** |
@@ -238,6 +240,15 @@ M4 is the first point where we can demonstrate something nobody else has shown.
 M0–M3 are prerequisites, kept as small as possible.
 
 ## 5. Verification strategy
+
+**M1 status (2026-12-11):** the converter + reference model agree with Wasmtime on
+every v0 operator (edge-case and random operands), control flow, calls, tables and
+host calls; on fib/crc32/sort/sha256 compiled at -O0 and -O2 (also checked against
+Python's zlib/hashlib); on **3,751 official spec-test assertions with 0 failures**
+(pinned testsuite commit, `tools/spec/COMMIT`); and on thousands of random
+integer-only modules from `wasm-tools smith`. Fuzzing found two converter bugs the
+hand-written tests had missed; both are fixed and have regression tests.
+
 - **Golden reference:** Wasmtime runs the original `.wasm`. Our Python pWasm
   model must agree, and the RTL must agree with the model (differential testing,
   including trap kind).
