@@ -1,6 +1,8 @@
 # WPU prototype plan: Ultra96-v2 first, portable to the next board
 
 *Drafted 2026-12-11. A living document: update it as decisions are made.*
+*Companion documents: `decisions.md` (every decision, D-xxx), `converter.md`,
+`debugging.md`, `toolchain.md`, `hardware/ultra96-v2.md`.*
 
 ## 1. What we will demonstrate
 
@@ -52,9 +54,13 @@ Every native Wasm core so far runs one trusted program.
             └─────────────────────────────────────────────────────┘
 ```
 
-### 2.1 Trust split
-- **Trusted:** the host loader (validation, predecode, allocation), the board shell,
-  and the WPU hardware.
+### 2.1 Trust split (D-008)
+- **Trusted:** the WPU hardware, the board shell, and a small **manager** on the
+  host (allocates regions, writes context descriptors, grants capabilities,
+  services host calls).
+- **Not trusted for isolation:** the **converter**. The hardware must be safe with
+  *any* image, even garbage. A buggy converter can only make its own tenant
+  compute wrong results.
 - **Untrusted:** every Wasm module and its inputs.
 - **Guest-visible state:** only its own value stack (through Wasm semantics), its
   linear memory, its globals and its own function table entries. Context
@@ -62,24 +68,29 @@ Every native Wasm core so far runs one trusted program.
   addressable by guest instructions at all**. This is structural isolation, not
   checked isolation.
 
-### 2.2 Execution model: predecoded Wasm (decision: proposed)
-The host validates the module and **predecodes it 1:1** into fixed-width
-"pWasm" words. That removes LEB128 parsing and block-end searching from the
+### 2.2 Execution model: predecoded Wasm (agreed: D-005, D-006, D-007; full spec in `converter.md`)
+The converter validates the module and **predecodes it 1:1** into WPU
+instructions. That removes LEB128 parsing and block-end searching from the
 hardware.
 
-- One pWasm instruction per Wasm instruction, so metering, traps and PCs map
-  exactly back to the original bytecode. Fusion is an optional later optimization.
-- Word format (64 bits): `op[7:0] | aux[15:8] | a[31:16] | imm[63:32]`. An
-  `i64.const` takes one extra word.
+- One WPU instruction per Wasm instruction (`block`/`loop`/`end` and dead code
+  are dropped), so metering, traps and PCs map exactly back to the original
+  bytecode. Fusion comes later (M5).
+- **Encoding:** every instruction has a **full form** (64-bit; 128-bit for
+  `i64.const`). Common ones also have **compact forms** (32-bit, maybe 16-bit
+  later), with the length in the leading bits. The **converter chooses per
+  instruction**. The hardware fetches aligned 64-bit chunks, and a front-end
+  **expander** turns compact forms into full ones. Full forms first.
 - **Branches carry everything precomputed.** `br L` becomes
   `{target_pc, keep (arity 0/1), target_sp (frame-relative)}`. Wasm validation
   gives exact stack heights, so **the hardware needs no control stack and no
   skip-walk**, unlike Kim et al.'s design. `br_table` points to a jump table in
   code memory.
 - **Calls:** a function table entry holds `{entry_pc, n_params, n_locals,
-  max_stack, type_id}`. Validation knows each function's maximum operand-stack
-  depth, so **stack overflow is checked once per call** (`fp + n_locals +
-  max_stack ≤ stack_limit`), not on every push.
+  n_results, max_stack, type_id}`. A direct `call` carries the entry address.
+  **Stack overflow and underflow are checked by hardware on every push/pop**
+  (one comparator, D-009). This superseded an earlier "check once per call using
+  `max_stack`" idea, which would have trusted the converter.
 - We keep the option to fetch raw `.wasm` bytes in hardware later, if we want to
   show that. The datapath after decode would be unchanged.
 
@@ -102,25 +113,36 @@ with `clang --target=wasm32 -mcpu=mvp -nostdlib`, or with Rust
 | Mechanism | Hardware |
 |---|---|
 | Linear-memory bounds | `ea = zext(addr) + offset` (33-bit); trap unless `ea + size ≤ mem_bytes`; `phys = mem_base + ea` |
-| Stack bounds | checked at call using static `max_stack`; call-stack depth limit |
-| Control-flow integrity | code only from the context's `[code_base, code_base+len)`, targets precomputed by the trusted loader; return addresses on a guest-inaccessible call stack |
+| Stack bounds | overflow **and underflow** checked on every push/pop; local index checked against the frame; call-stack depth limit |
+| Control-flow integrity | every fetch/jump checked against `[code_base, code_base+len)` (targets come from the *untrusted* converter, so the hardware checks them); illegal opcodes trap; function/table indices range-checked; return addresses on a hardware-only call stack |
 | Typed indirect calls | table entry type_id must equal the expected type_id |
 | Capability-checked imports | a 64-bit `import_cap` bitmap per context; denied calls trap *before* reaching the host |
 | Fuel / preemption | per-context fuel counter, decremented per retired instruction; trap `FUEL` or yield `PREEMPTED` (host can top up and resume) |
 | Stale-completion defence | a generation number per context; host-call completions must match it |
 | Clean reuse | memory and stack zeroization when a context is freed (zeroing engine or host-driven) |
+| Debug access | per-context debug capability bit; debug writes bounds-checked; compile-time removable (D-018) |
+| DDR protection (defence in depth) | XMPU and/or SMMU restrict the PL's AXI masters to the WPU carve-out (D-016, details to verify) |
 
 Trap codes: `UNREACHABLE, DIV_ZERO, INT_OVERFLOW, BAD_CONVERSION, OOB_MEMORY,
-INDIRECT_OOB, INDIRECT_TYPE, STACK_OVERFLOW, CALL_DEPTH, FUEL, IMPORT_DENIED,
-CODE_OOB`.
+INDIRECT_OOB, INDIRECT_TYPE, STACK_OVERFLOW, STACK_UNDERFLOW, LOCAL_OOB,
+FUNC_OOB, CALL_DEPTH, FUEL, IMPORT_DENIED, CODE_OOB, ILLEGAL_OP` (plus debug
+stops: `BREAKPOINT, WATCHPOINT, STEP`).
 
 ### 2.5 Context descriptor (host-writable only)
 `state, generation, code_base, code_len, ftab_base, ftab_len, ttab_base, ttab_len,
 types_base, globals_base, n_globals, mem_base, mem_bytes, mem_max_bytes,
 stack_base, stack_limit, cstack_base, cstack_limit, import_cap[63:0], fuel,
-pc, fp, sp, trap_code, trap_pc, retired, cycles, hostcall{idx,args,ret}`.
+debug_en, pc, fp, sp, trap_code, trap_pc, retired[63:0], cycles,
+hostcall{idx,args,ret}`.
 
-States: `FREE → LOADED → READY ⇄ RUNNING → {DONE | TRAPPED | HOSTCALL | PREEMPTED}`.
+States: `FREE → LOADED → READY ⇄ RUNNING → {DONE | TRAPPED | HOSTCALL | PREEMPTED | HALTED}`.
+`HALTED` is the debugger's stop state (breakpoint, watchpoint, step, host request);
+see `debugging.md`.
+
+**Determinism rule (D-019):** an instruction's result depends only on the
+context's own state and host-call responses, never on timing, scheduling or
+other tenants. All outside input comes through the logged host-call path. This
+enables record/replay and reverse stepping (D-020).
 
 ### 2.6 Multithreading
 Context state lives in per-context banks of RAM, **from day one** (N=1 at first),
@@ -142,6 +164,28 @@ Ultra96 v1, then 8.
 v1 moves linear memory to **PS DDR via an AXI HP port**, which gives megabytes
 per tenant. Memory latency is then hidden by switching contexts. That is the
 realistic path for every later board.
+
+### 2.8 DDR access from the PL (D-014, D-015, D-016)
+- The DDR controller is in the PS. The PL reaches it as an **AXI master** through
+  PS slave ports:
+  - **HP0–HP3:** 128-bit, straight to the DDR controller, not cache-coherent. The
+    main path.
+  - **HPC0/1:** coherent with the A53 caches, a bit slower.
+  - **ACP:** into the A53 L2 cache. Not useful for us.
+- **Expected latency** (to be measured): on the order of 100–200 ns per read,
+  which is tens of PL cycles. Bandwidth is several GB/s, shared with Linux.
+  Hidden by a small per-core cache plus context switching.
+- **Where tenant memory comes from:** `pynq.allocate()` (CMA, 128 MB available on
+  the board) during development. Later a device-tree **`reserved-memory`
+  carve-out** that Linux never uses.
+- **Non-coherent HP ports:** the host must flush/invalidate caches around host
+  reads and writes of tenant memory (`buffer.flush()` / `buffer.invalidate()` in
+  PYNQ), or use HPC.
+- **Risk:** a PL master can address **all** DDR, including the Linux kernel's
+  memory. The WPU's bounds check is the first barrier. **XMPU and/or SMMU** are
+  the second (to configure and verify).
+- **Dirty-page bits** per linear-memory page (set on store) make snapshots cheap
+  for record/replay (D-020, M5).
 
 ## 3. Portability: how we change boards without rewriting
 
@@ -182,12 +226,12 @@ isolation and density story holds up. Every Zynq-family board reuses
 
 | # | Milestone | Done when |
 |---|---|---|
-| **M0** | Infrastructure | Toolchain installed (Verilator, cocotb, wabt/wasm-tools, wasmtime, clang wasm32); repo skeleton; **"hello PL"** AXI-Lite register block built in Vivado, loaded through a PYNQ Overlay, read and written from Python on the board; scripted, repeatable build |
-| **M1** | Loader + reference model | Python parses, validates (subset) and predecodes `.wasm` to pWasm; the reference interpreter of pWasm matches **Wasmtime** on the corpus and the selected spec tests |
-| **M2** | Core v0 in simulation | Single context, multi-cycle core; integer profile, calls, BRAM memory, traps; passes the M1 tests in Verilator with cocotb driving it through `SimTransport` |
-| **M3** | Core v0 on the board | Runs on Ultra96 at ≥100 MHz from Jupyter; LUT/BRAM/Fmax recorded; same tests pass on hardware |
-| **M4** | **Isolation + multi-tenancy (the demo)** | N=4–8 contexts, round-robin; descriptors, fuel/preemption, capability-checked host calls, typed `call_indirect`; isolation test suite (each `evil_*` traps, neighbours bit-exact); **demo notebook** |
-| **M5** | Performance + DDR | Linear memory in DDR over AXI HP; top-of-stack caching and pipelining; benchmarks against Wasm3, WAMR and Wasmtime on the A53 (compute-only *and* end-to-end) |
+| **M0** | Infrastructure | Toolchain installed (`toolchain.md`: done except Yosys build in progress); repo skeleton; **"hello PL"** AXI-Lite register block built in Vivado, loaded through a PYNQ Overlay, read and written from Python on the board; scripted, repeatable build |
+| **M1** | Converter + reference model | Bit layouts and opcode map defined (D-013). Python converter parses, validates (cross-checked with `wasm-tools`) and emits images (full forms; PC → Wasm-offset map). The reference model executes images, emits the **commit log**, and matches **Wasmtime** (results + trap kinds) on the corpus and the selected spec tests |
+| **M2** | Core v0 in simulation | Single context (state banked for N), multi-cycle core; full-form decode; integer profile, calls, BRAM memory; all hardware safety checks and traps (D-009); halt/step/inspect; passes the M1 tests in Verilator + cocotb via `SimTransport`, with **lockstep commit-log comparison** against the model; random-image fuzzing shows no escapes |
+| **M3** | Core v0 on the board | Runs on Ultra96 at ≥100 MHz from Jupyter; LUT/BRAM/Fmax recorded; same tests pass on hardware; basic checkpoint + host-call log + **reverse step** from Python |
+| **M4** | **Isolation + multi-tenancy (the demo)** | N=4–8 contexts, round-robin; descriptors, fuel/preemption, capability-checked host calls, typed `call_indirect`; hardware breakpoints/watchpoints + debug capability; isolation test suite (each `evil_*` traps, neighbours bit-exact); **SymbiYosys proofs** of the memory-bounds and descriptor-protection properties; **demo notebook** |
+| **M5** | Performance + DDR | Linear memory in DDR over AXI HP (+ per-core cache, dirty-page bits, XMPU/SMMU fence); compact encodings + expander; top-of-stack caching, pipelining; measured instruction fusion; benchmarks against Wasm3, WAMR and Wasmtime on the A53 (compute-only *and* end-to-end); GDB-remote stub, source-level and reverse debugging |
 | **M6** | Port to board #2 | New shell; same tests pass; scaled-up contexts/cores and measurements |
 
 M4 is the first point where we can demonstrate something nobody else has shown.
@@ -201,13 +245,20 @@ M0–M3 are prerequisites, kept as small as possible.
   profile supports. Converted with `wast2json` (wabt).
 - **Isolation tests:** adversarial modules, plus randomized fuzzing of pointers
   and offsets against the bounds checker.
-- **Formal (later):** SymbiYosys properties for "no access outside
-  `[mem_base, mem_base+mem_bytes)`" and "guest cannot write the descriptor
-  table".
+- **Lockstep commit log (D-024):** RTL and reference model each emit one line
+  per retired instruction; the first divergence pinpoints a bug.
+- **Untrusted-converter property:** fuzz the hardware with random and mutated
+  images; nothing may escape the context's regions.
+- **Record/replay:** replaying a recorded run must give identical traces on the
+  model, in simulation and on the board.
+- **Formal (M4):** SymbiYosys properties for "no access outside
+  `[mem_base, mem_base+mem_bytes)`", "guest cannot write the descriptor table",
+  and "fetch never leaves `[code_base, code_base+code_len)`".
 
-## 6. Open decisions
-1. Predecoded pWasm (proposed) vs raw-bytecode fetch. Can revisit after M4.
-2. Next board: KV260/KR260 (recommended) vs ZCU104 vs Alveo.
-3. Host language: Python first (fast to iterate on PYNQ), then Rust (for
-   embedding in host runtimes).
-4. Rename? "WPU" collides with Kim et al. 2026. Fine internally.
+## 6. Decisions and open items
+All decisions are logged in **`decisions.md`**. Still open:
+1. Next board (D-004): decide after M4. KV260/KR260 is recommended.
+2. Bit layouts, opcode map, compact subset (D-013): in M1.
+3. XMPU/SMMU details for PL masters on Ultra96/PYNQ (D-016).
+4. LLDB/GDB support for Wasm targets and reverse execution (D-020, D-021).
+5. Rename? "WPU" collides with Kim et al. 2026. Fine internally.

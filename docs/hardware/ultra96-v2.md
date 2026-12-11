@@ -77,10 +77,31 @@ JTAG scan (`tools/board/jtag_scan.sh`):
 ```
 and the targets PS TAP / PMU / PL.
 
+## What PYNQ is
+PYNQ is an open-source AMD/Xilinx project with three parts:
+- an **Ubuntu-based Linux image** for Zynq boards; ours is based on Ubuntu 22.04;
+- a **Python library** to drive the PL:
+  - `Overlay("x.bit")` loads a new hardware design at run time in about a second,
+    without rebooting;
+  - `MMIO` reads and writes registers;
+  - `allocate()` gives physically contiguous, DMA-able buffers from CMA, with a
+    known physical address;
+  - interrupts are delivered to Python (asyncio);
+- **Jupyter** in the browser: <http://192.168.3.1:9090> (default password `xilinx`).
+
+For us it means: build a bitstream on the laptop, copy it to the board, and drive
+it from Python within seconds, with no custom Linux (PetaLinux) build per
+hardware change. It is a **development tool, not a product platform**. Its kernel
+is from 2022, and Python is slow for performance-critical work, hence a Rust
+manager later (D-010). The Kria KV260 also runs PYNQ (Kria-PYNQ), so the workflow
+carries over.
+
 ## Software on the SD card
 - **PYNQ 3.0.1** ("PynqLinux 3.0 Belfast"), kernel `5.15.19-xilinx-v2022.1`, aarch64.
 - Auto-logged-in shell on the UART as `xilinx` (default password `xilinx`).
 - Root on `/dev/mmcblk0p2`, 59 GB (48 GB free). About 1.7 GB RAM available.
+- **CMA pool: 128 MB** (`CmaTotal: 131072 kB`), the source of `pynq.allocate()` buffers.
+- Jupyter listens on port **9090**, and a web server on port 80.
 - USB gadget configfs `g` on UDC `fe200000.usb`.
 
 ## Ways to load our hardware

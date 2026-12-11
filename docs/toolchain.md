@@ -8,7 +8,7 @@ newer goes to `/usr/local`, which comes first in `PATH`.
 |---|---|---|---|
 | Vivado / Vitis | 2025.1 | AMD installer, `~/Xilinx/2025.1` | synthesis, implementation, xsim, ILA, board programming |
 | Verilator | 5.054 | built from source (git tag `v5.054`) → `/usr/local` | fast cycle-based RTL simulation, lint |
-| Yosys | 0.71 | built from source (git tag `v0.71`) → `/usr/local` | quick synthesis estimates, formal front end |
+| Yosys | 0.71 | built from source (git tag `v0.71`, CMake `release` preset, includes the slang SystemVerilog front end) → `/usr/local` (**build in progress 2026-12-11**) | quick synthesis estimates, formal front end |
 | SymbiYosys (`sby`) | git master | `make install` → `/usr/local` | formal verification flows (M4 isolation proofs) |
 | Yices 2 | 2.8.0 | official static release → `/usr/local/bin` | SMT solver (sby default) |
 | Bitwuzla | 0.11.1 | official static release → `/usr/local/bin` | SMT solver (bit-vectors; replaces Boolector) |
@@ -17,6 +17,16 @@ newer goes to `/usr/local`, which comes first in `PATH`.
 | wabt | 1.0.42 | official release → `/usr/local/bin` | `wat2wasm`, `wasm-objdump`, `wast2json` (spec tests), `spectest-interp` |
 | wasm-tools | 1.264.0 | official release → `/usr/local/bin` | validation, printing, feature checks |
 | gtkwave | 3.3.116 | apt (already the latest stable) | waveform viewing |
+| CMake | 4.5.1 | Kitware apt repo (`apt.kitware.com`, noble) | builds Yosys ≥ 0.71 (needs ≥ 3.28) |
+| Ninja | 1.11.1 | apt | build backend |
+
+Third-party apt repos added: `apt.llvm.org` (`/etc/apt/sources.list.d/llvm-23.list`)
+and `apt.kitware.com` (`/etc/apt/sources.list.d/kitware.list`).
+
+Note: an `apt-get autoremove` during setup also removed three unrelated,
+pre-existing orphan packages (`libfwupd2`, `libllvm19`, `libwoff1`). They were
+reinstalled and re-marked as auto. **Don't run `autoremove` blindly on this
+machine.**
 
 Removed from apt in favour of the newer versions: `verilator`, `yosys`,
 `wabt`, `z3`, `boolector`, `clang`/`lld` 18.
@@ -37,7 +47,9 @@ git clone --depth 1 -b v5.054 https://github.com/verilator/verilator && cd veril
 autoconf && ./configure --prefix=/usr/local && make -j$(nproc) && sudo make install
 
 git clone --depth 1 -b v0.71 --recurse-submodules https://github.com/YosysHQ/yosys && cd yosys
-make config-gcc && make -j$(nproc) PREFIX=/usr/local && sudo make install PREFIX=/usr/local
+cmake --preset release -DCMAKE_INSTALL_PREFIX=/usr/local
+cmake --build build-rel --config Release --parallel $(nproc) && sudo cmake --install build-rel
+# (Yosys dropped the old Makefile flow: `make config-gcc` no longer exists.)
 
 git clone --depth 1 https://github.com/YosysHQ/sby && cd sby && sudo make install PREFIX=/usr/local
 ```

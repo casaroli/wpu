@@ -16,6 +16,10 @@ cores run Linux/PYNQ as the trusted host and loader. The WPU cores live in the P
 | Path | Contents |
 |---|---|
 | `docs/prototype-plan.md` | **The prototype plan**: demo, architecture, isolation mechanisms, portability, milestones M0–M6 |
+| `docs/decisions.md` | **Decision log**: every agreed decision (D-xxx) with its reasoning, plus open items |
+| `docs/converter.md` | Converter/predecoder spec: pipeline, branch resolution, image format, full/compact encoding, trust model, fusion, feature profile |
+| `docs/debugging.md` | Debugging design: halt/step/breakpoints/watchpoints, source-level via GDB remote, debug security, record/replay and reverse stepping, lockstep verification |
+| `docs/toolchain.md` | Host toolchain: versions, sources, rebuild instructions |
 | `docs/research/prior-art.md` | Survey of native Wasm hardware and hardware-assisted Wasm isolation, with takeaways |
 | `docs/hardware/ultra96-v2.md` | Board bring-up notes: connections, JTAG, UART, PYNQ, how to load bitstreams |
 | `tools/board/` | `uart.py` (run commands on the board console), `jtag_scan.sh` (list the JTAG chain) |
