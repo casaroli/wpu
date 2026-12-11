@@ -8,7 +8,7 @@ newer goes to `/usr/local`, which comes first in `PATH`.
 |---|---|---|---|
 | Vivado / Vitis | 2025.1 | AMD installer, `~/Xilinx/2025.1` | synthesis, implementation, xsim, ILA, board programming |
 | Verilator | 5.054 | built from source (git tag `v5.054`) → `/usr/local` | fast cycle-based RTL simulation, lint |
-| Yosys | 0.71 | built from source (git tag `v0.71`, CMake `release` preset, includes the slang SystemVerilog front end) → `/usr/local` (**build in progress 2026-12-11**) | quick synthesis estimates, formal front end |
+| Yosys | 0.71 | built from source (git tag `v0.71`, CMake `release` preset, includes the slang SystemVerilog front end) → `/usr/local` (verified: `yosys -V`; an sby k-induction proof with Yices passes) | quick synthesis estimates, formal front end |
 | SymbiYosys (`sby`) | git master | `make install` → `/usr/local` | formal verification flows (M4 isolation proofs) |
 | Yices 2 | 2.8.0 | official static release → `/usr/local/bin` | SMT solver (sby default) |
 | Bitwuzla | 0.11.1 | official static release → `/usr/local/bin` | SMT solver (bit-vectors; replaces Boolector) |
