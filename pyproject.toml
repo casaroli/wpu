@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wpu"
+version = "0.1.0"
+description = "WebAssembly Processing Unit: converter, image format and reference model"
+requires-python = ">=3.10"
+
+[tool.setuptools.packages.find]
+where = ["sw"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

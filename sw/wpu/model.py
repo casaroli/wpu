@@ -1,0 +1,443 @@
+"""Reference model of one WPU context (docs/isa.md, docs/converter.md §6).
+
+It executes WPU *images*, never the original Wasm, exactly as the hardware will:
+same state, same checks, same check order, same trap codes. The RTL is verified
+against it in lockstep through the commit log (D-024), and it is checked against
+Wasmtime on the original .wasm (D-011, M1).
+
+Values live in 64-bit stack slots. An i32 value is stored zero-extended;
+i32 operations read the low 32 bits.
+
+The model is also the first *manager*: it instantiates an image (memory, data
+segments, globals, table), grants import capabilities and services host calls.
+All outside input arrives through the logged host-call path (D-019).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Callable
+
+from . import isa
+from .image import I32, I64, NULL_PC, Func, Image, Import
+from .isa import Trap
+
+M32 = 0xFFFF_FFFF
+M64 = 0xFFFF_FFFF_FFFF_FFFF
+PAGE = 65536
+HOST_RETURN = -1               # return address marking a return to the host
+
+DEFAULT_STACK_SLOTS = 16384    # operand stack + locals, 64-bit slots
+DEFAULT_CALL_DEPTH = 1024
+DEFAULT_MAX_PAGES = 1024       # manager policy: at most 64 MiB of linear memory
+
+
+class TrapError(Exception):
+    def __init__(self, code: Trap, pc: int, retired: int, wasm_offset: int | None = None):
+        self.code, self.pc, self.retired, self.wasm_offset = code, pc, retired, wasm_offset
+        where = f" (wasm offset {wasm_offset:#x})" if wasm_offset is not None else ""
+        super().__init__(f"trap {code.name} at pc {pc:#06x}{where} after {retired} instructions")
+
+
+class Halted(Exception):
+    """The context stopped for the debugger (BRK)."""
+
+
+HostFn = Callable[[list[int]], list[int]]
+
+
+@dataclass
+class HostEvent:
+    """One entry of the host-call log (record/replay, D-019/D-020)."""
+    retired: int
+    kind: str                  # "call" or "grow"
+    index: int                 # import index, or 0 for memory.grow
+    args: list[int]
+    results: list[int]
+
+
+def _sx(v: int, bits: int) -> int:
+    v &= (1 << bits) - 1
+    return v - (1 << bits) if v >> (bits - 1) else v
+
+
+@dataclass
+class Context:
+    image: Image
+    imports: dict[int, HostFn] = field(default_factory=dict)
+    import_cap: int | None = None          # bitmap; None = every provided import
+    stack_slots: int = DEFAULT_STACK_SLOTS
+    call_depth: int = DEFAULT_CALL_DEPTH
+    max_pages: int = DEFAULT_MAX_PAGES
+    fuel: int | None = None
+    trace: Callable[[str], None] | None = None
+
+    def __post_init__(self):
+        img = self.image
+        self.code = img.code
+        self._decoded: dict[int, isa.Insn | Trap] = {}
+        if self.import_cap is None:
+            self.import_cap = sum(1 << i for i in self.imports if i < 64)
+        self.stack = [0] * self.stack_slots
+        self.sp = self.fp = self.nloc = 0
+        self.cstack: list[tuple[int, int, int]] = []
+        self.pc = 0
+        self.retired = 0
+        self.host_log: list[HostEvent] = []
+        self.globals = [g.init for g in img.globals]
+        self.table = list(img.table)
+        self._import_results = {im.wasm_index: img.types[im.type_id].results
+                                for im in img.imports}
+        if img.memory is not None:
+            mn, mx = img.memory
+            self.mem_max_pages = min(mx if mx is not None else 65536, self.max_pages)
+            if mn > self.mem_max_pages:
+                raise ValueError(f"module needs {mn} pages; the manager allows {self.mem_max_pages}")
+            self.mem = bytearray(mn * PAGE)
+        else:
+            self.mem_max_pages = 0
+            self.mem = bytearray()
+        for seg in img.data:
+            if seg.offset + len(seg.data) > len(self.mem):
+                raise TrapError(Trap.OOB_MEMORY, 0, 0)   # instantiation fails (Wasm 2.0)
+            self.mem[seg.offset:seg.offset + len(seg.data)] = seg.data
+        if img.start is not None:
+            self.call_index(img.start, [])
+
+    # ------------------------------------------------------------------ host API
+    def invoke(self, name: str, args: list[int]) -> list[int]:
+        e = self.image.export(name)
+        if e.kind != 0:
+            raise ValueError(f"export {name!r} is not a function")
+        return self.call_index(e.index, args)
+
+    def call_index(self, wasm_index: int, args: list[int]) -> list[int]:
+        f = self.image.func_by_wasm_index(wasm_index)
+        entry = f.stub_pc if isinstance(f, Import) else f.entry_pc
+        ftype = self.image.types[f.type_id]
+        if len(args) != len(ftype.params):
+            raise ValueError(f"function {wasm_index} takes {len(ftype.params)} arguments")
+        # The host pushes the arguments and starts a call, as the manager will.
+        self.sp = self.fp = self.nloc = 0
+        self.cstack = []
+        for v, t in zip(args, ftype.params):
+            self.stack[self.sp] = v & (M32 if t == I32 else M64)
+            self.sp += 1
+        self.pc = -1
+        self._call(entry, HOST_RETURN)
+        self._run()
+        n = len(ftype.results)
+        return [self.stack[i] & (M32 if t == I32 else M64)
+                for i, t in zip(range(n), ftype.results)]
+
+    def memory_read(self, addr: int, n: int) -> bytes:
+        return bytes(self.mem[addr:addr + n])
+
+    # ----------------------------------------------------------------- helpers
+    def _trap(self, code: Trap):
+        raise TrapError(code, self.pc, self.retired, self.image.pcmap.get(self.pc))
+
+    def _push(self, v: int):
+        if self.sp >= self.stack_slots:
+            self._trap(Trap.STACK_OVERFLOW)
+        self.stack[self.sp] = v
+        self.sp += 1
+
+    def _pop(self) -> int:
+        if self.sp <= self.fp + self.nloc:
+            self._trap(Trap.STACK_UNDERFLOW)
+        self.sp -= 1
+        return self.stack[self.sp]
+
+    def _need(self, n: int):
+        """n values must exist in the current frame's operand area."""
+        if self.sp - n < self.fp + self.nloc:
+            self._trap(Trap.STACK_UNDERFLOW)
+
+    def _branch(self, keep: int, drop: int, target: int) -> int:
+        if drop:
+            self._need(keep + drop)
+            base = self.sp - keep - drop
+            for i in range(keep):
+                self.stack[base + i] = self.stack[self.sp - keep + i]
+            self.sp -= drop
+        return target
+
+    def _call(self, target: int, ret: int):
+        ent = self._decode(target)
+        if not isinstance(ent, isa.Insn) or ent.info.name != "ENTER":
+            self._trap(Trap.BAD_CALL_TARGET)
+        if len(self.cstack) >= self.call_depth:
+            self._trap(Trap.CALL_DEPTH)
+        n_params, n_locals = ent.a, ent.b
+        self._need(n_params)
+        new_fp = self.sp - n_params
+        if self.sp + n_locals > self.stack_slots:
+            self._trap(Trap.STACK_OVERFLOW)
+        for i in range(self.sp, self.sp + n_locals):
+            self.stack[i] = 0
+        self.sp += n_locals
+        self.cstack.append((ret, self.fp, self.nloc))
+        self.fp, self.nloc = new_fp, n_params + n_locals
+        self.pc = target + ent.length
+
+    def _decode(self, pc: int) -> isa.Insn | Trap:
+        d = self._decoded.get(pc)
+        if d is None:
+            d = self._decoded[pc] = isa.decode(self.code, pc)
+        return d
+
+    def _mem_ea(self, addr: int, offset: int, size: int) -> int:
+        ea = (addr & M32) + offset
+        if ea + size > len(self.mem):
+            self._trap(Trap.OOB_MEMORY)
+        return ea
+
+    # --------------------------------------------------------------------- run
+    def _run(self):
+        """Execute until the outermost function returns to the host."""
+        while True:
+            pc = self.pc
+            insn = self._decode(pc)
+            if isinstance(insn, Trap):
+                self._trap(insn)
+            if self.fuel is not None:
+                if self.fuel == 0:
+                    self._trap(Trap.FUEL)
+            done = self._exec(insn, pc)
+            self.retired += 1
+            if self.fuel is not None:
+                self.fuel -= 1
+            if self.trace:
+                self._trace_line(pc, insn)
+            if done:
+                return
+
+    def _trace_line(self, pc: int, insn: isa.Insn):
+        tos = f"{self.stack[self.sp - 1]:x}" if self.sp > self.fp + self.nloc else "-"
+        self.trace(f"{self.retired} {pc:06x} {insn.info.name} sp={self.sp} tos={tos}"
+                   + (f" {self._last_store}" if self._last_store else ""))
+        self._last_store = None
+
+    _last_store: str | None = None
+
+    def _exec(self, i: isa.Insn, pc: int) -> bool:
+        info = i.info
+        nxt = pc + i.length
+        cls, op = info.cls, info.op
+
+        if cls == isa.Cls.ALU:
+            wide = op >> 5
+            mask, bits = (M64, 64) if wide else (M32, 32)
+            o = op & 31
+            if o < 3:
+                a = self._pop() & mask
+                if o == 0:
+                    r = bits - a.bit_length()
+                elif o == 1:
+                    r = bits if a == 0 else (a & -a).bit_length() - 1
+                else:
+                    r = a.bit_count()
+            else:
+                b = self._pop() & mask
+                a = self._pop() & mask
+                r = self._alu(ALU_NAMES[o], a, b, bits, mask)
+            self._push(r & mask)
+        elif cls == isa.Cls.CMP:
+            wide = op >> 5
+            mask, bits = (M64, 64) if wide else (M32, 32)
+            o = op & 31
+            if o == 0:
+                r = int((self._pop() & mask) == 0)
+            else:
+                b = self._pop() & mask
+                a = self._pop() & mask
+                sa, sb = _sx(a, bits), _sx(b, bits)
+                r = int({1: a == b, 2: a != b, 3: sa < sb, 4: a < b, 5: sa > sb, 6: a > b,
+                         7: sa <= sb, 8: a <= b, 9: sa >= sb, 10: a >= b}[o])
+            self._push(r)
+        elif cls == isa.Cls.VAR:
+            n = info.name
+            if n == "I32_CONST":
+                self._push(i.b)
+            elif n == "I64_CONST":
+                self._push(i.imm64)
+            elif n.startswith("LOCAL"):
+                if i.b >= self.nloc:
+                    self._trap(Trap.LOCAL_OOB)
+                slot = self.fp + i.b
+                if n == "LOCAL_GET":
+                    self._push(self.stack[slot])
+                else:
+                    v = self._pop()
+                    self.stack[slot] = v
+                    if n == "LOCAL_TEE":
+                        self._push(v)
+            else:
+                if i.b >= len(self.globals):
+                    self._trap(Trap.GLOBAL_OOB)
+                if n == "GLOBAL_GET":
+                    self._push(self.globals[i.b])
+                else:
+                    self.globals[i.b] = self._pop()
+        elif cls == isa.Cls.LOAD:
+            size, signed, wide = 1 << (op & 3), (op >> 2) & 1, (op >> 3) & 1
+            ea = self._mem_ea(self._pop(), i.b, size)
+            v = int.from_bytes(self.mem[ea:ea + size], "little")
+            if signed:
+                v = _sx(v, 8 * size)
+            self._push(v & (M64 if wide else M32))
+        elif cls == isa.Cls.STORE:
+            size = 1 << (op & 3)
+            v = self._pop()
+            ea = self._mem_ea(self._pop(), i.b, size)
+            self.mem[ea:ea + size] = (v & ((1 << 8 * size) - 1)).to_bytes(size, "little")
+            if self.trace:
+                self._last_store = f"M[{ea:x}]/{size}={v & ((1 << 8 * size) - 1):x}"
+        elif cls == isa.Cls.CONV:
+            v = self._pop()
+            r = (v & M32,                       # i32.wrap_i64
+                 _sx(v, 32) & M64,              # i64.extend_i32_s
+                 v & M32,                       # i64.extend_i32_u
+                 _sx(v, 8) & M32, _sx(v, 16) & M32,
+                 _sx(v, 8) & M64, _sx(v, 16) & M64, _sx(v, 32) & M64)[op]
+            self._push(r)
+        elif cls == isa.Cls.CTRL:
+            return self._ctrl(i, pc, nxt)
+        else:
+            self._trap(Trap.ILLEGAL_OP)
+        self.pc = nxt
+        return False
+
+    def _alu(self, name: str, a: int, b: int, bits: int, mask: int) -> int:
+        if name == "ADD":
+            return a + b
+        if name == "SUB":
+            return a - b
+        if name == "MUL":
+            return a * b
+        if name in ("DIV_S", "DIV_U", "REM_S", "REM_U"):
+            if b == 0:
+                self._trap(Trap.DIV_ZERO)
+            if name.endswith("_U"):
+                return a // b if name == "DIV_U" else a % b
+            sa, sb = _sx(a, bits), _sx(b, bits)
+            if name == "DIV_S":
+                if sa == -(1 << (bits - 1)) and sb == -1:
+                    self._trap(Trap.INT_OVERFLOW)
+                q = abs(sa) // abs(sb)
+                return q if (sa < 0) == (sb < 0) else -q
+            r = abs(sa) % abs(sb)                # remainder takes the dividend's sign
+            return -r if sa < 0 else r
+        if name == "AND":
+            return a & b
+        if name == "OR":
+            return a | b
+        if name == "XOR":
+            return a ^ b
+        k = b % bits
+        if name == "SHL":
+            return a << k
+        if name == "SHR_S":
+            return _sx(a, bits) >> k
+        if name == "SHR_U":
+            return a >> k
+        if name == "ROTL":
+            return (a << k) | (a >> (bits - k)) if k else a
+        if name == "ROTR":
+            return (a >> k) | (a << (bits - k)) if k else a
+        raise AssertionError(name)
+
+    def _ctrl(self, i: isa.Insn, pc: int, nxt: int) -> bool:
+        n = i.info.name
+        if n == "NOP":
+            pass
+        elif n == "UNREACHABLE":
+            self._trap(Trap.UNREACHABLE)
+        elif n == "BR":
+            nxt = self._branch(i.k, i.a, i.b)
+        elif n == "BR_IF":
+            if self._pop() & M32:
+                nxt = self._branch(i.k, i.a, i.b)
+        elif n == "BR_UNLESS":
+            if not self._pop() & M32:
+                nxt = self._branch(i.k, i.a, i.b)
+        elif n == "BR_TABLE":
+            idx = min(self._pop() & M32, i.b)
+            ent_pc = pc + 8 + 8 * idx
+            if ent_pc + 8 > len(self.code):
+                self._trap(Trap.CODE_OOB)
+            w0 = int.from_bytes(self.code[ent_pc:ent_pc + 4], "little")
+            tgt = int.from_bytes(self.code[ent_pc + 4:ent_pc + 8], "little")
+            nxt = self._branch((w0 >> 12) & 0xF, (w0 >> 16) & 0xFFFF, tgt)
+        elif n == "RETURN":
+            k = i.k
+            self._need(k)
+            for j in range(k):
+                self.stack[self.fp + j] = self.stack[self.sp - k + j]
+            self.sp = self.fp + k
+            ret, self.fp, self.nloc = self.cstack.pop()
+            if ret == HOST_RETURN:
+                self.pc = pc
+                return True
+            nxt = ret
+        elif n == "CALL":
+            self.pc = pc
+            self._call(i.b, nxt)
+            return False
+        elif n == "CALL_INDIRECT":
+            idx = self._pop() & M32
+            if idx >= len(self.table):
+                self._trap(Trap.INDIRECT_OOB)
+            ent_pc, tid = self.table[idx]
+            if ent_pc == NULL_PC:
+                self._trap(Trap.INDIRECT_NULL)
+            if tid != i.b:
+                self._trap(Trap.INDIRECT_TYPE)
+            self._call(ent_pc, nxt)
+            return False
+        elif n == "HOSTCALL":
+            if i.b >= 64 or not (self.import_cap >> i.b) & 1 or i.b not in self.imports:
+                self._trap(Trap.IMPORT_DENIED)
+            self._need(i.a)
+            args = self.stack[self.sp - i.a:self.sp]
+            self.sp -= i.a
+            rtypes = self._import_results.get(i.b, ())
+            results = [v & (M32 if t == I32 else M64)
+                       for v, t in zip(self.imports[i.b](list(args)), rtypes)]
+            if len(results) != i.k:
+                raise RuntimeError(f"host function {i.b} returned {len(results)} values, "
+                                   f"expected {i.k}")
+            self.host_log.append(HostEvent(self.retired, "call", i.b, list(args), results))
+            for v in results:
+                self._push(v)
+        elif n == "ENTER":
+            self._trap(Trap.ILLEGAL_OP)          # only valid as a call target
+        elif n == "BRK":
+            raise Halted(pc)
+        elif n == "DROP":
+            self._pop()
+        elif n == "SELECT":
+            c = self._pop() & M32
+            v2 = self._pop()
+            v1 = self._pop()
+            self._push(v1 if c else v2)
+        elif n == "MEMORY_SIZE":
+            self._push(len(self.mem) // PAGE)
+        elif n == "MEMORY_GROW":
+            delta = self._pop() & M32
+            old = len(self.mem) // PAGE
+            if old + delta <= self.mem_max_pages:
+                self.mem.extend(bytes(delta * PAGE))
+                r = old
+            else:
+                r = M32
+            self.host_log.append(HostEvent(self.retired, "grow", 0, [delta], [r]))
+            self._push(r)
+        else:
+            self._trap(Trap.ILLEGAL_OP)
+        self.pc = nxt
+        return False
+
+
+ALU_NAMES = isa.ALU_OPS

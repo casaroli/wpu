@@ -34,3 +34,4 @@ __pycache__/
 /build/
 *.result.xml
 __pycache__/
+*.egg-info/

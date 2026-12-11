@@ -1,0 +1,908 @@
+"""Wasm -> WPU image converter (predecoder). Spec: docs/converter.md.
+
+Parses and validates a .wasm module (feature profile v0, D-012) and emits a WPU
+image in full forms. Validation follows the algorithm in the Wasm spec appendix;
+it also yields the operand-stack height at every instruction, which is what lets
+branches carry explicit keep/drop counts.
+
+The converter is NOT trusted for isolation (D-008): the hardware checks everything
+that matters between tenants. Being correct here is about the tenant's own results.
+"""
+
+from __future__ import annotations
+
+import struct
+from dataclasses import dataclass, field
+
+from . import isa
+from .image import (I32, I64, NULL_PC, NULL_TYPE, DataSegment, Export, Func, FuncType,
+                    Global, Image, Import)
+
+PAGE = 65536
+MAX_PAGES = 65536
+MAX_LOCALS = 0xFFFF           # A/B field limits of ENTER and the frame hardware
+MAX_DROP = 0xFFFF
+
+
+class ConvertError(Exception):
+    """Base class: the module cannot be converted."""
+
+
+class InvalidModule(ConvertError):
+    """The module is not valid WebAssembly."""
+
+
+class Unsupported(ConvertError):
+    """Valid WebAssembly that is outside feature profile v0 (D-012)."""
+
+
+VALTYPES = {0x7F: I32, 0x7E: I64}
+OTHER_VALTYPES = {0x7D: "f32", 0x7C: "f64", 0x7B: "v128 (SIMD)", 0x70: "funcref",
+                  0x6F: "externref"}
+
+
+# ============================================================================ reader
+
+class Reader:
+    def __init__(self, data: bytes, pos: int = 0, end: int | None = None):
+        self.data = data
+        self.pos = pos
+        self.end = len(data) if end is None else end
+
+    def eof(self) -> bool:
+        return self.pos >= self.end
+
+    def byte(self) -> int:
+        if self.pos >= self.end:
+            raise InvalidModule(f"unexpected end of data at offset {self.pos:#x}")
+        b = self.data[self.pos]
+        self.pos += 1
+        return b
+
+    def bytes(self, n: int) -> bytes:
+        if n < 0 or self.pos + n > self.end:
+            raise InvalidModule(f"unexpected end of data at offset {self.pos:#x}")
+        v = self.data[self.pos:self.pos + n]
+        self.pos += n
+        return v
+
+    def _leb(self, bits: int, signed: bool) -> int:
+        """LEB128 with the spec's limits: at most ceil(bits/7) bytes, and the unused
+        bits of the last byte must be zero (unsigned) or a sign extension (signed)."""
+        result = shift = 0
+        start = self.pos
+        max_bytes = (bits + 6) // 7
+        for i in range(max_bytes):
+            b = self.byte()
+            payload = b & 0x7F
+            if i == max_bytes - 1:
+                if b & 0x80:
+                    raise InvalidModule(f"integer representation too long at offset {start:#x}")
+                used = bits - 7 * i               # value bits in this last byte
+                if signed:
+                    rest = payload >> (used - 1)  # sign bit and everything above it
+                    if rest not in (0, 0x7F >> (used - 1)):
+                        raise InvalidModule(f"integer too large at offset {start:#x}")
+                elif payload >> used:
+                    raise InvalidModule(f"integer too large at offset {start:#x}")
+            result |= payload << shift
+            shift += 7
+            if not b & 0x80:
+                if signed and b & 0x40:
+                    result -= 1 << shift
+                return result
+        raise AssertionError("unreachable")
+
+    def u32(self) -> int:
+        return self._leb(32, False)
+
+    def s32(self) -> int:
+        return self._leb(32, True)
+
+    def s33(self) -> int:
+        return self._leb(33, True)
+
+    def s64(self) -> int:
+        return self._leb(64, True)
+
+    def name(self) -> str:
+        raw = self.bytes(self.u32())
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError:
+            raise InvalidModule("malformed UTF-8 name") from None
+
+    def valtype(self) -> int:
+        b = self.byte()
+        if b in VALTYPES:
+            return VALTYPES[b]
+        if b in OTHER_VALTYPES:
+            raise Unsupported(f"value type {OTHER_VALTYPES[b]} is not in profile v0 "
+                              f"(offset {self.pos - 1:#x})")
+        raise InvalidModule(f"bad value type {b:#x} at offset {self.pos - 1:#x}")
+
+    def limits(self, what: str) -> tuple[int, int | None]:
+        flag = self.byte()
+        if flag == 0:
+            return self.u32(), None
+        if flag == 1:
+            mn, mx = self.u32(), self.u32()
+            return mn, mx
+        if flag in (2, 3):
+            raise Unsupported(f"shared {what} (threads) is not in profile v0")
+        if flag in (4, 5, 6, 7):
+            raise Unsupported(f"64-bit {what} (memory64) is not in profile v0")
+        raise InvalidModule(f"bad limits flag {flag:#x}")
+
+
+# ============================================================================ module
+
+@dataclass
+class Body:
+    offset: int                     # file offset of the body (after its size)
+    end: int
+    locals: list[int] = field(default_factory=list)
+    locals_offset: int = 0          # file offset of the first instruction
+
+
+@dataclass
+class Module:
+    types: list[FuncType] = field(default_factory=list)
+    imports: list[tuple[str, str, int]] = field(default_factory=list)  # (module, name, typeidx)
+    funcs: list[int] = field(default_factory=list)                     # typeidx of defined funcs
+    table: tuple[int, int | None] | None = None
+    memory: tuple[int, int | None] | None = None
+    globals: list[Global] = field(default_factory=list)
+    exports: list[Export] = field(default_factory=list)
+    start: int | None = None
+    elems: list[tuple[int, list[int]]] = field(default_factory=list)   # (offset, funcidxs)
+    datas: list[tuple[int, bytes]] = field(default_factory=list)
+    bodies: list[Body] = field(default_factory=list)
+    custom: list[tuple[str, bytes]] = field(default_factory=list)
+
+    @property
+    def n_imported_funcs(self) -> int:
+        return len(self.imports)
+
+    def func_type(self, idx: int) -> FuncType:
+        if idx < len(self.imports):
+            return self.types[self.imports[idx][2]]
+        idx -= len(self.imports)
+        if idx >= len(self.funcs):
+            raise InvalidModule(f"unknown function {idx + len(self.imports)}")
+        return self.types[self.funcs[idx]]
+
+    @property
+    def n_funcs(self) -> int:
+        return len(self.imports) + len(self.funcs)
+
+
+SECTION_ORDER = {1: 1, 2: 2, 3: 3, 4: 4, 5: 5, 6: 6, 7: 7, 8: 8, 9: 9, 12: 10, 10: 11, 11: 12}
+
+
+def parse(data: bytes) -> Module:
+    r = Reader(data)
+    if r.bytes(4) != b"\0asm":
+        raise InvalidModule("not a Wasm module (bad magic)")
+    if r.bytes(4) != b"\1\0\0\0":
+        raise InvalidModule("unsupported Wasm binary version")
+    m = Module()
+    last = 0
+    func_count = None
+    data_count = None
+    while not r.eof():
+        sid = r.byte()
+        size = r.u32()
+        start = r.pos
+        if start + size > len(data):
+            raise InvalidModule(f"section {sid} runs past the end of the module")
+        s = Reader(data, start, start + size)
+        if sid == 0:
+            name = s.name()
+            m.custom.append((name, data[s.pos:s.end]))
+            r.pos = start + size
+            continue
+        if sid not in SECTION_ORDER:
+            if sid == 13:
+                raise Unsupported("tag section (exception handling) is not in profile v0")
+            raise InvalidModule(f"unknown section id {sid}")
+        if SECTION_ORDER[sid] <= last:
+            raise InvalidModule(f"section {sid} out of order or duplicated")
+        last = SECTION_ORDER[sid]
+
+        if sid == 1:
+            for _ in range(s.u32()):
+                form = s.byte()
+                if form != 0x60:
+                    if form in (0x4E, 0x4F, 0x50, 0x5E, 0x5F):
+                        raise Unsupported("GC types are not in profile v0")
+                    raise InvalidModule(f"bad function type form {form:#x}")
+                params = tuple(s.valtype() for _ in range(s.u32()))
+                results = tuple(s.valtype() for _ in range(s.u32()))
+                if len(results) > 1:
+                    raise Unsupported("functions with more than one result (multi-value) "
+                                      "are not in profile v0")
+                m.types.append(FuncType(params, results))
+        elif sid == 2:
+            for _ in range(s.u32()):
+                mod, nm, kind = s.name(), s.name(), s.byte()
+                if kind == 0:
+                    ti = s.u32()
+                    if ti >= len(m.types):
+                        raise InvalidModule(f"import {mod}.{nm}: unknown type {ti}")
+                    m.imports.append((mod, nm, ti))
+                else:
+                    what = {1: "table", 2: "memory", 3: "global", 4: "tag"}.get(kind)
+                    if what is None:
+                        raise InvalidModule(f"bad import kind {kind}")
+                    raise Unsupported(f"import {mod}.{nm}: {what} imports are not in "
+                                      "profile v0 (only function imports)")
+        elif sid == 3:
+            n = s.u32()
+            for _ in range(n):
+                ti = s.u32()
+                if ti >= len(m.types):
+                    raise InvalidModule(f"function declares unknown type {ti}")
+                m.funcs.append(ti)
+            func_count = n
+        elif sid == 4:
+            n = s.u32()
+            if n > 1:
+                raise Unsupported("more than one table is not in profile v0")
+            for _ in range(n):
+                rt = s.byte()
+                if rt != 0x70:
+                    if rt == 0x6F:
+                        raise Unsupported("externref tables are not in profile v0")
+                    raise InvalidModule(f"bad table element type {rt:#x}")
+                mn, mx = s.limits("table")
+                if mx is not None and mx < mn:
+                    raise InvalidModule("table size minimum must not be greater than maximum")
+                m.table = (mn, mx)
+        elif sid == 5:
+            n = s.u32()
+            if n > 1:
+                raise Unsupported("more than one memory (multi-memory) is not in profile v0")
+            for _ in range(n):
+                mn, mx = s.limits("memory")
+                if mn > MAX_PAGES or (mx is not None and mx > MAX_PAGES):
+                    raise InvalidModule("memory size must be at most 65536 pages (4 GiB)")
+                if mx is not None and mx < mn:
+                    raise InvalidModule("memory size minimum must not be greater than maximum")
+                m.memory = (mn, mx)
+        elif sid == 6:
+            for _ in range(s.u32()):
+                vt = s.valtype()
+                mut = s.byte()
+                if mut not in (0, 1):
+                    raise InvalidModule("bad global mutability flag")
+                m.globals.append(Global(vt, bool(mut), _const_expr(s, vt, m)))
+        elif sid == 7:
+            names = set()
+            for _ in range(s.u32()):
+                nm, kind, idx = s.name(), s.byte(), s.u32()
+                if nm in names:
+                    raise InvalidModule(f"duplicate export name {nm!r}")
+                names.add(nm)
+                limit = {0: m.n_funcs, 1: int(m.table is not None),
+                         2: int(m.memory is not None), 3: len(m.globals)}.get(kind)
+                if limit is None:
+                    raise InvalidModule(f"bad export kind {kind}")
+                if idx >= limit:
+                    raise InvalidModule(f"export {nm!r} refers to an unknown index {idx}")
+                m.exports.append(Export(nm, kind, idx))
+        elif sid == 8:
+            idx = s.u32()
+            if idx >= m.n_funcs:
+                raise InvalidModule(f"start function {idx} does not exist")
+            t = m.func_type(idx)
+            if t.params or t.results:
+                raise InvalidModule("start function must have type [] -> []")
+            m.start = idx
+        elif sid == 9:
+            for _ in range(s.u32()):
+                flag = s.u32()
+                if flag != 0:
+                    raise Unsupported(f"element segment form {flag} (bulk memory / reference "
+                                      "types) is not in profile v0")
+                if m.table is None:
+                    raise InvalidModule("element segment without a table")
+                off = _const_expr(s, I32, m)
+                fidx = [s.u32() for _ in range(s.u32())]
+                for f in fidx:
+                    if f >= m.n_funcs:
+                        raise InvalidModule(f"element segment refers to unknown function {f}")
+                m.elems.append((off, fidx))
+        elif sid == 12:
+            data_count = s.u32()
+        elif sid == 10:
+            n = s.u32()
+            if n != (func_count or 0):
+                raise InvalidModule("function and code section have inconsistent lengths")
+            for _ in range(n):
+                b_size = s.u32()
+                b_start = s.pos
+                if b_start + b_size > s.end:
+                    raise InvalidModule("function body runs past the code section")
+                body = Body(b_start, b_start + b_size)
+                br = Reader(data, b_start, b_start + b_size)
+                total = 0
+                for _ in range(br.u32()):
+                    cnt = br.u32()
+                    vt = br.valtype()
+                    total += cnt
+                    if total > MAX_LOCALS:
+                        raise Unsupported(f"function has more than {MAX_LOCALS} locals")
+                    body.locals.extend([vt] * cnt)
+                body.locals_offset = br.pos
+                m.bodies.append(body)
+                s.pos = b_start + b_size
+        elif sid == 11:
+            n = s.u32()
+            if data_count is not None and n != data_count:
+                raise InvalidModule("data count and data section have inconsistent lengths")
+            for _ in range(n):
+                flag = s.u32()
+                if flag == 1:
+                    raise Unsupported("passive data segments (bulk memory) are not in profile v0")
+                if flag == 2:
+                    if s.u32() != 0:
+                        raise Unsupported("data segment for memory > 0 (multi-memory)")
+                elif flag != 0:
+                    raise InvalidModule(f"bad data segment flag {flag}")
+                if m.memory is None:
+                    raise InvalidModule("data segment without a memory")
+                off = _const_expr(s, I32, m)
+                m.datas.append((off, s.bytes(s.u32())))
+        if s.pos != s.end:
+            raise InvalidModule(f"section {sid} size mismatch")
+        r.pos = start + size
+
+    if len(m.bodies) != len(m.funcs):
+        raise InvalidModule("function and code section have inconsistent lengths")
+    if data_count is not None and data_count != len(m.datas):
+        raise InvalidModule("data count and data section have inconsistent lengths")
+    return m
+
+
+def _const_expr(s: Reader, vt: int, m: Module) -> int:
+    op = s.byte()
+    if op == 0x41:
+        v, t = s.s32() & 0xFFFF_FFFF, I32
+    elif op == 0x42:
+        v, t = s.s64() & 0xFFFF_FFFF_FFFF_FFFF, I64
+    elif op == 0x23:
+        raise Unsupported("global.get in a constant expression needs imported globals, "
+                          "which are not in profile v0")
+    elif op in (0x43, 0x44):
+        raise Unsupported("float constants are not in profile v0")
+    else:
+        raise InvalidModule(f"bad constant expression opcode {op:#x}")
+    if s.byte() != 0x0B:
+        raise InvalidModule("constant expression must be a single constant (extended "
+                            "constant expressions are not in profile v0)")
+    if t != vt:
+        raise InvalidModule("type mismatch in constant expression")
+    return v
+
+
+# ============================================================================ emitter
+
+@dataclass
+class Ctrl:
+    kind: str                 # "func", "block", "loop", "if", "else"
+    results: tuple[int, ...]
+    height: int               # operand-stack height at entry (excluding locals)
+    dead_entry: bool          # emission: entered while dead -> everything inside is dead
+    unreachable: bool = False  # validation: stack is polymorphic after br/return/...
+    loop_pc: int = 0
+    fixups: list[int] = field(default_factory=list)   # BR/entry pcs to patch with the end pc
+    else_fixup: int | None = None
+    targeted: bool = False    # a live branch targets this frame's end
+    if_live: bool = False
+    then_end_live: bool = False
+
+    @property
+    def label_types(self) -> tuple[int, ...]:
+        return () if self.kind == "loop" else self.results
+
+
+class Emitter:
+    def __init__(self):
+        self.code = bytearray()
+        self.pcmap: dict[int, int] = {}
+
+    @property
+    def pc(self) -> int:
+        return len(self.code)
+
+    def emit(self, name: str, wasm_off: int | None, **fields) -> int:
+        pc = self.pc
+        self.code += isa.encode(name, **fields)
+        if wasm_off is not None:
+            self.pcmap[pc] = wasm_off
+        return pc
+
+    def patch_b(self, pc: int, value: int) -> None:
+        self.code[pc + 4:pc + 8] = struct.pack("<I", value)
+
+
+UNSUPPORTED_OPS = {
+    0x06: "try (exception handling)", 0x07: "catch", 0x08: "throw", 0x09: "rethrow",
+    0x0A: "throw_ref", 0x12: "return_call (tail calls)", 0x13: "return_call_indirect (tail calls)",
+    0x14: "call_ref (function references)", 0x15: "return_call_ref", 0x18: "delegate",
+    0x19: "catch_all", 0x1C: "typed select (reference types)", 0x1F: "try_table",
+    0x25: "table.get (reference types)", 0x26: "table.set (reference types)",
+    0xD0: "ref.null (reference types)", 0xD1: "ref.is_null (reference types)",
+    0xD2: "ref.func (reference types)", 0xD3: "ref.eq", 0xD4: "ref.as_non_null",
+    0xD5: "br_on_null", 0xD6: "br_on_non_null",
+    0xFB: "GC instructions", 0xFC: "0xFC-prefixed instructions (bulk memory, saturating "
+    "float conversions, table ops)", 0xFD: "SIMD", 0xFE: "threads/atomics",
+}
+FLOAT_OPS = set(range(0x2A, 0x2C)) | set(range(0x38, 0x3A)) | {0x43, 0x44} | \
+    set(range(0x5B, 0x67)) | set(range(0x8B, 0xA7)) | set(range(0xA8, 0xAC)) | \
+    set(range(0xAE, 0xC0))
+
+# Typing of the simple (no-immediate, fixed-type) operators: wasm opcode -> (pops, push)
+_T = {}
+for _w, _t in ((0, I32), (1, I64)):
+    _base = 0x45 if not _w else 0x50
+    _T[_base] = ((_t,), I32)                              # eqz
+    for _i in range(1, 11):
+        _T[_base + _i] = ((_t, _t), I32)                  # comparisons
+    _base = 0x67 if not _w else 0x79
+    for _i in range(3):
+        _T[_base + _i] = ((_t,), _t)                      # clz ctz popcnt
+    for _i in range(3, 18):
+        _T[_base + _i] = ((_t, _t), _t)                   # binary arithmetic
+_T[0xA7] = ((I64,), I32)
+_T[0xAC] = ((I32,), I64)
+_T[0xAD] = ((I32,), I64)
+_T[0xC0] = ((I32,), I32)
+_T[0xC1] = ((I32,), I32)
+_T[0xC2] = ((I64,), I64)
+_T[0xC3] = ((I64,), I64)
+_T[0xC4] = ((I64,), I64)
+del _w, _t, _base, _i
+
+# load/store opcode -> (valtype, natural alignment log2)
+_MEM = {0x28: (I32, 2), 0x29: (I64, 3), 0x2C: (I32, 0), 0x2D: (I32, 0), 0x2E: (I32, 1),
+        0x2F: (I32, 1), 0x30: (I64, 0), 0x31: (I64, 0), 0x32: (I64, 1), 0x33: (I64, 1),
+        0x34: (I64, 2), 0x35: (I64, 2),
+        0x36: (I32, 2), 0x37: (I64, 3), 0x3A: (I32, 0), 0x3B: (I32, 1), 0x3C: (I64, 0),
+        0x3D: (I64, 1), 0x3E: (I64, 2)}
+
+UNKNOWN = None   # bottom type on a polymorphic stack
+
+
+class FuncConverter:
+    def __init__(self, conv: "Converter", fidx: int, body: Body):
+        self.c = conv
+        self.m = conv.m
+        self.e = conv.e
+        self.fidx = fidx
+        self.type = self.m.func_type(fidx)
+        self.locals = list(self.type.params) + body.locals
+        self.body = body
+        self.vals: list[int | None] = []
+        self.ctrls: list[Ctrl] = []
+        self.max_stack = 0
+
+    # -- validation helpers (spec appendix algorithm) ---------------------------
+    def err(self, msg: str, off: int) -> InvalidModule:
+        return InvalidModule(f"function {self.fidx}, offset {off:#x}: {msg}")
+
+    def push(self, t):
+        self.vals.append(t)
+        self.max_stack = max(self.max_stack, len(self.vals))
+
+    def pop(self, expect=UNKNOWN, off=0):
+        top = self.ctrls[-1]
+        if len(self.vals) == top.height:
+            if top.unreachable:
+                return expect
+            raise self.err("type mismatch: operand stack underflow", off)
+        actual = self.vals.pop()
+        if actual is not UNKNOWN and expect is not UNKNOWN and actual != expect:
+            raise self.err("type mismatch", off)
+        return actual if actual is not UNKNOWN else expect
+
+    def pop_vals(self, types, off):
+        for t in reversed(types):
+            self.pop(t, off)
+
+    def live(self) -> bool:
+        top = self.ctrls[-1]
+        return not (top.dead_entry or top.unreachable)
+
+    def set_unreachable(self):
+        top = self.ctrls[-1]
+        del self.vals[top.height:]
+        top.unreachable = True
+
+    # -- emission helpers ----------------------------------------------------
+    def emit(self, name, off, **fields):
+        if self.live():
+            return self.e.emit(name, off, **fields)
+        return None
+
+    def branch_fields(self, depth: int, off: int) -> tuple[Ctrl, int, int]:
+        if depth >= len(self.ctrls):
+            raise self.err(f"unknown label {depth}", off)
+        target = self.ctrls[-1 - depth]
+        keep = len(target.label_types)
+        drop = len(self.vals) - keep - target.height
+        if not self.live():
+            return target, 0, 0
+        if not 0 <= drop <= MAX_DROP:
+            raise Unsupported(f"function {self.fidx}: branch drops {drop} values (max {MAX_DROP})")
+        if drop == 0:
+            keep = 0          # nothing to clean up: a plain jump (converter.md §3)
+        return target, keep, drop
+
+    def emit_branch(self, name: str, depth: int, off: int) -> None:
+        """Emit BR/BR_IF to label `depth`; the stack has already been typed."""
+        target, keep, drop = self.branch_fields(depth, off)
+        if not self.live():
+            return
+        if name == "BR" and target.kind == "func":
+            self.e.emit("RETURN", off, k=keep)
+            return
+        if target.kind == "loop":
+            self.e.emit(name, off, k=keep, a=drop, b=target.loop_pc)
+        else:
+            pc = self.e.emit(name, off, k=keep, a=drop, b=0)
+            target.fixups.append(pc)
+            target.targeted = True
+
+    # -- main loop ---------------------------------------------------------------
+    def run(self) -> Func:
+        m, e = self.m, self.e
+        n_params, n_locals = len(self.type.params), len(self.body.locals)
+        entry = e.emit("ENTER", self.body.offset, a=n_params, b=n_locals,
+                       k=len(self.type.results))
+        self.ctrls.append(Ctrl("func", self.type.results, 0, False))
+        if n_params + n_locals > MAX_LOCALS:
+            raise Unsupported(f"function {self.fidx} has more than {MAX_LOCALS} locals")
+        r = Reader(self.c.data, self.body.locals_offset, self.body.end)
+
+        while True:
+            if r.eof():
+                raise self.err("function body must end with 'end'", r.pos)
+            off = r.pos
+            op = r.byte()
+
+            if op == 0x0B:                                    # end
+                if self.end(off):
+                    break
+                continue
+            if op in (0x02, 0x03, 0x04):                      # block loop if
+                bt = self.blocktype(r)
+                if op == 0x04:
+                    self.pop(I32, off)
+                live = self.live()
+                frame = Ctrl({2: "block", 3: "loop", 4: "if"}[op], bt, len(self.vals), not live)
+                if op == 0x03:
+                    frame.loop_pc = e.pc
+                if op == 0x04:
+                    frame.if_live = live
+                    if live:
+                        frame.else_fixup = e.emit("BR_UNLESS", off, b=0)
+                self.ctrls.append(frame)
+                continue
+            if op == 0x05:                                    # else
+                top = self.ctrls[-1]
+                if top.kind != "if":
+                    raise self.err("'else' without matching 'if'", off)
+                self.pop_vals(top.results, off)
+                if len(self.vals) != top.height:
+                    raise self.err("type mismatch: values remaining at end of block", off)
+                top.then_end_live = self.live()
+                if top.then_end_live:
+                    top.fixups.append(e.emit("BR", off, b=0))
+                    top.targeted = True
+                if top.else_fixup is not None:
+                    e.patch_b(top.else_fixup, e.pc)
+                    top.else_fixup = None
+                top.kind = "else"
+                top.unreachable = False
+                top.dead_entry = not top.if_live
+                continue
+
+            if op == 0x00:                                    # unreachable
+                self.emit("UNREACHABLE", off)
+                self.set_unreachable()
+            elif op == 0x01:
+                self.emit("NOP", off)
+            elif op == 0x0C:                                  # br
+                depth = r.u32()
+                target, _, _ = self.branch_fields(depth, off)
+                self.pop_vals(target.label_types, off)
+                self.vals.extend(target.label_types)
+                self.emit_branch("BR", depth, off)
+                self.set_unreachable()
+            elif op == 0x0D:                                  # br_if
+                depth = r.u32()
+                self.pop(I32, off)
+                target, _, _ = self.branch_fields(depth, off)
+                self.pop_vals(target.label_types, off)
+                self.vals.extend(target.label_types)
+                self.emit_branch("BR_IF", depth, off)
+            elif op == 0x0E:                                  # br_table
+                labels = [r.u32() for _ in range(r.u32())]
+                default = r.u32()
+                self.pop(I32, off)
+                tgt, _, _ = self.branch_fields(default, off)
+                arity = len(tgt.label_types)
+                for d in labels:
+                    t, _, _ = self.branch_fields(d, off)
+                    if len(t.label_types) != arity:
+                        raise self.err("type mismatch: br_table labels have different arities", off)
+                    saved = list(self.vals)
+                    self.pop_vals(t.label_types, off)
+                    self.vals[:] = saved
+                self.pop_vals(tgt.label_types, off)
+                self.vals.extend(tgt.label_types)
+                if self.live():
+                    if len(labels) + 1 > 0xFFFF:
+                        raise Unsupported("br_table with more than 65535 targets")
+                    e.emit("BR_TABLE", off, b=len(labels))
+                    for d in labels + [default]:
+                        target, keep, drop = self.branch_fields(d, off)
+                        if target.kind == "loop":
+                            e.emit("BR", None, k=keep, a=drop, b=target.loop_pc)
+                        else:
+                            target.fixups.append(e.emit("BR", None, k=keep, a=drop, b=0))
+                            target.targeted = True
+                self.set_unreachable()
+            elif op == 0x0F:                                  # return
+                self.pop_vals(self.type.results, off)
+                self.emit("RETURN", off, k=len(self.type.results))
+                self.set_unreachable()
+            elif op == 0x10:                                  # call
+                f = r.u32()
+                if f >= m.n_funcs:
+                    raise self.err(f"unknown function {f}", off)
+                t = m.func_type(f)
+                self.pop_vals(t.params, off)
+                if self.live():
+                    if f < m.n_imported_funcs:
+                        e.emit("HOSTCALL", off, b=f, a=len(t.params), k=len(t.results))
+                    else:
+                        pc = e.emit("CALL", off, b=0)
+                        self.c.call_fixups.append((pc, f))
+                for t_ in t.results:
+                    self.push(t_)
+            elif op == 0x11:                                  # call_indirect
+                ti = r.u32()
+                tbl = r.u32()
+                if m.table is None or tbl != 0:
+                    raise self.err("call_indirect needs table 0", off)
+                if ti >= len(m.types):
+                    raise self.err(f"unknown type {ti}", off)
+                self.pop(I32, off)
+                t = m.types[ti]
+                self.pop_vals(t.params, off)
+                self.emit("CALL_INDIRECT", off, b=self.c.canon_type(t), a=0)
+                for t_ in t.results:
+                    self.push(t_)
+            elif op == 0x1A:                                  # drop
+                self.pop(UNKNOWN, off)
+                self.emit("DROP", off)
+            elif op == 0x1B:                                  # select
+                self.pop(I32, off)
+                t1 = self.pop(UNKNOWN, off)
+                t2 = self.pop(UNKNOWN, off)
+                if t1 is not UNKNOWN and t2 is not UNKNOWN and t1 != t2:
+                    raise self.err("type mismatch in select", off)
+                self.push(t1 if t1 is not UNKNOWN else t2)
+                self.emit("SELECT", off)
+            elif op in (0x20, 0x21, 0x22):                    # local.get/set/tee
+                idx = r.u32()
+                if idx >= len(self.locals):
+                    raise self.err(f"unknown local {idx}", off)
+                t = self.locals[idx]
+                if op != 0x20:
+                    self.pop(t, off)
+                if op != 0x21:
+                    self.push(t)
+                self.emit(("LOCAL_GET", "LOCAL_SET", "LOCAL_TEE")[op - 0x20], off, b=idx)
+            elif op in (0x23, 0x24):                          # global.get/set
+                idx = r.u32()
+                if idx >= len(m.globals):
+                    raise self.err(f"unknown global {idx}", off)
+                g = m.globals[idx]
+                if op == 0x23:
+                    self.push(g.valtype)
+                    self.emit("GLOBAL_GET", off, b=idx)
+                else:
+                    if not g.mutable:
+                        raise self.err("global is immutable", off)
+                    self.pop(g.valtype, off)
+                    self.emit("GLOBAL_SET", off, b=idx)
+            elif op in _MEM:                                  # loads and stores
+                vt, natural = _MEM[op]
+                align = r.u32()
+                if align >= 64:
+                    raise Unsupported("multi-memory memarg is not in profile v0")
+                offset = r.u32()
+                if m.memory is None:
+                    raise self.err("memory instruction without a memory", off)
+                if align > natural:
+                    raise self.err("alignment must not be larger than natural", off)
+                info = isa.BY_WASM[op]
+                if info.cls == isa.Cls.LOAD:
+                    self.pop(I32, off)
+                    self.push(vt)
+                else:
+                    self.pop(vt, off)
+                    self.pop(I32, off)
+                self.emit(info.name, off, a=align, b=offset)
+            elif op in (0x3F, 0x40):                          # memory.size / memory.grow
+                if r.byte() != 0:
+                    raise Unsupported("memory index other than 0 (multi-memory)")
+                if m.memory is None:
+                    raise self.err("memory instruction without a memory", off)
+                if op == 0x40:
+                    self.pop(I32, off)
+                self.push(I32)
+                self.emit("MEMORY_SIZE" if op == 0x3F else "MEMORY_GROW", off)
+            elif op == 0x41:
+                v = r.s32()
+                self.push(I32)
+                self.emit("I32_CONST", off, b=v & 0xFFFF_FFFF)
+            elif op == 0x42:
+                v = r.s64()
+                self.push(I64)
+                self.emit("I64_CONST", off, imm64=v & 0xFFFF_FFFF_FFFF_FFFF)
+            elif op in _T:
+                pops, push = _T[op]
+                self.pop_vals(pops, off)
+                self.push(push)
+                self.emit(isa.BY_WASM[op].name, off)
+            elif op in FLOAT_OPS:
+                raise Unsupported(f"function {self.fidx}, offset {off:#x}: floating-point "
+                                  f"instruction {op:#04x} is not in profile v0")
+            elif op in UNSUPPORTED_OPS:
+                raise Unsupported(f"function {self.fidx}, offset {off:#x}: "
+                                  f"{UNSUPPORTED_OPS[op]} is not in profile v0")
+            else:
+                raise self.err(f"unknown opcode {op:#04x}", off)
+
+        if r.pos != self.body.end:
+            raise self.err("function body has bytes after its final 'end'", r.pos)
+        return Func(self.fidx, entry, self.c.canon_type(self.type), n_params, n_locals,
+                    len(self.type.results), self.max_stack)
+
+    def blocktype(self, r: Reader) -> tuple[int, ...]:
+        b = r.data[r.pos] if r.pos < r.end else None
+        if b == 0x40:
+            r.pos += 1
+            return ()
+        if b in VALTYPES:
+            r.pos += 1
+            return (VALTYPES[b],)
+        if b in OTHER_VALTYPES:
+            r.pos += 1
+            raise Unsupported(f"block type {OTHER_VALTYPES[b]} is not in profile v0")
+        idx = r.s33()
+        if idx < 0 or idx >= len(self.m.types):
+            raise InvalidModule(f"bad block type at offset {r.pos:#x}")
+        raise Unsupported("block types given by a type index (multi-value) are not in profile v0")
+
+    def end(self, off: int) -> bool:
+        """Handle 'end'. Returns True at the end of the function."""
+        e = self.e
+        top = self.ctrls[-1]
+        self.pop_vals(top.results, off)
+        if len(self.vals) != top.height:
+            raise self.err("type mismatch: values remaining at end of block", off)
+        live_at_end = self.live()
+        if top.kind == "if" and top.results:
+            raise self.err("type mismatch: 'if' without 'else' must not produce values", off)
+
+        if top.kind == "func":
+            if live_at_end or top.targeted:
+                pc = e.emit("RETURN", off, k=len(top.results))
+                for fx in top.fixups:
+                    e.patch_b(fx, pc)
+            self.ctrls.pop()
+            return True
+
+        end_pc = e.pc
+        for fx in top.fixups:
+            e.patch_b(fx, end_pc)
+        if top.else_fixup is not None:                 # 'if' without 'else'
+            e.patch_b(top.else_fixup, end_pc)
+        if top.kind == "loop":
+            end_live = live_at_end
+        elif top.kind == "if":
+            end_live = live_at_end or top.if_live or top.targeted
+        else:                                          # block, else
+            end_live = live_at_end or top.targeted
+        self.ctrls.pop()
+        self.vals.extend(top.results)
+        self.max_stack = max(self.max_stack, len(self.vals))
+        if not end_live:
+            # Nothing reaches the code after this 'end': it is dead until the parent ends.
+            self.ctrls[-1].dead_entry = True
+        return False
+
+
+class Converter:
+    def __init__(self, data: bytes, debug: bool = False):
+        self.data = data
+        self.m = parse(data)
+        self.e = Emitter()
+        self.debug = debug
+        self.type_ids: dict[tuple, int] = {}
+        self.types: list[FuncType] = []
+        self.call_fixups: list[tuple[int, int]] = []
+
+    def canon_type(self, t: FuncType) -> int:
+        key = (t.params, t.results)
+        if key not in self.type_ids:
+            self.type_ids[key] = len(self.types)
+            self.types.append(FuncType(t.params, t.results))
+        return self.type_ids[key]
+
+    def run(self) -> Image:
+        m, e = self.m, self.e
+        img = Image()
+
+        # Import stubs, for imports reachable through tables, exports or start.
+        needed = {f for _, fs in m.elems for f in fs}
+        needed |= {x.index for x in m.exports if x.kind == 0}
+        if m.start is not None:
+            needed.add(m.start)
+        for i, (mod, nm, ti) in enumerate(m.imports):
+            t = m.types[ti]
+            imp = Import(i, self.canon_type(t), mod, nm)
+            if i in needed:
+                # After ENTER the arguments are the stub's locals: push them back.
+                imp.stub_pc = e.emit("ENTER", None, a=len(t.params), b=0, k=len(t.results))
+                for j in range(len(t.params)):
+                    e.emit("LOCAL_GET", None, b=j)
+                e.emit("HOSTCALL", None, b=i, a=len(t.params), k=len(t.results))
+                e.emit("RETURN", None, k=len(t.results))
+            img.imports.append(imp)
+
+        for i, body in enumerate(m.bodies):
+            fidx = m.n_imported_funcs + i
+            img.funcs.append(FuncConverter(self, fidx, body).run())
+
+        entry = {f.wasm_index: f.entry_pc for f in img.funcs}
+        for pc, f in self.call_fixups:
+            e.patch_b(pc, entry[f])
+
+        # Table: entries are (entry pc, canonical type id); uninitialized = null.
+        if m.table is not None:
+            mn, mx = m.table
+            table = [(NULL_PC, NULL_TYPE)] * mn
+            for off, fs in m.elems:
+                if off + len(fs) > mn:
+                    # Wasm 2.0: instantiation fails ("out of bounds table access"). The
+                    # converter cannot report that as a trap, so it rejects the module.
+                    raise ConvertError("element segment does not fit in the table "
+                                       "(instantiation would trap)")
+                for j, f in enumerate(fs):
+                    pc = entry[f] if f in entry else img.imports[f].stub_pc
+                    table[off + j] = (pc, self.canon_type(m.func_type(f)))
+            img.table = table
+            img.table_max = mx
+
+        img.code = bytes(e.code)
+        img.pcmap = e.pcmap
+        img.types = self.types
+        img.memory = m.memory
+        img.globals = m.globals
+        img.data = [DataSegment(off, d) for off, d in m.datas]
+        img.exports = m.exports
+        img.start = m.start
+        img.custom = [(n, d) for n, d in m.custom if n.startswith(".debug") or n == "name"]
+        img.flags = 0x2 if self.debug else 0
+        return img
+
+
+def convert(data: bytes, debug: bool = False) -> Image:
+    return Converter(data, debug).run()
