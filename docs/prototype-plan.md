@@ -257,7 +257,7 @@ M0–M3 are prerequisites, kept as small as possible.
 
 ## 6. Decisions and open items
 All decisions are logged in **`decisions.md`**. Still open:
-1. Next board (D-004): decide after M4. KV260/KR260 is recommended.
+1. ~~Next board~~ **decided: KR260** (D-004).
 2. Bit layouts, opcode map, compact subset (D-013): in M1.
 3. XMPU/SMMU details for PL masters on Ultra96/PYNQ (D-016).
 4. LLDB/GDB support for Wasm targets and reverse execution (D-020, D-021).
