@@ -15,6 +15,7 @@ cores run Linux/PYNQ as the trusted host and loader. The WPU cores live in the P
 
 | Path | Contents |
 |---|---|
+| `docs/prototype-plan.md` | **The prototype plan**: demo, architecture, isolation mechanisms, portability, milestones M0–M6 |
 | `docs/research/prior-art.md` | Survey of native Wasm hardware and hardware-assisted Wasm isolation, with takeaways |
 | `docs/hardware/ultra96-v2.md` | Board bring-up notes: connections, JTAG, UART, PYNQ, how to load bitstreams |
 | `tools/board/` | `uart.py` (run commands on the board console), `jtag_scan.sh` (list the JTAG chain) |
@@ -24,7 +25,8 @@ cores run Linux/PYNQ as the trusted host and loader. The WPU cores live in the P
 - [x] Prior-art survey
 - [x] Board reachable over JTAG and UART (PYNQ 3.0.1)
 - [ ] USB-gadget Ethernet / SSH to the board (cable not enumerating yet)
-- [ ] "Hello PL" design: AXI-Lite register block loaded via a PYNQ Overlay
+- [x] Prototype plan (`docs/prototype-plan.md`)
+- [ ] M0: toolchain install + "Hello PL" design: AXI-Lite register block loaded via a PYNQ Overlay
 - [ ] Feature profile v0 and executable reference model (Python), with loader side tables
 - [ ] Single-context integer core RTL + cocotb/Verilator tests + spec-test subset
 - [ ] Protected memory descriptors, fuel, traps, host-call mailbox

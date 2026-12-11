@@ -30,6 +30,14 @@ First connected 2026-12-11.
   a host. The gadget `g` is bound to the UDC with functions `rndis.usb0`,
   `acm.usb0` and `mass_storage.ms0`.
 - The host has `rndis_host` and `cdc_ether`, so drivers are not the problem.
+- After both ends were replugged, the host logged **no USB event at all**, and the
+  board's UDC still said `not attached`. So VBUS never reaches the board's
+  micro-USB 3.0 device port: suspect the cable (charge-only or worn) or the hub
+  port.
+- Side effect seen on the board during the replug: its *host-side* onboard hub
+  (USB5744; USB2 half `0424:2744` plus hub controller `0424:2740`) was "disabled
+  by hub (EMI?)" and disconnected. Its USB3 half (`0424:5744`) is still there.
+  This only affects the board's USB-A ports; a reboot restores it.
 - Conclusion: a physical link problem (cable, port or seating). Once it enumerates,
   expect an RNDIS network device plus a `/dev/ttyACM*` and a mass-storage device
   on the host.
