@@ -37,17 +37,24 @@ class Unsupported(ConvertError):
 
 
 VALTYPES = {0x7F: I32, 0x7E: I64}
+F32, F64 = 0x7D, 0x7C       # only in permissive (test) mode, as opaque values
 OTHER_VALTYPES = {0x7D: "f32", 0x7C: "f64", 0x7B: "v128 (SIMD)", 0x70: "funcref",
-                  0x6F: "externref"}
+                  0x6F: "externref", 0x63: "(ref null ...) (function references/GC)",
+                  0x64: "(ref ...) (function references/GC)"}
+OTHER_VALTYPES.update({b: "reference type (GC/exceptions)" for b in range(0x69, 0x6F)})
+OTHER_VALTYPES.update({b: "reference type (GC)" for b in range(0x71, 0x75)})
+MAX_TABLE = 1 << 16           # entries; the indirect-call table lives on chip
 
 
 # ============================================================================ reader
 
 class Reader:
-    def __init__(self, data: bytes, pos: int = 0, end: int | None = None):
+    def __init__(self, data: bytes, pos: int = 0, end: int | None = None,
+                 permissive: bool = False):
         self.data = data
         self.pos = pos
         self.end = len(data) if end is None else end
+        self.permissive = permissive    # test mode: f32/f64 accepted as opaque types
 
     def eof(self) -> bool:
         return self.pos >= self.end
@@ -116,6 +123,8 @@ class Reader:
         b = self.byte()
         if b in VALTYPES:
             return VALTYPES[b]
+        if self.permissive and b in (F32, F64, 0x70, 0x6F):
+            return b
         if b in OTHER_VALTYPES:
             raise Unsupported(f"value type {OTHER_VALTYPES[b]} is not in profile v0 "
                               f"(offset {self.pos - 1:#x})")
@@ -180,8 +189,8 @@ class Module:
 SECTION_ORDER = {1: 1, 2: 2, 3: 3, 4: 4, 5: 5, 6: 6, 7: 7, 8: 8, 9: 9, 12: 10, 10: 11, 11: 12}
 
 
-def parse(data: bytes) -> Module:
-    r = Reader(data)
+def parse(data: bytes, permissive: bool = False) -> Module:
+    r = Reader(data, permissive=permissive)
     if r.bytes(4) != b"\0asm":
         raise InvalidModule("not a Wasm module (bad magic)")
     if r.bytes(4) != b"\1\0\0\0":
@@ -196,7 +205,7 @@ def parse(data: bytes) -> Module:
         start = r.pos
         if start + size > len(data):
             raise InvalidModule(f"section {sid} runs past the end of the module")
-        s = Reader(data, start, start + size)
+        s = Reader(data, start, start + size, permissive)
         if sid == 0:
             name = s.name()
             m.custom.append((name, data[s.pos:s.end]))
@@ -219,7 +228,7 @@ def parse(data: bytes) -> Module:
                     raise InvalidModule(f"bad function type form {form:#x}")
                 params = tuple(s.valtype() for _ in range(s.u32()))
                 results = tuple(s.valtype() for _ in range(s.u32()))
-                if len(results) > 1:
+                if len(results) > 1 and not permissive:
                     raise Unsupported("functions with more than one result (multi-value) "
                                       "are not in profile v0")
                 m.types.append(FuncType(params, results))
@@ -233,6 +242,9 @@ def parse(data: bytes) -> Module:
                     m.imports.append((mod, nm, ti))
                 else:
                     what = {1: "table", 2: "memory", 3: "global", 4: "tag"}.get(kind)
+                    if kind in (0x7E, 0x7F):
+                        raise Unsupported("compact import encoding (a newer proposal) is "
+                                          "not in profile v0")
                     if what is None:
                         raise InvalidModule(f"bad import kind {kind}")
                     raise Unsupported(f"import {mod}.{nm}: {what} imports are not in "
@@ -252,10 +264,15 @@ def parse(data: bytes) -> Module:
             for _ in range(n):
                 rt = s.byte()
                 if rt != 0x70:
-                    if rt == 0x6F:
-                        raise Unsupported("externref tables are not in profile v0")
+                    if rt == 0x40:
+                        raise Unsupported("tables with an initializer (function references) "
+                                          "are not in profile v0")
+                    if rt in OTHER_VALTYPES:
+                        raise Unsupported(f"{OTHER_VALTYPES[rt]} tables are not in profile v0")
                     raise InvalidModule(f"bad table element type {rt:#x}")
                 mn, mx = s.limits("table")
+                if mn > MAX_TABLE:
+                    raise Unsupported(f"table of {mn} entries (the WPU supports {MAX_TABLE})")
                 if mx is not None and mx < mn:
                     raise InvalidModule("table size minimum must not be greater than maximum")
                 m.table = (mn, mx)
@@ -301,18 +318,7 @@ def parse(data: bytes) -> Module:
             m.start = idx
         elif sid == 9:
             for _ in range(s.u32()):
-                flag = s.u32()
-                if flag != 0:
-                    raise Unsupported(f"element segment form {flag} (bulk memory / reference "
-                                      "types) is not in profile v0")
-                if m.table is None:
-                    raise InvalidModule("element segment without a table")
-                off = _const_expr(s, I32, m)
-                fidx = [s.u32() for _ in range(s.u32())]
-                for f in fidx:
-                    if f >= m.n_funcs:
-                        raise InvalidModule(f"element segment refers to unknown function {f}")
-                m.elems.append((off, fidx))
+                _elem_segment(s, m, permissive)
         elif sid == 12:
             data_count = s.u32()
         elif sid == 10:
@@ -325,7 +331,7 @@ def parse(data: bytes) -> Module:
                 if b_start + b_size > s.end:
                     raise InvalidModule("function body runs past the code section")
                 body = Body(b_start, b_start + b_size)
-                br = Reader(data, b_start, b_start + b_size)
+                br = Reader(data, b_start, b_start + b_size, permissive)
                 total = 0
                 for _ in range(br.u32()):
                     cnt = br.u32()
@@ -365,6 +371,51 @@ def parse(data: bytes) -> Module:
     return m
 
 
+def _elem_segment(s: Reader, m: Module, permissive: bool) -> None:
+    """Element segment, all eight encodings. Active segments for table 0 are kept
+    (forms 2/4/6 are Wasm 2.0 encodings of the same MVP meaning); declarative
+    segments have no run-time effect; passive ones need table.init (bulk memory)."""
+    flag = s.u32()
+    if flag > 7:
+        raise InvalidModule(f"bad element segment flag {flag}")
+    passive_or_decl, explicit_table, exprs = flag & 1, flag & 2, flag & 4
+    if not passive_or_decl:
+        if explicit_table and s.u32() != 0:
+            raise Unsupported("element segment for a table other than 0")
+        if m.table is None:
+            raise InvalidModule("element segment without a table")
+        off = _const_expr(s, I32, m)
+    if flag & 3:                                  # elemkind / reftype present
+        kind = s.byte()
+        if exprs and kind != 0x70:
+            raise Unsupported("element segment of a non-funcref type")
+        if not exprs and kind != 0x00:
+            raise InvalidModule(f"bad element kind {kind:#x}")
+    funcs: list[int | None] = []
+    for _ in range(s.u32()):
+        if exprs:
+            op = s.byte()
+            if op == 0xD2:
+                f = s.u32()
+            elif op == 0xD0:
+                if s.byte() != 0x70:
+                    raise Unsupported("element expression of a non-funcref type")
+                f = None
+            else:
+                raise Unsupported(f"element expression {op:#x} is not in profile v0")
+            if s.byte() != 0x0B:
+                raise Unsupported("extended element expressions are not in profile v0")
+        else:
+            f = s.u32()
+        if f is not None and f >= m.n_funcs:
+            raise InvalidModule(f"element segment refers to unknown function {f}")
+        funcs.append(f)
+    if not passive_or_decl:
+        m.elems.append((off, funcs))
+    elif not explicit_table and not permissive:   # flags 1 and 5: passive
+        raise Unsupported("passive element segments (bulk memory) are not in profile v0")
+
+
 def _const_expr(s: Reader, vt: int, m: Module) -> int:
     op = s.byte()
     if op == 0x41:
@@ -374,13 +425,26 @@ def _const_expr(s: Reader, vt: int, m: Module) -> int:
     elif op == 0x23:
         raise Unsupported("global.get in a constant expression needs imported globals, "
                           "which are not in profile v0")
+    elif op in (0xD0, 0xD2):
+        if op == 0xD0:
+            s.byte()                           # heap type
+        else:
+            s.u32()                            # function index
+        if not s.permissive:
+            raise Unsupported("reference constants (reference types) are not in profile v0")
+        v, t = 0, vt                           # opaque in permissive (test) mode
+    elif op in (0x43, 0x44) and s.permissive:
+        n = 4 if op == 0x43 else 8
+        v, t = int.from_bytes(s.bytes(n), "little"), (F32 if op == 0x43 else F64)
     elif op in (0x43, 0x44):
         raise Unsupported("float constants are not in profile v0")
     else:
         raise InvalidModule(f"bad constant expression opcode {op:#x}")
-    if s.byte() != 0x0B:
-        raise InvalidModule("constant expression must be a single constant (extended "
-                            "constant expressions are not in profile v0)")
+    nxt = s.byte()
+    if nxt != 0x0B:
+        if nxt in (0x23, 0x41, 0x42, 0x6A, 0x6B, 0x6C, 0x7C, 0x7D, 0x7E):
+            raise Unsupported("extended constant expressions are not in profile v0")
+        raise InvalidModule("constant expression must end after one constant")
     if t != vt:
         raise InvalidModule("type mismatch in constant expression")
     return v
@@ -487,6 +551,8 @@ class FuncConverter:
         self.vals: list[int | None] = []
         self.ctrls: list[Ctrl] = []
         self.max_stack = 0
+        self.callees: set[int] = set()
+        self.uses_indirect = False
 
     # -- validation helpers (spec appendix algorithm) ---------------------------
     def err(self, msg: str, off: int) -> InvalidModule:
@@ -558,13 +624,16 @@ class FuncConverter:
     # -- main loop ---------------------------------------------------------------
     def run(self) -> Func:
         m, e = self.m, self.e
+        if len(self.type.results) > 1:
+            raise Unsupported("functions with more than one result (multi-value) are not "
+                              "in profile v0")
         n_params, n_locals = len(self.type.params), len(self.body.locals)
         entry = e.emit("ENTER", self.body.offset, a=n_params, b=n_locals,
                        k=len(self.type.results))
         self.ctrls.append(Ctrl("func", self.type.results, 0, False))
         if n_params + n_locals > MAX_LOCALS:
             raise Unsupported(f"function {self.fidx} has more than {MAX_LOCALS} locals")
-        r = Reader(self.c.data, self.body.locals_offset, self.body.end)
+        r = Reader(self.c.data, self.body.locals_offset, self.body.end, self.c.permissive)
 
         while True:
             if r.eof():
@@ -664,7 +733,10 @@ class FuncConverter:
                 if f >= m.n_funcs:
                     raise self.err(f"unknown function {f}", off)
                 t = m.func_type(f)
+                if len(t.results) > 1:
+                    raise Unsupported("calls to multi-value functions are not in profile v0")
                 self.pop_vals(t.params, off)
+                self.callees.add(f)
                 if self.live():
                     if f < m.n_imported_funcs:
                         e.emit("HOSTCALL", off, b=f, a=len(t.params), k=len(t.results))
@@ -682,7 +754,10 @@ class FuncConverter:
                     raise self.err(f"unknown type {ti}", off)
                 self.pop(I32, off)
                 t = m.types[ti]
+                if len(t.results) > 1:
+                    raise Unsupported("calls to multi-value functions are not in profile v0")
                 self.pop_vals(t.params, off)
+                self.uses_indirect = True
                 self.emit("CALL_INDIRECT", off, b=self.c.canon_type(t), a=0)
                 for t_ in t.results:
                     self.push(t_)
@@ -830,9 +905,10 @@ class FuncConverter:
 
 
 class Converter:
-    def __init__(self, data: bytes, debug: bool = False):
+    def __init__(self, data: bytes, debug: bool = False, permissive: bool = False):
         self.data = data
-        self.m = parse(data)
+        self.permissive = permissive
+        self.m = parse(data, permissive)
         self.e = Emitter()
         self.debug = debug
         self.type_ids: dict[tuple, int] = {}
@@ -851,7 +927,7 @@ class Converter:
         img = Image()
 
         # Import stubs, for imports reachable through tables, exports or start.
-        needed = {f for _, fs in m.elems for f in fs}
+        needed = {f for _, fs in m.elems for f in fs if f is not None}
         needed |= {x.index for x in m.exports if x.kind == 0}
         if m.start is not None:
             needed.add(m.start)
@@ -867,9 +943,29 @@ class Converter:
                 e.emit("RETURN", None, k=len(t.results))
             img.imports.append(imp)
 
+        stubbed: set[int] = set()
+        graph: dict[int, tuple[set[int], bool]] = {}
         for i, body in enumerate(m.bodies):
             fidx = m.n_imported_funcs + i
-            img.funcs.append(FuncConverter(self, fidx, body).run())
+            fc = FuncConverter(self, fidx, body)
+            mark = (len(e.code), dict(e.pcmap), len(self.call_fixups))
+            try:
+                img.funcs.append(fc.run())
+                graph[fidx] = (fc.callees, fc.uses_indirect)
+            except Unsupported:
+                if not self.permissive:
+                    raise
+                # Test mode: replace the function by a stub that traps if it is ever run.
+                del e.code[mark[0]:]
+                e.pcmap = mark[1]
+                del self.call_fixups[mark[2]:]
+                t = m.func_type(fidx)
+                pc = e.emit("ENTER", body.offset, a=len(t.params), b=0,
+                            k=min(len(t.results), 15))
+                e.emit("UNREACHABLE", body.offset)
+                img.funcs.append(Func(fidx, pc, self.canon_type(t), len(t.params), 0,
+                                      len(t.results), 0))
+                stubbed.add(fidx)
 
         entry = {f.wasm_index: f.entry_pc for f in img.funcs}
         for pc, f in self.call_fixups:
@@ -886,6 +982,9 @@ class Converter:
                     raise ConvertError("element segment does not fit in the table "
                                        "(instantiation would trap)")
                 for j, f in enumerate(fs):
+                    if f is None:
+                        table[off + j] = (NULL_PC, NULL_TYPE)
+                        continue
                     pc = entry[f] if f in entry else img.imports[f].stub_pc
                     table[off + j] = (pc, self.canon_type(m.func_type(f)))
             img.table = table
@@ -901,8 +1000,29 @@ class Converter:
         img.start = m.start
         img.custom = [(n, d) for n, d in m.custom if n.startswith(".debug") or n == "name"]
         img.flags = 0x2 if self.debug else 0
+        if self.permissive:
+            img.tainted = _taint(stubbed, graph, {f for _, fs in m.elems for f in fs})
+            # Imports with types outside v0 can only be reached through stubs or taint.
         return img
 
 
-def convert(data: bytes, debug: bool = False) -> Image:
-    return Converter(data, debug).run()
+def _taint(stubbed: set[int], graph: dict[int, tuple[set[int], bool]],
+           in_table: set[int]) -> set[int]:
+    """Functions that are stubs or can reach one (directly, or through the table)."""
+    tainted = set(stubbed)
+    changed = True
+    while changed:
+        changed = False
+        table_tainted = bool(tainted & in_table)
+        for f, (callees, indirect) in graph.items():
+            if f not in tainted and (callees & tainted or (indirect and table_tainted)):
+                tainted.add(f)
+                changed = True
+    return tainted
+
+
+def convert(data: bytes, debug: bool = False, permissive: bool = False) -> Image:
+    """Convert a module. permissive=True is for tests only: functions that use
+    unsupported features become trapping stubs, listed in image.tainted together
+    with every function that can reach them."""
+    return Converter(data, debug, permissive).run()

@@ -97,6 +97,7 @@ class Image:
     pcmap: dict[int, int] = field(default_factory=dict)          # pc -> Wasm byte offset
     custom: list[tuple[str, bytes]] = field(default_factory=list)
     flags: int = 0
+    tainted: set[int] = field(default_factory=set)   # permissive (test) mode only; not serialized
 
     # -- lookups used by the manager --------------------------------------------
     def func_by_wasm_index(self, idx: int) -> Func | Import:
