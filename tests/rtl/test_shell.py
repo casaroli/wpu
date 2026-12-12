@@ -24,73 +24,82 @@ sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
 
 import cocotb  # noqa: E402
 from cocotb.task import bridge, resume  # noqa: E402
-from cocotb.triggers import ClockCycles, FallingEdge, First, Timer  # noqa: E402
+from cocotb.triggers import ClockCycles, FallingEdge, First, Lock, Timer  # noqa: E402
+from cocotb.utils import get_sim_time  # noqa: E402
 
 from wpu.device import Transport  # noqa: E402
 
 BUILD = ROOT / "build" / "sim" / "shell"
 CORPUS = Path(os.environ.get("WPU_CORPUS", ROOT / "build" / "corpus" / "m1.pkl"))
 BUILD_ID = 0x5157_0001
-BOARD = {"CODE_AW": 16, "STACK_AW": 14, "CSTACK_AW": 10, "GLOBALS_AW": 10,
+BOARD = {"NCTX": 8, "CODE_AW": 16, "STACK_AW": 14, "CSTACK_AW": 10, "GLOBALS_AW": 10,
          "TABLE_AW": 12, "MEM_AW": 19}
 
 
 class AxiSim(Transport):
-    """AXI4-Lite master on the simulated shell, callable from a bridge thread."""
+    """AXI4-Lite master on the simulated shell, callable from bridge threads (one
+    transaction at a time, like the PS master port)."""
 
     def __init__(self, dut):
         self.dut = dut
         self.clk = dut.clk
+        self.lock = Lock()
         self.ops = 0
 
     async def _read(self, addr: int) -> int:
         d = self.dut
-        await FallingEdge(self.clk)
-        d.s_axil_araddr.value = addr
-        d.s_axil_arvalid.value = 1
-        while not d.s_axil_arready.value:
+        async with self.lock:
             await FallingEdge(self.clk)
-        await FallingEdge(self.clk)                   # accepted at the rising edge between
-        d.s_axil_arvalid.value = 0
-        d.s_axil_rready.value = 1
-        while not d.s_axil_rvalid.value:
+            d.s_axil_araddr.value = addr
+            d.s_axil_arvalid.value = 1
+            while not d.s_axil_arready.value:
+                await FallingEdge(self.clk)
+            await FallingEdge(self.clk)               # accepted at the rising edge between
+            d.s_axil_arvalid.value = 0
+            d.s_axil_rready.value = 1
+            while not d.s_axil_rvalid.value:
+                await FallingEdge(self.clk)
+            v = int(d.s_axil_rdata.value)
+            assert int(d.s_axil_rresp.value) == 0
             await FallingEdge(self.clk)
-        v = int(d.s_axil_rdata.value)
-        assert int(d.s_axil_rresp.value) == 0
-        await FallingEdge(self.clk)
-        d.s_axil_rready.value = 0
+            d.s_axil_rready.value = 0
         self.ops += 1
         return v
 
     async def _write(self, addr: int, value: int, strb: int = 0xF) -> None:
         d = self.dut
-        await FallingEdge(self.clk)
-        d.s_axil_awaddr.value = addr
-        d.s_axil_awvalid.value = 1
-        d.s_axil_wdata.value = value
-        d.s_axil_wstrb.value = strb
-        d.s_axil_wvalid.value = 1
-        aw = w = False
-        while not (aw and w):
-            aw = aw or bool(d.s_axil_awready.value)
-            w = w or bool(d.s_axil_wready.value)
+        async with self.lock:
             await FallingEdge(self.clk)
-            if aw:
-                d.s_axil_awvalid.value = 0
-            if w:
-                d.s_axil_wvalid.value = 0
-        d.s_axil_bready.value = 1
-        while not d.s_axil_bvalid.value:
+            d.s_axil_awaddr.value = addr
+            d.s_axil_awvalid.value = 1
+            d.s_axil_wdata.value = value & 0xFFFF_FFFF
+            d.s_axil_wstrb.value = strb
+            d.s_axil_wvalid.value = 1
+            aw = w = False
+            while not (aw and w):
+                aw = aw or bool(d.s_axil_awready.value)
+                w = w or bool(d.s_axil_wready.value)
+                await FallingEdge(self.clk)
+                if aw:
+                    d.s_axil_awvalid.value = 0
+                if w:
+                    d.s_axil_wvalid.value = 0
+            d.s_axil_bready.value = 1
+            while not d.s_axil_bvalid.value:
+                await FallingEdge(self.clk)
+            assert int(d.s_axil_bresp.value) == 0
             await FallingEdge(self.clk)
-        assert int(d.s_axil_bresp.value) == 0
-        await FallingEdge(self.clk)
-        d.s_axil_bready.value = 0
+            d.s_axil_bready.value = 0
         self.ops += 1
 
-    async def _wait_stop(self, cycles: int) -> bool:
-        if self.dut.o_running.value:
-            await First(FallingEdge(self.dut.o_running), Timer(10 * cycles, unit="ns"))
-        return not self.dut.o_running.value
+    async def _wait_stop(self, ctx: int, cycles: int) -> bool:
+        end = get_sim_time("ns") + 10 * cycles
+        while (int(self.dut.o_run.value) >> ctx) & 1:
+            left = end - get_sim_time("ns")
+            if left <= 0:
+                return False
+            await First(self.dut.o_run.value_change, Timer(left, unit="ns"))
+        return True
 
     # blocking API (wpu.device.Transport)
     def read(self, addr: int) -> int:
@@ -102,8 +111,8 @@ class AxiSim(Transport):
     def write_strb(self, addr: int, value: int, strb: int) -> None:
         resume(self._write)(addr, value, strb)
 
-    def wait_stop(self, timeout_s: float) -> bool:
-        return resume(self._wait_stop)(int(min(timeout_s, 5.0) * 100e6))
+    def wait_stop(self, ctx: int, timeout_s: float) -> bool:
+        return resume(self._wait_stop)(ctx, int(min(timeout_s, 5.0) * 100e6))
 
 
 async def _setup(dut) -> AxiSim:
@@ -122,63 +131,77 @@ async def _setup(dut) -> AxiSim:
 
 @cocotb.test()
 async def shell_registers(dut):
-    """Identity, board capacities, partial writes dropped, STATE rules, SIG/STOP."""
-    from wpu.device import CORE_ID, Device, S_HALTED, S_READY
+    """Identity, board capacities, partial writes dropped, per-context registers,
+    STATE rules, SIG/STOP, physical pool access."""
+    from wpu.device import CORE_ID, CTX_REGS, R, REG, S_HALTED, S_READY, VERSION, Wpu
     t = await _setup(dut)
 
     def body():
-        dev = Device(t)
-        info = dev.info()
-        assert info["ID"] == CORE_ID and info["VERSION"] == 3, info
-        assert info["BUILD"] == BUILD_ID, info
+        wpu = Wpu(t)
+        info = wpu.info()
+        assert info["ID"] == CORE_ID and info["VERSION"] == VERSION, info
+        assert info["BUILD"] == BUILD_ID and info["NCTX"] == BOARD["NCTX"], info
         for k, aw in (("CODE_MAX", "CODE_AW"), ("STACK_MAX", "STACK_AW"),
                       ("CSTACK_MAX", "CSTACK_AW"), ("GLOBALS_MAX", "GLOBALS_AW"),
                       ("TABLE_MAX", "TABLE_AW"), ("MEM_MAX", "MEM_AW")):
             assert info[k] == 1 << BOARD[aw], (k, info[k])
-        dev.set("ENTRY", 0x1234_5678)
-        t.write_strb(0x01C, 0xFFFF_FFFF, 0x3)              # partial write: dropped
-        assert dev.reg("ENTRY") == 0x1234_5678
-        dev.set64("SIG", 0x0123_4567_89AB_CDEF)
-        assert dev.reg64("SIG") == 0x0123_4567_89AB_CDEF
-        dev.set64("STOP", 0xFEDC_BA98_7654_3210)
-        assert dev.reg64("STOP") == 0xFEDC_BA98_7654_3210
-        dev.set("STATE", 1)                                 # cannot force RUNNING
-        assert dev.state == S_READY
-        dev.set("STATE", S_HALTED)                          # HALTED is allowed (checkpoints)
-        assert dev.state == S_HALTED
-        dev.set("STATE", S_READY)
-        dev.wr(0x0800_0000 + 64, 0xDEAD_BEEF)               # memory region at 0x0800_0000
-        assert dev.rd(0x0800_0000 + 64) == 0xDEAD_BEEF
-        t.write_strb(0x0800_0000 + 64, 0, 0x1)
-        assert dev.rd(0x0800_0000 + 64) == 0xDEAD_BEEF
+        d0, d7 = wpu.contexts[0], wpu.contexts[7]
+        d0.set("ENTRY", 0x1234_5678)
+        d7.set("ENTRY", 0x0BAD_F00D)
+        t.write_strb(REG | CTX_REGS | R["ENTRY"], 0xFFFF_FFFF, 0x3)   # partial: dropped
+        assert (d0.reg("ENTRY"), d7.reg("ENTRY")) == (0x1234_5678, 0x0BAD_F00D)
+        d0.set64("SIG", 0x0123_4567_89AB_CDEF)
+        assert d0.reg64("SIG") == 0x0123_4567_89AB_CDEF
+        d0.set64("STOP", 0xFEDC_BA98_7654_3210)
+        assert d0.reg64("STOP") == 0xFEDC_BA98_7654_3210
+        d0.set("STATE", 1)                                  # cannot force RUNNING
+        assert d0.state == S_READY
+        d0.set("STATE", S_HALTED)                           # HALTED is allowed (checkpoints)
+        assert d0.state == S_HALTED
+        d0.set("STATE", S_READY)
+        top = 0x0800_0000 + (1 << BOARD["MEM_AW"]) - 4      # last word of the memory pool
+        for a in (0x0800_0000 + 64, top):
+            d0.wr(a, 0xDEAD_BEEF)
+            assert d0.rd(a) == 0xDEAD_BEEF
+            t.write_strb(a, 0, 0x1)
+            assert d0.rd(a) == 0xDEAD_BEEF
     await bridge(body)()
 
 
 @cocotb.test()
 async def shell_corpus(dut):
-    """Recorded M1 contexts through AXI with the board driver: outcomes, commit
-    signatures, globals and all of linear memory equal the model's."""
+    """Recorded M1 contexts through AXI with the board's manager, WPU_SHELL_LANES
+    contexts side by side (default 2, so most records fit their share of the pools):
+    outcomes, commit signatures, globals and all of linear memory equal the model's."""
     from tests.common.record import load
-    from wpu.device import Device, ReplayStats, replay
+    from tests.common.simcore import run_jobs
+    from wpu.device import ReplayStats, Wpu, replay
     t = await _setup(dut)
     every = int(os.environ.get("WPU_SHELL_EVERY", "6"))
+    lanes = int(os.environ.get("WPU_SHELL_LANES", "2"))
     recs = load(CORPUS)[::every]
-    stats = ReplayStats()
+    wpu = (await run_jobs([lambda: Wpu(t)]))[0]
+    devs = (await run_jobs([lambda: wpu.carve(lanes)]))[0]
+    stats = [ReplayStats() for _ in devs]
+    t0 = time.monotonic()
 
-    def body():
-        dev = Device(t)
-        t0 = time.monotonic()
-        for i, rec in enumerate(recs):
-            replay(dev, rec, stats)
-            if i % 50 == 0:
-                dut._log.info(f"{i}/{len(recs)} {rec.name}: {stats.calls} calls, "
-                              f"{stats.retired} instructions, {time.monotonic() - t0:.0f} s")
-    await bridge(body)()
-    dut._log.info(f"shell corpus: {stats.jobs} contexts ({stats.clamped} with board limits), "
-                  f"{stats.calls} calls, {stats.retired} instructions, {stats.cycles} cycles "
-                  f"({stats.cycles / max(1, stats.retired):.2f} per instruction); "
-                  f"skipped {stats.skipped}")
-    assert stats.calls > 0
+    def lane(k):
+        def f():
+            for i, rec in enumerate(recs[k::lanes]):
+                replay(devs[k], rec, stats[k])
+                if k == 0 and i % 25 == 0:
+                    dut._log.info(f"lane 0: {i}/{len(recs) // lanes} {rec.name}: "
+                                  f"{stats[k].calls} calls, {time.monotonic() - t0:.0f} s")
+        return f
+    await run_jobs([lane(k) for k in range(lanes)])
+    st = ReplayStats()
+    for s in stats:
+        st.add(s)
+    dut._log.info(f"shell corpus: {lanes} lanes, {st.jobs} contexts ({st.clamped} with "
+                  f"board limits), {st.calls} calls, {st.retired} instructions, "
+                  f"{st.cycles} cycles ({st.cycles / max(1, st.retired):.2f} per instruction "
+                  f"while in the core); skipped {st.skipped}")
+    assert st.calls > 0
 
 
 WAT_DEBUG = (ROOT / "tests" / "programs" / "debug_demo.wat").read_text()
@@ -191,7 +214,7 @@ async def debug_session(dut):
     re-execution answers host calls from the log (the host function runs once per call)."""
     import wasmtime
     from wpu.convert import convert
-    from wpu.device import S_DONE, S_HALTED, Device, Session
+    from wpu.device import S_DONE, S_HALTED, Session, Wpu
     from wpu.model import Context
     t = await _setup(dut)
     img = convert(wasmtime.wat2wasm(WAT_DEBUG))
@@ -208,7 +231,7 @@ async def debug_session(dut):
         return [args[0] * 3 + 1]
 
     def body():
-        dev = Device(t)
+        dev = Wpu(t).carve(1)[0]
         dev.load(Context(img, imports={0: h}), 1, {0: h})
         f = img.func_by_wasm_index(img.export("run").index)
         s = Session(dev, f.entry_pc, [n], img.types[f.type_id].params, checkpoint_every=16)
@@ -230,7 +253,7 @@ async def debug_session(dut):
             check(k)
         assert s.cont() == S_DONE
         assert dev.retired == total
-        assert dev.rd64(0x0200_0000, 0) & 0xFFFF_FFFF == result[0]
+        assert dev.rd64(dev.STACK, 0) & 0xFFFF_FFFF == result[0]
         assert dev.reg64("SIG") == ctx.signature
         assert host_calls == list(range(n)), host_calls     # never re-run by replays
         dut._log.info(f"debug session: {total} instructions, {len(s.checkpoints)} checkpoints, "
@@ -248,7 +271,7 @@ def test_shell_verilator():
     BUILD.mkdir(parents=True, exist_ok=True)
     runner = get_runner("verilator")
     runner.build(
-        sources=[ROOT / "rtl/core/wpu_isa_pkg.sv", ROOT / "rtl/core/wpu_ram.sv",
+        sources=[ROOT / "rtl/core/wpu_isa_pkg.sv", ROOT / "rtl/core/wpu_ram2.sv",
                  ROOT / "rtl/core/wpu_core.sv", ROOT / "rtl/shell/axi/axil_wpu.sv",
                  ROOT / "tests/rtl/wpu_shell_tb.sv"],
         hdl_toplevel="wpu_shell_tb",

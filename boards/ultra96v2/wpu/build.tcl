@@ -1,4 +1,4 @@
-# M3 WPU overlay for the Ultra96-v2: Zynq US+ PS + core v0 (axil_wpu) on M_AXI_HPM0_FPD.
+# M4 WPU overlay for the Ultra96-v2: Zynq US+ PS + 8-context core (axil_wpu) on M_AXI_HPM0_FPD.
 #
 # Usage (from the repo root; `make wpu` does this):
 #   vivado -mode batch -nojournal -nolog -source boards/ultra96v2/wpu/build.tcl \
@@ -24,7 +24,7 @@ set_property board_part $board [current_project]
 
 add_files -norecurse [list \
     $root/rtl/core/wpu_isa_pkg.sv \
-    $root/rtl/core/wpu_ram.sv \
+    $root/rtl/core/wpu_ram2.sv \
     $root/rtl/core/wpu_core.sv \
     $root/rtl/shell/axi/axil_wpu.sv \
     $root/boards/ultra96v2/wpu/wpu_top.v]

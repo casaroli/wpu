@@ -266,84 +266,37 @@ async def halt_and_memory(dut):
     await run_jobs([body])
 
 
-ISOLATION = [  # name, module, export, args, granted imports, expected trap
-    ("fib", lambda: _c("fib"), "fib_iter", [90], (), None),
-    ("crc32", lambda: _c("crc32"), "crc32", [2000], (), None),
-    ("hello", lambda: _wasm("hello"), "run", [3], ("env.print",), None),
-    ("evil_oob", lambda: _wasm("evil_oob"), "run", [60000], (), "OOB_MEMORY"),
-    ("evil_spin", lambda: _wasm("evil_spin"), "run", [], (), None),
-    ("evil_import", lambda: _wasm("evil_import"), "run", [], ("env.print",), "IMPORT_DENIED"),
-    ("evil_indirect", lambda: _wasm("evil_indirect"), "run", [], (), "INDIRECT_TYPE"),
-    ("evil_stack", lambda: _wasm("evil_stack"), "run", [0], (), "CALL_DEPTH"),
-]
+def _tenant_modules() -> dict:
+    """The isolation scenario's modules (wpu.tenants), built like the board's."""
+    from wpu.tenants import TENANTS
+    return {t.name: _c(t.name) if t.name in ("fib", "crc32") else _wasm(t.name)
+            for t in TENANTS}
 
 
 @cocotb.test()
 async def isolation(dut):
-    """The demo: well-behaved and hostile tenants at once. Each evil module is
-    stopped by its own check; every tenant's outcome, commit signature and memory
-    equal a run of that module alone on the model."""
+    """The demo (wpu.tenants): well-behaved and hostile tenants at once. Each evil
+    module is stopped by its own check; every tenant's outcome, commit signature and
+    memory equal a run of that module alone on the model."""
     from tests.common.simcore import run_jobs
+    from wpu import tenants
     from wpu.convert import convert
-    from wpu.device import CMD_RESUME, CTRL_YIELD, Program, Wpu, compare_memory, model_outcome
-    from wpu.isa import Trap
-    from wpu.model import Context
+    from wpu.device import Wpu
     t, _ = await _setup(dut)
     printed = []
-    images = {name: convert(mk()) for name, mk, *_ in ISOLATION}
+    modules = {k: convert(v) for k, v in _tenant_modules().items()}
 
     def body():
         wpu = Wpu(t)
-        wpu.gset("QUANTUM", 16)
-        progs = {}
-        for i, (name, _, fn, args, grant, _) in enumerate(ISOLATION):
-            def pr(a, i=i):
-                printed.append((i, a[1]))
-                return []
-            p = Program(wpu, images[name], {k: pr for k in grant}, ctx=i, name=name)
-            if name == "crc32":
-                p.invoke("init")
-                p.invoke("fill", 7, 2000)
-            progs[name] = p
-        for name, _, fn, args, _, _ in ISOLATION:
-            fuel = 5000 if name == "evil_spin" else None
-            progs[name].start(fn, *args, fuel=fuel, ctrl=CTRL_YIELD if fuel else 0)
-        out = {name: progs[name].wait() for name, *_ in ISOLATION}
-        spin = progs["evil_spin"]                 # yielded: top up twice, then kill it
-        for _ in range(2):
-            assert out["evil_spin"].kind == "preempted", out["evil_spin"]
-            spin.dev.set64("FUEL", 3000)
-            spin.dev.command(CMD_RESUME)
-            out["evil_spin"] = spin.wait()
-        assert out["evil_spin"].kind == "preempted"
-        assert spin.dev.retired == 11000, spin.dev.retired
-        spin.dev.set("STATE", 0)
+        progs = tenants.load(wpu, modules, printed)
+        out = tenants.run(wpu, progs)
         _fence_clear(wpu)
-        # every tenant against that module alone on the model
-        for i, (name, _, fn, args, grant, expect) in enumerate(ISOLATION):
-            if name == "evil_spin":
-                continue
-            img = images[name]
-            by = {f"{im.module}.{im.name}": im.wasm_index for im in img.imports}
-            ctx = Context(img, imports={by[k]: (lambda a: []) for k in grant},
-                          stack_slots=2048, call_depth=128, max_pages=1, sign=True)
-            if name == "crc32":
-                ctx.invoke("init", [])
-                ctx.invoke("fill", [7, 2000])
-            ctx.signature = 0
-            mo = model_outcome(ctx, lambda: ctx.invoke(fn, args))
-            o = out[name]
-            assert str(mo) == str(o), (name, mo, o)
-            if expect:
-                assert o.kind == "trap" and Trap(o.trap).name == expect, (name, o)
-            assert progs[name].dev.reg64("SIG") == ctx.signature, name
-            if ctx.mem:
-                compare_memory(progs[name].dev, ctx, name)
-        return out, wpu.g("SWITCHES")
-    out, sw = (await run_jobs([body]))[0]
+        return tenants.verify(modules, progs, out), wpu.g("SWITCHES")
+    rep, sw = (await run_jobs([body]))[0]
     assert sorted(printed) == [(2, 25)] * 3 + [(5, 21)], printed
-    dut._log.info("isolation: " + "; ".join(f"{n}: {o}" for n, o in out.items())
-                  + f"; {sw} context switches")
+    for line in rep:
+        dut._log.info("isolation: " + line)
+    dut._log.info(f"isolation: {sw} context switches")
 
 
 @cocotb.test()

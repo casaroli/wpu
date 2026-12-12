@@ -13,9 +13,9 @@ There are two kinds of debugging, for two audiences:
 | Feature | Mechanism |
 |---|---|
 | **Halt / resume** | a `HALTED` context state next to READY/RUNNING/HOSTCALL/TRAPPED/DONE/PREEMPTED. The scheduler skips halted contexts, so **the other tenants keep running** |
-| **Single-step** | reuses the **fuel counter**: set fuel = 1, resume, and the context stops after exactly one instruction |
-| **Breakpoints** | both kinds. (a) **Software:** a reserved `BRK` opcode the debugger writes into the context's code (through the same bounds-checked path as any host write). (b) **Hardware:** a few PC comparators, each tagged with a context ID, so nothing is patched |
-| **Watchpoints** | an address comparator in the load/store unit: "stop when this context reads/writes address X" |
+| **Single-step** | CTRL.step: the context stops after each retired instruction; CTRL.stop + STOP: run to instruction N (D-040) |
+| **Breakpoints** | both kinds. (a) **Software:** a reserved `BRK` opcode the debugger writes into the context's code region. (b) **Hardware (M4):** 4 PC comparators, each tagged with a context, so nothing is patched (`Wpu.set_breakpoint`). RESUME steps over a breakpoint at the current pc |
+| **Watchpoints** | **M4:** 2 comparators on the load/store unit, each with a context, an inclusive byte range and loads/stores: the context stops *after* the access (`Wpu.set_watchpoint`). DBG says which unit stopped it |
 | **Inspect / modify** | host read/write of PC, operand stack, locals, globals, linear memory and call stack (backtraces). The host needs this access anyway for loading and host calls |
 | **Trace buffer** (optional) | the last N retired PCs per context, for post-mortem analysis after a trap |
 | **Counters** | per-context retired instructions (64-bit), cycles, stalls |
@@ -40,8 +40,11 @@ There are two kinds of debugging, for two audiences:
 
 ### 1.4 Security: debugging must not bypass isolation
 - Debug access is a **capability**, granted per context by the trusted manager
-  (a debug-enable bit in the descriptor). Debugging tenant A never exposes
-  tenant B.
+  (the DEBUG bit in the descriptor, M4, D-048). Step, STOP, breakpoints and
+  watchpoints act only on contexts that have it, and `BRK` traps `ILLEGAL_OP`
+  without it. Breakpoints and watchpoints carry a context, so debugging tenant A
+  never stops or exposes tenant B. HALT stays available to the manager for every
+  context.
 - Debug writes (for example `BRK` into code) pass through the same hardware bounds
   checks as everything else.
 - Single-stepping and counters give fine-grained timing, so only the program's
@@ -124,6 +127,6 @@ more logic and on-chip memory. Add it only if replay turns out too slow.
 | **Now (design)** | reserve the `HALTED` state, the `BRK` opcode and the debug capability bit. Guarantee host access to all context state. Keep the PC → Wasm-offset map in the converter. Adopt the determinism rule. 64-bit retired counter; stop-at-count via fuel |
 | **M2–M3** | halt / step / inspect from Python; lockstep commit log. We need these to bring up the core |
 | **M3–M4** | basic checkpoint and host-call log; reverse step from Python (**done in M3**: `Session` in `sw/wpu/device.py`, `notebooks/wpu_m3.ipynb`) |
-| **M4** | hardware breakpoints/watchpoints; debug capability checks (part of the isolation story) |
+| **M4** | hardware breakpoints/watchpoints; debug capability checks (part of the isolation story) (**done**: `core.md` §3, `test_core.py::debug_units`, `notebooks/wpu_m4.ipynb`) |
 | **M5** | dirty-page bits (with DDR memory) |
 | **M5+** | GDB-remote stub, source-level debugging, reverse-step from GDB/LLDB |

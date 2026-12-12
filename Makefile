@@ -2,14 +2,15 @@
 #   make test-rtl      cocotb + Verilator tests of all RTL (core: lockstep vs the model)
 #   make corpus        re-record the M1 contexts the core tests replay
 #   make mutate        mutation check: every core safety check must be covered by a test
+#   make formal        SymbiYosys: prove memory isolation and descriptor protection (M4)
 #   make test-sw       converter + reference model vs Wasmtime, spec tests, fuzz smoke test
 #   make spec          fetch the official spec test suite (needed once for test-sw)
 #   make fuzz          long differential fuzzing run (FUZZ_COUNT modules)
 #   make hello         M0: build the Ultra96-v2 "hello PL" bitstream (Vivado, batch)
 #   make hello-board   M0: copy it to the board, load it with PYNQ, check every register
-#   make wpu           M3: build the core v0 overlay for the Ultra96-v2 (Vivado, batch)
-#   make board-test    M3: copy the overlay and tests to the board and run them there
-#   make board-notebook M3: install the demo notebook in the board's Jupyter and execute it
+#   make wpu           M4: build the 8-context overlay for the Ultra96-v2 (Vivado, batch)
+#   make board-test    M4: copy the overlay and tests to the board and run them there
+#   make board-notebook M4: install the demo notebook in the board's Jupyter and execute it
 #   make clean         remove build/
 
 SHELL      := /bin/bash
@@ -27,12 +28,12 @@ BUILD_ID   := $(if $(GIT_DIRTY),D,0)$(GIT_HASH)
 HELLO_OUT  := build/ultra96v2/hello
 WPU_OUT    := build/ultra96v2/wpu
 PL_MHZ     ?= 100
-WPU_RTL    := rtl/core/wpu_isa_pkg.sv rtl/core/wpu_ram.sv rtl/core/wpu_core.sv \
+WPU_RTL    := rtl/core/wpu_isa_pkg.sv rtl/core/wpu_ram2.sv rtl/core/wpu_core.sv \
               rtl/shell/axi/axil_wpu.sv boards/ultra96v2/wpu/wpu_top.v boards/ultra96v2/wpu/build.tcl
 
 FUZZ_COUNT ?= 2000
 
-.PHONY: test-rtl test-sw spec fuzz corpus mutate isa-doc hello hello-board wpu board-files board-test board-notebook clean
+.PHONY: test-rtl test-sw spec fuzz corpus mutate formal isa-doc hello hello-board wpu board-files board-test board-notebook clean
 
 test-rtl:
 	.venv/bin/pytest -q tests/rtl
@@ -53,6 +54,10 @@ isa-doc:
 # Remove each core safety check in turn; random images must catch every mutant (~25 min)
 mutate:
 	.venv/bin/python tools/mutate_core.py
+
+# Unbounded proofs (k-induction) and reachability covers of the core's isolation properties
+formal:
+	cd formal && sby -f wpu_core.sby
 
 # Record every model context of the M1 suite for lockstep replay on the RTL
 corpus:
@@ -84,39 +89,47 @@ $(WPU_OUT)/wpu.bit: $(WPU_RTL)
 
 BOARD_DIR  := build/board
 PROGS      := $(foreach p,fib crc32 sha256 sort,$(foreach o,O0 O2,$(BOARD_DIR)/programs/$(p).$(o).wasm))
+TENANTS    := $(foreach p,hello evil_oob evil_spin evil_import evil_indirect evil_stack,$(BOARD_DIR)/programs/$(p).wasm)
 EVERY      ?= 1
 
+# Demo programs: one 64 KiB page of linear memory with an 8 KiB shadow stack, so eight
+# of them fit the board's memory pool side by side
 $(BOARD_DIR)/programs/%.wasm: tests/programs/$$(basename $$(*F)).c
 	@mkdir -p $(@D)
 	clang --target=wasm32 -mcpu=mvp -$(subst .,,$(suffix $*)) -nostdlib -Wl,--no-entry \
-	      -Wl,--export-memory -o $@ $<
+	      -Wl,--export-memory -Wl,-z,stack-size=8192 -Wl,--initial-memory=65536 \
+	      -Wl,--max-memory=65536 -o $@ $<
+
+$(BOARD_DIR)/programs/%.wasm: tests/programs/%.wat
+	@mkdir -p $(@D)
+	wasm-tools parse $< -o $@
 
 $(BOARD_DIR)/%_demo.wasm: tests/programs/%_demo.wat
 	@mkdir -p $(@D)
 	wasm-tools parse $< -o $@
 
 # Copy the overlay, the manager (sw/wpu), the corpus and the programs to the board
-board-files: $(WPU_OUT)/wpu.bit $(PROGS) $(BOARD_DIR)/debug_demo.wasm $(BOARD_DIR)/poke_demo.wasm
+board-files: $(WPU_OUT)/wpu.bit $(PROGS) $(TENANTS) $(BOARD_DIR)/debug_demo.wasm $(BOARD_DIR)/poke_demo.wasm
 	test -f build/corpus/m1.pkl || $(MAKE) corpus
-	ssh $(BOARD) 'mkdir -p wpu/m3/tests/common && touch wpu/m3/tests/__init__.py wpu/m3/tests/common/__init__.py'
-	rsync -a --exclude __pycache__ sw/wpu/ $(BOARD):wpu/m3/wpu/
+	ssh $(BOARD) 'mkdir -p wpu/m4/tests/common && touch wpu/m4/tests/__init__.py wpu/m4/tests/common/__init__.py'
+	rsync -a --exclude __pycache__ sw/wpu/ $(BOARD):wpu/m4/wpu/
 	rsync -a $(WPU_OUT)/wpu.bit $(WPU_OUT)/wpu.hwh tools/board/wpu_board.py build/corpus/m1.pkl \
 	      $(BOARD_DIR)/programs $(BOARD_DIR)/debug_demo.wasm $(BOARD_DIR)/poke_demo.wasm \
-	      $(BOARD):wpu/m3/
-	rsync -a tests/common/record.py $(BOARD):wpu/m3/tests/common/
+	      $(BOARD):wpu/m4/
+	rsync -a tests/common/record.py $(BOARD):wpu/m4/tests/common/
 
-# Run the M3 checks on the board (EVERY=n: every n-th corpus record; BOARD_ARGS=--skip ...)
+# Run the M4 checks on the board (EVERY=n: every n-th corpus record; BOARD_ARGS=--skip ...)
 board-test: board-files
-	ssh $(BOARD) "cd wpu/m3 && sudo bash -c 'source /etc/profile.d/pynq_venv.sh && source /etc/profile.d/xrt_setup.sh && python3 wpu_board.py wpu.bit $$(cat $(WPU_OUT)/build_id) --every $(EVERY) $(BOARD_ARGS)'" \
+	ssh $(BOARD) "cd wpu/m4 && sudo bash -c 'source /etc/profile.d/pynq_venv.sh && source /etc/profile.d/xrt_setup.sh && python3 wpu_board.py wpu.bit $$(cat $(WPU_OUT)/build_id) --every $(EVERY) $(BOARD_ARGS)'" \
 	  | tee $(WPU_OUT)/board-test.log
-	scp -q $(BOARD):wpu/m3/board-results.json $(WPU_OUT)/
+	scp -q $(BOARD):wpu/m4/board-results.json $(WPU_OUT)/
 
 # Install the demo notebook in the board's Jupyter (http://192.168.3.1:9090) and execute it
 board-notebook: board-files
 	ssh $(BOARD) 'mkdir -p jupyter_notebooks/wpu'
-	scp -q notebooks/wpu_m3.ipynb $(BOARD):jupyter_notebooks/wpu/
-	ssh $(BOARD) "cd jupyter_notebooks/wpu && sudo bash -c 'source /etc/profile.d/pynq_venv.sh && source /etc/profile.d/xrt_setup.sh && jupyter nbconvert --to notebook --execute --output wpu_m3.ipynb wpu_m3.ipynb'"
-	scp -q $(BOARD):jupyter_notebooks/wpu/wpu_m3.ipynb $(WPU_OUT)/wpu_m3.executed.ipynb
+	scp -q notebooks/wpu_m4.ipynb $(BOARD):jupyter_notebooks/wpu/
+	ssh $(BOARD) "cd jupyter_notebooks/wpu && sudo bash -c 'source /etc/profile.d/pynq_venv.sh && source /etc/profile.d/xrt_setup.sh && jupyter nbconvert --to notebook --execute --output wpu_m4.ipynb wpu_m4.ipynb'"
+	scp -q $(BOARD):jupyter_notebooks/wpu/wpu_m4.ipynb $(WPU_OUT)/wpu_m4.executed.ipynb
 
 clean:
 	rm -rf build

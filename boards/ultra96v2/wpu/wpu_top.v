@@ -1,5 +1,5 @@
 // wpu_top: Verilog-2001 wrapper so Vivado IP Integrator can instantiate the
-// SystemVerilog axil_wpu (core v0 + AXI4-Lite shell) as a module reference.
+// SystemVerilog axil_wpu (M4 core, 8 contexts, + AXI4-Lite shell) as a module reference.
 // The attributes make the AXI4-Lite port, clock and reset proper BD interfaces.
 
 module wpu_top #(
@@ -52,12 +52,15 @@ module wpu_top #(
     (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 s_axil RREADY" *)
     input  wire        s_axil_rready,
 
-    output wire        running
+    output wire        running,        // some context is in the core
+    output wire [7:0]  run             // context c is RUNNING (LEDs / ILA)
 );
-    // Board sizes (Ultra96-v2, 216 BRAM36): 64 KiB code, 16 K stack slots, 1 K frames,
-    // 1 K globals, 4 K table entries, 512 KiB linear memory.
+    // Board pools (Ultra96-v2, 216 BRAM36), shared by 8 contexts: 64 KiB code,
+    // 16 K stack slots, 1 K frames, 1 K globals, 4 K table entries, 512 KiB linear
+    // memory (one 64 KiB page per context when carved equally).
     axil_wpu #(
         .ADDR_W     (28),
+        .NCTX       (8),
         .CODE_AW    (16),
         .STACK_AW   (14),
         .CSTACK_AW  (10),
@@ -85,6 +88,7 @@ module wpu_top #(
         .s_axil_rresp   (s_axil_rresp),
         .s_axil_rvalid  (s_axil_rvalid),
         .s_axil_rready  (s_axil_rready),
-        .o_running      (running)
+        .o_running      (running),
+        .o_run          (run)
     );
 endmodule

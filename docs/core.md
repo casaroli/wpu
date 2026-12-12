@@ -1,44 +1,67 @@
-# WPU core v0 (M2; on the board in M3)
+# WPU core (M2 core v0; M3 on the board; M4 eight contexts)
 
-`rtl/core/wpu_core.sv`: one context, multi-cycle, full-form instructions,
-integer profile. It executes WPU images (`isa.md`) exactly like the reference
-model `sw/wpu/model.py`: same state, the same checks in the same order, the same
-trap codes. It is verified against the model in lockstep, one commit-log line per
-retired instruction (D-024).
+`rtl/core/wpu_core.sv`: one multi-cycle core shared by **NCTX hardware contexts**
+(8 on the board), full-form instructions, integer profile. It executes WPU images
+(`isa.md`) exactly like the reference model `sw/wpu/model.py`: same state, the same
+checks in the same order, the same trap codes. It is verified against the model in
+lockstep, one commit-log line per retired instruction (D-024), with every context's
+log compared to that context's own model.
 
-v0 is deliberately simple. Speed comes in M5: compact forms, top-of-stack
+The core is deliberately simple. Speed comes in M5: compact forms, top-of-stack
 caching, pipelining, fusion and DDR.
 
 | File | What |
 |---|---|
 | `rtl/core/wpu_isa_pkg.sv` | Opcodes, classes and trap codes; **generated** from `sw/wpu/isa.py` by `tools/gen_isa_sv.py` (`--check` in the tests) |
-| `rtl/core/wpu_ram.sv` | Single-port RAM: synchronous read, byte-enable writes (infers BRAM) |
-| `rtl/core/wpu_core.sv` | The core: control FSM, datapath, host port, commit log, "no escape" assertions |
-| `tests/rtl/wpu_core_tb.sv` | Simulation top: the core with a clock generated inside the simulator |
+| `rtl/core/wpu_ram2.sv` | True dual-port RAM: port A for the core, port B for the host and the fill engine (infers BRAM) |
+| `rtl/core/wpu_core.sv` | The core: context banks, scheduler, control FSM, datapath, fence, debug units, host port, commit log |
+| `rtl/core/wpu_core_props.svh` | Formal properties (included under `FORMAL`) |
+| `formal/` | SymbiYosys setup: `wpu_core.sby`, a RAM with free read data; `make formal` |
 | `rtl/shell/axi/axil_wpu.sv` | Board shell (M3): the core behind an AXI4-Lite slave |
 | `boards/ultra96v2/wpu/` | Ultra96-v2 overlay: Verilog wrapper for IP Integrator, Vivado build script |
-| `sw/wpu/device.py` | The manager over the host port (`Device`), checkpoints and reverse stepping (`Session`), `Program`, the board replayer |
+| `sw/wpu/device.py` | The manager: `Wpu` (pools, allocator, debug units), `Device` (one context: load, call, host calls), `Session` (checkpoints, reverse stepping), `Program`, `run_parallel`, the replayer |
+| `sw/wpu/tenants.py` | The M4 isolation scenario (eight tenants at once), shared by tests, board test and notebook |
 | `tests/rtl/wpu_core_tb.sv`, `wpu_shell_tb.sv` | Simulation tops: the core, or the shell with the board's sizes |
-| `tests/common/simcore.py` | `SimCore`: the manager side on the bare core's port in cocotb, plus the lockstep replayer |
-| `tests/rtl/test_core.py`, `test_shell.py` | cocotb tests (core lockstep; the board driver through AXI) |
-| `tools/board/wpu_board.py`, `notebooks/wpu_m3.ipynb` | Board test and demo notebook |
+| `tests/common/simcore.py` | `PortSim` (the manager on the core's port in cocotb), `TraceDemux`, `run_jobs` |
+| `tests/rtl/test_core.py`, `test_shell.py` | cocotb tests (core lockstep on 8 contexts; the board manager through AXI) |
+| `tools/board/wpu_board.py`, `notebooks/wpu_m4.ipynb` | Board test and demo notebook (`tools/gen_m4_notebook.py` writes it) |
 
 ## 1. Structure
 
-Each region has its own RAM; the descriptor registers bound every access:
+**Pools.** Each kind of memory is one RAM, a *pool*, shared by all contexts:
 
-| RAM | Width | Size (parameter) | Bounded by |
-|---|---|---|---|
-| code | 32 | 2^`CODE_AW` bytes | `code_len` |
-| operand stack (params, locals, operands) | 64 | 2^`STACK_AW` slots | `stack_limit` |
-| call stack `{nloc, fp, return pc}` | 64 | 2^`CSTACK_AW` entries | `cstack_limit` |
-| globals | 64 | 2^`GLOBALS_AW` | `n_globals` |
-| indirect-call table `{type id, entry pc}` | 64 | 2^`TABLE_AW` | `table_len` |
-| linear memory | 32 | 2^`MEM_AW` bytes | `mem_bytes` |
+| Pool | Width | Size (parameter) | Region of context c | Bounded by |
+|---|---|---|---|---|
+| code | 32 | 2^`CODE_AW` bytes | `code_base` .. +`code_len` | `code_len` |
+| operand stack (params, locals, operands) | 64 | 2^`STACK_AW` slots | `stack_base` .. +`stack_limit` | `stack_limit` |
+| call stack `{nloc, fp, return pc}` | 64 | 2^`CSTACK_AW` entries | `cstack_base` .. | `cstack_limit` |
+| globals | 64 | 2^`GLOBALS_AW` | `globals_base` .. | `n_globals` |
+| indirect-call table `{type id, entry pc}` | 64 | 2^`TABLE_AW` | `table_base` .. | `table_len` |
+| linear memory | 32 | 2^`MEM_AW` bytes | `mem_base` .. | `mem_bytes` |
 
-The context registers (`pc, sp, fp, nloc, csp, retired, fuel`, trap, host-call
-mailbox) are flip-flops in v0 (N = 1). Banking them for N contexts is part of
-M4, together with the scheduler (D-036).
+**Contexts.** Each context has an *architectural-state bank* (`pc, sp, fp, nloc,
+csp, retired, fuel`, trap, host-call mailbox, signature, ...) and a *descriptor
+bank* (bases and limits above, import capabilities, the debug bit). Both are
+NCTX-entry LUT RAMs; the host writes descriptors, the core never does. The running
+context's copies (`a`, `d`) sit in flip-flops. Per context there are also
+flip-flops for its state, how it resumes, a halt request and its generation.
+
+**Switch (one cycle, `U_SWITCH`).** The core saves `a` into the old context's bank
+and loads the next context's state together with its descriptor **sanitized**
+(every limit clamped to pool − base), so a bad descriptor never reaches the
+datapath.
+
+**Scheduler.** Round-robin over RUNNING contexts. A context leaves the core when it
+stops (DONE, TRAPPED, HOSTCALL, HALTED, PREEMPTED) or after `QUANTUM` instructions
+(default 64) if another context is RUNNING. With one RUNNING context there is no
+switch.
+
+**Fence.** The datapath computes *offsets* inside the region. Every port-A access
+is enabled only if `offset < limit` and goes to `base + offset`. The instruction
+checks (the model's traps) come first, so the fence never blocks anything in a
+correct core; it is the second, independent layer, and the property the formal
+proof covers (§5). The FENCE counter counts blocked accesses; in simulation a
+block is an `$error` (`ESCAPE ...`).
 
 ## 2. Execution
 
@@ -65,59 +88,78 @@ instruction.
 The checks happen in the model's order. The model's helper calls
 (`_pop`, `_push`, `_need`, `_call`, `_branch`) map one to one onto micro-states.
 
-## 3. Host port and register map
+## 3. Host port and register map (VERSION 4)
 
-A 32-bit request/acknowledge bus. The host holds `h_valid` until `h_ready`
-(one cycle); on the board the AXI-Lite shell wraps it (M3). The top byte of
-the address selects the region:
+A 32-bit request/acknowledge bus. The host holds `h_valid` until `h_ready`; on the
+board the AXI-Lite shell wraps it (M3). Address bits [27:24] select the region:
 
 | Address | Region |
 |---|---|
-| `0x00xx_xxxx` | registers (below) |
-| `0x01xx_xxxx` | code (32-bit words) |
-| `0x02xx_xxxx` | operand stack (slot i at 8·i, low word first) |
-| `0x03xx_xxxx` | call stack |
-| `0x04xx_xxxx` | globals |
-| `0x05xx_xxxx` | table (`{16'b0, type_id[15:0], entry_pc[31:0]}`; null = pc `0xFFFFFFFF`) |
-| `0x08xx_xxxx` | linear memory (bytes; 32-bit little-endian words) |
+| `0x000_0000` | registers (below) |
+| `0x100_0000` | code pool (32-bit words) |
+| `0x200_0000` | operand-stack pool (slot i at 8·i, low word first) |
+| `0x300_0000` | call-stack pool |
+| `0x400_0000` | globals pool |
+| `0x500_0000` | table pool (`{16'b0, type_id[15:0], entry_pc[31:0]}`; null = pc `0xFFFFFFFF`) |
+| `0x800_0000`–`0xFFF_FFFF` | linear-memory pool (128 MiB window; bytes; 32-bit little-endian words) |
 
-The memories are host-accessible only while the context is not RUNNING (reads
-return 0 and writes are ignored while it runs). Registers can always be read,
-but only written while it is not running.
+Pool addresses are **physical**: the manager adds the context's base
+(`Device.CODE` ... `Device.MEM` point at its regions). The core's port A and the
+host's port B are separate RAM ports, so the host can read and write pools while
+contexts run; keeping to regions of stopped contexts is the manager's job. Pool
+accesses wait while a FILL is in progress.
+
+**Global registers** (`0x000`–`0xFFF`):
 
 | Offset | Register | | Offset | Register |
 |---|---|---|---|---|
-| 0x000 | ID `0x57505531` ("WPU1") | | 0x050 | N_GLOBALS |
-| 0x004 | VERSION (3 = M3) | | 0x054 | TABLE_LEN |
-| 0x008 | STATE | | 0x058 | MEM (bytes) |
-| 0x00C | TRAP | | 0x060/064 | IMPORT_CAP lo/hi |
-| 0x010 | TRAP_PC | | 0x068 | HC_KIND (0 import, 1 memory.grow) |
-| 0x014 | CMD (write) | | 0x06C | HC_IDX |
-| 0x018 | CTRL: bit 0 step, bit 1 fuel enable, bit 2 stop enable | | 0x070 | HC_NARGS |
-| 0x01C | ENTRY (pc of an ENTER) | | 0x074 | HC_NRES |
-| 0x020 | PC | | 0x078–0x08C | CODE/STACK/CSTACK/GLOBALS/TABLE/MEM_MAX (capacities) |
-| 0x024 / 0x028 / 0x02C | FP / NLOC / SP | | 0x090/094 | CYCLES lo/hi |
-| 0x030 | CSP | | 0x098 | FILL_ADDR |
-| 0x034/038 | RETIRED lo/hi | | 0x09C | FILL_LEN |
-| 0x03C/040 | FUEL lo/hi | | | |
-| 0x044 | CODE_LEN | | 0x0A0/0A4 | SIG lo/hi: commit signature (M3) |
-| 0x048 / 0x04C | STACK_LIM / CSTACK_LIM | | 0x0A8/0AC | STOP lo/hi: halt when RETIRED reaches it (M3) |
-| | | | 0x0B0 | BUILD: git hash of the bitstream (M3) |
+| 0x000 | ID `0x57505531` ("WPU1") | | 0x030 | QUANTUM (instructions per slice, rw) |
+| 0x004 | VERSION (4 = M4) | | 0x034 | CUR (context in the core) |
+| 0x008 | NCTX | | 0x038/03C | STATES0/1: 4 bits per context |
+| 0x00C | BUILD (git hash of the bitstream) | | 0x040 | FENCE (accesses the fence blocked; must stay 0) |
+| 0x010–0x024 | CODE/STACK/CSTACK/GLOBALS/TABLE/MEM_MAX (pool sizes) | | 0x044 | SWITCHES |
+| 0x028/02C | CYCLES lo/hi | | 0x048 | FILL_BUSY (bytes left) |
+| | | | 0x04C | NDBG: breakpoints [15:0], watchpoints [31:16] |
+| 0x100 + 16·i | breakpoint i: CTRL (bit 0 enable, [11:8] context), +4 PC | | 0x180 + 16·i | watchpoint i: CTRL (bit 0 loads, bit 1 stores, [11:8] context), +4 LO, +8 HI (inclusive bytes) |
 
-The limit registers are **clamped to the physical RAM sizes** when written, as
-defence in depth. STATE can only be written to READY, or to HALTED (restoring a
-checkpoint, then RESUME continues at PC).
+**Context registers** at `0x1000 + 0x100·c`:
 
-**States:** READY 0, RUNNING 1, DONE 2, TRAPPED 3, HOSTCALL 4, HALTED 5.
+| Offset | Register | | Offset | Register |
+|---|---|---|---|---|
+| 0x000 | CTX (= c) | | 0x050 | N_GLOBALS |
+| 0x008 | STATE | | 0x054 | TABLE_LEN |
+| 0x00C | TRAP | | 0x058 | MEM (bytes) |
+| 0x010 | TRAP_PC | | 0x060/064 | IMPORT_CAP lo/hi |
+| 0x014 | CMD (write; [31:16] = GEN for RESUME) | | 0x068–0x074 | HC_KIND, HC_IDX, HC_NARGS, HC_NRES |
+| 0x018 | CTRL: bit 0 step, 1 fuel, 2 stop, 3 yield | | 0x090/094 | CYCLES lo/hi (cycles in the core) |
+| 0x01C | ENTRY | | 0x098/09C | FILL_ADDR / FILL_LEN (relative to its memory) |
+| 0x020–0x030 | PC, FP, NLOC, SP, CSP | | 0x0A0/0A4 | SIG lo/hi: commit signature |
+| 0x034/038 | RETIRED lo/hi | | 0x0A8/0AC | STOP lo/hi |
+| 0x03C/040 | FUEL lo/hi | | 0x0C0–0x0D4 | CODE/STACK/CSTACK/GLOBALS/TABLE/MEM_BASE |
+| 0x044 | CODE_LEN | | 0x0D8 | DEBUG (the debug capability) |
+| 0x048 / 0x04C | STACK_LIM / CSTACK_LIM | | 0x0DC | DBG: why it halted (low nibble 1 BRK, 2 STEP, 3 STOP, 4 HALT, 5 breakpoint, 6 watchpoint, 7 entry; high nibble the unit) |
+| | | | 0x0E0 | GEN (generation) |
 
-**Commands** (write to CMD):
+Writes to a context's registers (and commands other than HALT) are ignored while
+it is RUNNING or in the core;
+reads always work (a running context's values are from its last switch). Every
+limit is **clamped to its pool from the region's base** when written, and writing
+a base clears that region's limit. STATE can only be written to READY, or to HALTED
+(restoring a checkpoint, then RESUME continues at PC).
+
+**States:** READY 0, RUNNING 1, DONE 2, TRAPPED 3, HOSTCALL 4, HALTED 5, PREEMPTED 6.
+
+**Commands** (write to a context's CMD):
 
 | CMD | Effect |
 |---|---|
-| 1 INVOKE | Call ENTRY. The host first writes the arguments to stack slots 0..n−1, SP = n, FP = NLOC = CSP = 0. This runs the normal call sequence with return address "host", so a bad ENTRY traps `BAD_CALL_TARGET` with TRAP_PC = `0xFFFFFFFF`. Returning from the outermost frame → DONE, results in stack slots 0..k−1. With CTRL.step (or a stop at the current RETIRED) the core halts at the entry, before the first instruction |
-| 2 RESUME | From HALTED: continue. From HOSTCALL: the host has written the results at stack[SP..SP+HC_NRES−1]; the core pushes them (overflow-checked) and retires the HOSTCALL |
-| 3 HALT | Stop after the current instruction (→ HALTED) |
-| 4 FILL | Zero FILL_LEN bytes of linear memory from FILL_ADDR, one word per cycle; the write is acknowledged when the fill completes. The manager uses it to clear memory at instantiation and for `memory.grow` |
+| 1 INVOKE | Call ENTRY: the host first writes the arguments to stack slots 0..n−1 of the region, SP = n, FP = NLOC = CSP = 0. Normal call sequence with return address "host": a bad ENTRY traps `BAD_CALL_TARGET` with TRAP_PC = `0xFFFFFFFF`. Returning from the outermost frame → DONE, results in slots 0..k−1. Increments GEN. With CTRL.step (or a stop at the current RETIRED) the context halts at the entry |
+| 2 RESUME | Only with the current GEN in [31:16]. From HALTED or PREEMPTED: continue (stepping over a breakpoint at PC). From HOSTCALL: the host has written the results at stack[SP..SP+HC_NRES−1]; the core pushes them (overflow-checked) and retires the HOSTCALL |
+| 3 HALT | Stop after the current instruction (→ HALTED); works without the debug capability |
+| 4 FILL | Zero FILL_LEN bytes of the context's linear memory from FILL_ADDR (must lie within MEM), one word per cycle in the background; acknowledged at once. The manager uses it at instantiation, for `memory.grow` and when a context is released |
+
+**Fuel.** With CTRL.fuel the context traps FUEL when FUEL reaches 0; with CTRL.yield
+as well it stops PREEMPTED instead, and the manager may add fuel and RESUME.
 
 **Host calls** (D-019): `HOSTCALL` checks the capability bit, pops the
 arguments (they stay at stack[SP..]), and stops in HOSTCALL with HC_KIND = 0,
@@ -125,96 +167,125 @@ HC_IDX/NARGS/NRES. `MEMORY_GROW` stops with HC_KIND = 1 and the page delta at
 stack[SP]. The manager applies its own policy and writes the old page count or
 −1 back. Every outside input is therefore a logged host-call response.
 
-**Debug** (D-017): CTRL.step stops after each retired instruction; CTRL.stop
-stops when RETIRED reaches STOP (run to instruction N); HALT stops a running
-context; `BRK` stops before executing. While HALTED, every register and memory is
-readable (and writable by the manager).
+**Debug** (D-017, D-048), only on contexts with DEBUG set: CTRL.step stops after
+each retired instruction; CTRL.stop stops when RETIRED reaches STOP; breakpoints
+stop before the instruction at their pc, watchpoints after a load or store that
+touches their byte range, each for one context; `BRK` stops before executing (and
+traps ILLEGAL_OP without the capability). HALT stops any running context. While a
+context is stopped, its registers and regions are readable and writable by the
+manager.
 
 **Commit signature** (M3, D-039): at every commit the core folds the commit-log
 line (pc, opcode, sp, top of stack if any, store address/size/value if any) into
-the 64-bit SIG register (`sig_next` in the RTL, `commit_sig` in `model.py`). The
-manager zeroes it before a call. Equal signatures after a call mean equal commit
-logs (up to a 2^-64 collision), so the board is checked per instruction without
-streaming a log out. The simulation checks SIG against the model on every call of
-the corpus as well.
+the context's 64-bit SIG register (`sig_next` in the RTL, `commit_sig` in
+`model.py`). The manager zeroes it before a call. Equal signatures after a call
+mean equal commit logs (up to a 2^-64 collision), so the board is checked per
+instruction without streaming a log out.
 
-## 4. Commit log and "no escape" assertions (simulation only)
+## 4. Commit log and "no escape" checks (simulation only)
 
 With `WPU_TRACE` defined and `+WPU_TRACE=<file>`, COMMIT writes one line per
-retired instruction, in the model's format (`debugging.md`):
+retired instruction, in the model's format (`debugging.md`) with the context in
+front:
 
 ```
-<retired> <pc hex> <MNEMONIC> sp=<sp> tos=<hex|-> [M[<ea hex>]/<size>=<value hex>]
+@<ctx> <retired> <pc hex> <MNEMONIC> sp=<sp> tos=<hex|-> [M[<ea hex>]/<size>=<value hex>]
 ```
 
-Outside synthesis, every RAM access the core makes while running is asserted
-against the descriptor limits: code < `code_len`, stack < `stack_limit`, call
-stack < `cstack_limit`, globals < `n_globals`, table < `table_len`, linear memory
-< `mem_bytes`. A failure stops the simulation (`ESCAPE: ...`). These are the
-properties the M4 SymbiYosys proofs will cover formally.
+The log is flushed whenever a context stops; `TraceDemux` hands each job its own
+context's lines.
 
-## 5. Verification (M2)
+Outside synthesis, a core access that the fence blocks is an `$error`
+(`ESCAPE: ...` with the context and every request), so any test in which a check
+fails to stop an out-of-range access fails, even though the fence contained it.
 
-`make test-rtl` runs `tests/rtl/test_core.py` and `test_shell.py` (Verilator 5 + cocotb 2; about 30 min):
+## 5. Verification
+
+`make test-rtl` runs `tests/rtl/test_core.py` and `test_shell.py` (Verilator 5 +
+cocotb 2). The core tests run with NCTX = 8; jobs run in **eight lanes at once**,
+one manager thread per context (`run_jobs`), so every lockstep test also exercises
+switching, sharing the pools and the host port under load:
 
 1. **Corpus replay (lockstep).** `WPU_RECORD=<file> pytest tests/sw` records
    every model context the M1 suite creates: image, manager configuration, calls
-   with their fuel, and the host-call log (`tests/common/record.py`). The cocotb
-   test replays each context on the model and on the RTL side by side. Host-call
-   results come from the log (record/replay, D-019/D-020). Every commit-log
-   line, call outcome (results, or trap code + pc + retired count), retired
-   count, memory size and global must match.
-2. **Random hostile images** (`tests/common/randimg.py`). Images built directly,
-   not by the converter, with fields that stray past every limit and raw
-   garbage words, run in lockstep. The assertions above must never fire.
-3. **Single step**: the same commit log with CTRL.step and one RESUME per instruction.
-4. **Halt and inspect**: HALT a running loop, read registers and locals, resume,
-   then compare all of linear memory word by word with the model.
-
-5. **Mutation check** (`make mutate`, `tools/mutate_core.py`): each of 17 safety
-   checks is removed in turn; the random-image test must fail for every mutant.
+   with their fuel, and the host-call log (`tests/common/record.py`). Each is
+   replayed on the model and on its own hardware context; every commit-log line,
+   outcome, retired count, commit signature, memory size and global must match.
+   `WPU_LANES`, `WPU_CORPUS_FILTER`, `WPU_CORPUS_LIMIT` narrow a run.
+2. **Random hostile images** (`tests/common/randimg.py`), eight contexts at once:
+   fields that stray past every limit, and raw garbage words. The fence must never
+   fire.
+3. **Single step** and 4. **halt and inspect**, as in M2, on several contexts.
+5. **Isolation** (`wpu.tenants`): three well-behaved and five hostile tenants at
+   once; each hostile one is stopped by its own check (OOB_MEMORY, fuel → yield →
+   stopped by the manager, IMPORT_DENIED, INDIRECT_TYPE, CALL_DEPTH); every tenant's
+   outcome, signature and memory equal that module alone on the model.
+6. **Debug units**: breakpoints and watchpoints are per context and need the
+   debug capability; BRK traps without it; a RESUME with a stale GEN is ignored.
+7. **Scheduling**: quantum, switch counts, PREEMPTED and HALT on running contexts.
+8. **Mutation check** (`make mutate`, `tools/mutate_core.py`): each safety check
+   is removed in turn; the random-image test must fail for every mutant.
+9. **Formal** (`make formal`, D-049). SymbiYosys with yosys-slang; RAMs replaced by
+   free read data, the host port unconstrained. The k-induction proof (NCTX = 3,
+   small pools) shows, for every reachable state: every core access is inside the
+   running context's region of its pool; the active descriptor fits the pools; a
+   context's descriptor and number are constant while it runs; a descriptor in the
+   bank changes only by a host write to that context while it is neither RUNNING
+   nor in the core; a context's state changes only by the host or while that
+   context is in the core. A cover task shows stores, preemption and two
+   RUNNING contexts are reachable (the proof is not vacuous).
 
 Results: see `prototype-plan.md` §5.
 
-## 6. On the board (M3)
+## 6. On the board (M3, M4)
 
 `axil_wpu` bridges AXI4-Lite to the host port: the AXI byte address *is* the
 host-port address, so the 256 MiB window at `0xA000_0000` (M_AXI_HPM0_FPD) holds
-the registers at offset 0, code at `0x0100_0000` ... linear memory at
+the registers at offset 0, code at `0x0100_0000` ... linear memory from
 `0x0800_0000`. Only 32-bit accesses: a write with a partial WSTRB is acknowledged
 and dropped, and the shell never answers SLVERR (a bus error can be fatal on the
-PS). One transaction at a time.
+PS). One transaction at a time; the manager's threads share it.
 
-Board sizes (Ultra96-v2, 216 BRAM36, no URAM):
+Board pools (Ultra96-v2, 216 BRAM36, no URAM), NCTX = 8:
 
-| RAM | Parameter | Size | BRAM36 |
-|---|---|---|---|
-| code | `CODE_AW` 16 | 64 KiB | 16 |
-| operand stack | `STACK_AW` 14 | 16 K slots (128 KiB) | 32 |
-| call stack | `CSTACK_AW` 10 | 1 K frames | 2 |
-| globals | `GLOBALS_AW` 10 | 1 K | 2 |
-| table | `TABLE_AW` 12 | 4 K entries | 8 |
-| linear memory | `MEM_AW` 19 | 512 KiB (8 Wasm pages) | 128 |
-| **total** | | | **188** |
+| Pool | Parameter | Size | Per context, carved 8 ways | BRAM36 |
+|---|---|---|---|---|
+| code | `CODE_AW` 16 | 64 KiB | 8 KiB | 16 |
+| operand stack | `STACK_AW` 14 | 16 K slots (128 KiB) | 2 K slots | 32 |
+| call stack | `CSTACK_AW` 10 | 1 K frames | 128 | 2 |
+| globals | `GLOBALS_AW` 10 | 1 K | 128 | 2 |
+| table | `TABLE_AW` 12 | 4 K entries | 512 | 8 |
+| linear memory | `MEM_AW` 19 | 512 KiB (8 Wasm pages) | one page | 128 |
+| **total** | | | | **188** |
+
+The demo programs are linked for one page (`-Wl,-z,stack-size=8192
+-Wl,--initial-memory=65536 -Wl,--max-memory=65536`), so eight fit side by side.
 
 `make wpu` builds the overlay (Vivado 2025.1, batch; `PL_MHZ`, default 100) into
 `build/ultra96v2/wpu/` with utilization and timing reports. `make board-test`
 copies the overlay, the manager (`sw/wpu`), the corpus and the programs to the
 board and runs `tools/board/wpu_board.py` there; `make board-notebook` installs
-and executes `notebooks/wpu_m3.ipynb` in the board's Jupyter.
+and executes `notebooks/wpu_m4.ipynb` in the board's Jupyter.
 
-The manager on the board is `sw/wpu/device.py`: synchronous, pure Python 3.10.
-`tests/rtl/test_shell.py` runs the same code against the simulated shell (with
-the board's sizes) through a cocotb AXI4-Lite master and cocotb's
-`bridge`/`resume`, so the board driver is tested before it reaches hardware.
+The manager on the board is `sw/wpu/device.py`: synchronous, pure Python 3.10,
+one thread per context. `tests/rtl/test_shell.py` runs the same code against the
+simulated shell (with the board's sizes) through a cocotb AXI4-Lite master and
+cocotb's `bridge`/`resume`, so the board driver is tested before it reaches hardware.
 
 Results: see `prototype-plan.md` §5.
 
-## 7. Known limits of v0
+## 7. Known limits
 
 - Speed: about 11 cycles per instruction; one pop or push per cycle pair; byte-serial memory (M5).
-- One context; context registers are flip-flops (banking for N: M4).
-- `FILL` holds the bus (and the PS's write) until it completes: about 1.3 ms for all 512 KiB.
+- One core: contexts interleave, they do not run in parallel (more cores: D-005).
+- The instruction checks are complete for the converter's code and for the
+  manager's register values; with arbitrary code words *and* arbitrary host-written
+  state (e.g. an SP beyond the stack limit at INVOKE) a bounded proof finds
+  accesses only the fence stops (D-049). The fence is
+  proved; a trap code may then be missing (the access is silently dropped and
+  counted in FENCE).
+- Pools are host-accessible at physical addresses: keeping to the regions of
+  stopped contexts is the manager's job.
 - Linear memory is on-chip (512 KiB on the Ultra96) until DDR in M5.
 - Host-call results beyond `HC_NRES` and other manager errors are the manager's
   responsibility; the core only checks what it pushes.
