@@ -284,6 +284,12 @@ hand-written tests had missed; both are fixed and have regression tests.
   written only by the host while their context is stopped, a context's state changes
   only by the host or itself, and the fill engine never writes a running context;
   covers show the proof is not vacuous.
+- **Mutation check** (`make mutate`): **27/27 mutants caught**. Each of the 17
+  instruction checks is removed in turn and caught by the random images (8 by the
+  fence's ESCAPE error, 9 by lockstep); the fence on memory and on the stack, the
+  descriptor clamping at load, the host-write gate, the INVOKE-waits-for-fill fix and
+  fill alignment are caught by the formal proof; the generation check and the three
+  debug-capability gates by the debug-unit test.
 - **Bugs found on the way:** the 8-lane lockstep found linear-memory windows of the
   upper contexts aliasing (host map v4, D-051) and a tenant's own background FILL
   overwriting its first stores (INVOKE/RESUME now wait for fills); the new formal

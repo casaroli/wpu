@@ -223,8 +223,10 @@ switching, sharing the pools and the host port under load:
 6. **Debug units**: breakpoints and watchpoints are per context and need the
    debug capability; BRK traps without it; a RESUME with a stale GEN is ignored.
 7. **Scheduling**: quantum, switch counts, PREEMPTED and HALT on running contexts.
-8. **Mutation check** (`make mutate`, `tools/mutate_core.py`): each safety check
-   is removed in turn; the random-image test must fail for every mutant.
+8. **Mutation check** (`make mutate`, `tools/mutate_core.py`): each of 27 safety
+   checks is removed in turn and must be caught by the check named for it: the
+   random-image test (the 17 instruction checks), the formal proof (fence, clamping,
+   host gating, fills) or the debug-unit test (generation, debug capability).
 9. **Formal** (`make formal`, D-049). SymbiYosys with yosys-slang; RAMs replaced by
    free read data, the host port unconstrained. The k-induction proof (NCTX = 3,
    small pools) shows, for every reachable state: every core access is inside the
