@@ -196,7 +196,7 @@ module wpu_core
         U_IDLE, U_F, U_D, U_F2, U_D2, U_X,
         U_MR, U_MW, U_LW, U_SW, U_MUL, U_DIV, U_SEL, U_TR, U_TRW,
         U_BT1, U_BT2, U_MVR, U_MVW, U_MVDONE, U_RETPOP, U_RETW,
-        U_CI, U_CIW, U_CF0, U_CF1, U_CZ, U_CPUSH, U_HCR,
+        U_CI, U_CIW, U_CF0, U_CF1, U_CZ, U_RET1, U_RET2, U_HCR,
         U_SWITCH
     } ustate_t;
     ustate_t us;
@@ -247,10 +247,8 @@ module wpu_core
     logic [15:0]   mv_drop;
     logic [31:0]   mv_target;
     // calls
-    logic [31:0]   c_target, c_ret, c_nlocals, zcnt;
-    logic [15:0]   c_nparams;
+    logic [31:0]   c_target, c_ret, zcnt;
     logic          c_invoke;
-    logic [SW-1:0] c_newfp;
     // br_table
     logic [35:0]   bt_ent;
     // multiplier (pipelined: inputs, product, 2 more stages, so DSP48 cascades meet timing)
@@ -871,6 +869,26 @@ module wpu_core
     wire        xm_one = 4'(xm_e[1:0]) + xm_sz <= 4'd4;
     wire        x_mem1 = us == U_X && (icls == CLS_LOAD || icls == CLS_STORE) && !x_uf &&
                          xm_in && xm_one;
+    // calls: fetch the target's ENTER early (X for CALL, CIW for CALL_INDIRECT)
+    function automatic logic call_ok(input logic [31:0] t);
+        return t[1:0] == 0 && {1'b0, t} + 33'd8 <= {1'b0, d.code_len};
+    endfunction
+    wire x_cf = us == U_X && icls == CLS_CTRL && opc == OPC_CALL && call_ok(ib);
+    // CF1 passes every check: push the frame now
+    wire cf1_ok = code_rdata[11:0] == {OPC_ENTER, LEN_64} && a.csp < d.cstack_limit &&
+                  !need_fail(a.sp, frame_base, 34'(code_rdata[31:16])) &&
+                  {1'b0, 33'(a.sp)} + {2'b0, code_rdata[63:32]} <= 34'(d.stack_limit);
+    // the body after ENTER can be fetched with the last step of the call
+    wire body_ok = {1'b0, c_target} + 33'd12 <= {1'b0, d.code_len};
+    // returns with at most one result to a caller frame: X writes the result (tos) to
+    // fp and reads the call-stack entry; RET1 pops the frame and fetches the return pc
+    wire x_rf = us == U_X && icls == CLS_CTRL && opc == OPC_RETURN && ik <= 4'd1 &&
+                !need_fail(a.sp, frame_base, 34'(ik)) &&
+                a.csp != 0 && a.csp - 1'b1 < d.cstack_limit &&
+                (ik == 0 || (a.fp < d.stack_limit && a.sp <= d.stack_limit));
+    wire [31:0] r_ret = cs_rdata[31:0];
+    wire        r_pf  = r_ret != HOST_RET && r_ret[1:0] == 0 &&
+                        {1'b0, r_ret} + 33'd4 <= {1'b0, d.code_len};
 
     // ---- the pipeline: while U_X executes instruction i, it decodes i+1 (in code_rdata,
     // fetched by the previous cycle) and fetches i+2. Only when i completes in U_X,
@@ -1003,6 +1021,24 @@ module wpu_core
                     if (!x_uf && icls == CLS_CTRL && opc == OPC_SELECT) begin
                         sa_req = 1; sa_off = a.sp - SW'(3);
                     end
+                    if (x_cf) fetch({1'b0, ib});
+                    if (x_rf) begin
+                        ka_req = 1; ka_off = a.csp - 1'b1;
+                        if (ik == 1) begin sa_req = 1; sa_we = 1; sa_off = a.fp; sa_wdata = tos; end
+                    end
+                end
+                U_CIW: if (call_ok(tb_rdata[31:0])) fetch({1'b0, tb_rdata[31:0]});
+                U_CF1: if (cf1_ok) begin
+                    ka_req = 1; ka_we = 1; ka_off = a.csp;
+                    ka_wdata = {16'(a.nloc), 16'(a.fp), c_ret};
+                    if (code_rdata[63:32] == 0 && body_ok) fetch({1'b0, c_target} + 33'd8);
+                end
+                U_RET1: begin
+                    if (r_pf) fetch({1'b0, r_ret});
+                    // no result: reload tos = stack[fp - 1] (the caller's top)
+                    if (ik == 0 && a.fp != 0 && a.fp - 1'b1 < d.stack_limit) begin
+                        sa_req = 1; sa_off = a.fp - 1'b1;
+                    end
                 end
                 U_MR, U_LW, U_MUL, U_DIV, U_SEL: begin
                     if (us == U_MR && mi < mw_n) begin ma_req = 1; ma_off = ea_w; end
@@ -1026,12 +1062,9 @@ module wpu_core
                 U_CI: begin ta_req = 1; ta_off = p0[31:0]; end
                 U_CF0: if (c_target[1:0] == 0 && {1'b0, c_target} + 33'd8 <= {1'b0, d.code_len})
                     fetch({1'b0, c_target});
-                U_CZ: if (zcnt != 0) begin
+                U_CZ: begin
                     sa_req = 1; sa_we = 1; sa_off = a.sp; sa_wdata = '0;
-                end
-                U_CPUSH: begin
-                    ka_req = 1; ka_we = 1; ka_off = a.csp;
-                    ka_wdata = {16'(a.nloc), 16'(a.fp), c_ret};
+                    if (zcnt == 1 && body_ok) fetch({1'b0, c_target} + 33'd8);
                 end
                 default: ;
             endcase
@@ -1081,11 +1114,11 @@ module wpu_core
 
     // start the call sequence (CALL, CALL_INDIRECT, host INVOKE)
     task automatic start_call(input logic [31:0] target, input logic [31:0] ret,
-                              input logic invoke);
+                              input logic invoke, input logic fetched);
         c_target <= target;
         c_ret    <= ret;
         c_invoke <= invoke;
-        us       <= U_CF0;
+        us       <= fetched ? U_CF1 : U_CF0;      // CF0 fetches, or traps
     endtask
 
     // start a taken branch with keep/drop (sp: the stack pointer after the pops)
@@ -1161,6 +1194,21 @@ module wpu_core
         end
     endtask
 
+    // the call's frame is set up (sp: after the locals): continue in the body
+    task automatic end_call(input logic [SW-1:0] spn);
+        if (c_invoke) begin
+            // INVOKE: the frame is set up, nothing has retired. With step (or a stop
+            // at the current count) halt at the entry.
+            a.pc <= c_target + 32'd8;
+            if (step_on || (stop_on && a.retired == d.stop_at))
+                stop(S_HALTED, {4'd0, DBG_ENTRY});
+            else
+                us <= U_F;
+        end else
+            // the new frame has no operands yet: no tos
+            retire(c_target + 32'd8, spn, 1'b0, tos, body_ok ? RT_D : RT_F);
+    endtask
+
     // push pv (slow paths: load, mul, div, select) and retire; the RAM write is above
     task automatic push_retire(input logic [63:0] v, input logic [1:0] how);
         if (a.sp >= d.stack_limit) trap(TRAP_STACK_OVERFLOW);
@@ -1234,7 +1282,7 @@ module wpu_core
             end
             default: begin                              // INVOKE
                 a.pc <= HOST_RET;                       // traps during the call report pc -1
-                start_call(dbank[n].entry, HOST_RET, 1'b1);
+                start_call(dbank[n].entry, HOST_RET, 1'b1, 1'b0);
             end
         endcase
     endtask
@@ -1536,6 +1584,8 @@ module wpu_core
                                     OPC_RETURN: begin
                                         if (need_fail(a.sp, frame_base, 34'(ik)))
                                             trap(TRAP_STACK_UNDERFLOW);
+                                        else if (x_rf)
+                                            us <= U_RET1;
                                         else begin
                                             mv_src <= a.sp - SW'(ik);
                                             mv_dst <= a.fp;
@@ -1545,7 +1595,7 @@ module wpu_core
                                             us     <= (ik == 0) ? U_MVDONE : U_MVR;
                                         end
                                     end
-                                    OPC_CALL: start_call(ib, seq_pc, 1'b0);
+                                    OPC_CALL: start_call(ib, seq_pc, 1'b0, x_cf);
                                     OPC_CALL_INDIRECT: begin
                                         if (tos[31:0] >= d.table_len) trap(TRAP_INDIRECT_OOB);
                                         else us <= U_CI;
@@ -1659,7 +1709,7 @@ module wpu_core
                 U_CIW: begin
                     if (tb_rdata[31:0] == NULL_PC) trap(TRAP_INDIRECT_NULL);
                     else if ({16'd0, tb_rdata[47:32]} != ib) trap(TRAP_INDIRECT_TYPE);
-                    else start_call(tb_rdata[31:0], next_pc, 1'b0);
+                    else start_call(tb_rdata[31:0], next_pc, 1'b0, call_ok(tb_rdata[31:0]));
                 end
                 U_CF0: begin
                     if (c_target[1:0] != 0 || {1'b0, c_target} + 33'd8 > {1'b0, d.code_len})
@@ -1675,32 +1725,47 @@ module wpu_core
                     else if ({1'b0, 33'(a.sp)} + {2'b0, code_rdata[63:32]} > 34'(d.stack_limit))
                         trap(TRAP_STACK_OVERFLOW);
                     else begin
-                        c_nparams <= code_rdata[31:16];
-                        c_nlocals <= code_rdata[63:32];
-                        zcnt      <= code_rdata[63:32];
-                        c_newfp   <= a.sp - SW'(code_rdata[31:16]);
-                        us        <= U_CZ;
+                        // the frame is pushed now (request block); then zero the locals
+                        a.csp  <= a.csp + 1'b1;
+                        a.fp   <= a.sp - SW'(code_rdata[31:16]);
+                        a.nloc <= SW'(code_rdata[31:16]) + SW'(code_rdata[63:32]);
+                        zcnt   <= code_rdata[63:32];
+                        if (code_rdata[63:32] == 0) end_call(a.sp);
+                        else us <= U_CZ;
                     end
                 end
                 U_CZ: begin
-                    if (zcnt != 0) begin a.sp <= a.sp + 1'b1; zcnt <= zcnt - 1; end
-                    else us <= U_CPUSH;
+                    a.sp <= a.sp + 1'b1;
+                    zcnt <= zcnt - 1;
+                    if (zcnt == 1) end_call(a.sp + 1'b1);
                 end
-                U_CPUSH: begin
-                    a.csp   <= a.csp + 1'b1;
-                    a.fp    <= c_newfp;
-                    a.nloc  <= SW'(c_nparams) + SW'(c_nlocals);
-                    if (c_invoke) begin
-                        // INVOKE: the frame is set up, nothing has retired. With step
-                        // (or a stop at the current count) halt at the entry.
-                        a.pc <= c_target + 32'd8;
-                        if (step_on || (stop_on && a.retired == d.stop_at))
-                            stop(S_HALTED, {4'd0, DBG_ENTRY});
-                        else
-                            us <= U_F;
-                    end else
-                        // the new frame has no operands yet: no tos
-                        retire(c_target + 32'd8, a.sp, 1'b0, tos, RT_F);
+
+                // ---------------------------------------- returns (fast)
+                U_RET1: begin
+                    a.csp  <= a.csp - 1'b1;
+                    a.fp   <= SW'(cs_rdata[47:32]);
+                    a.nloc <= SW'(cs_rdata[63:48]);
+                    a.sp   <= a.fp + SW'(ik);
+                    if (r_ret == HOST_RET) begin
+                        r_done  <= 1;
+                        next_pc <= a.pc;
+                        tr_ret  <= 1;
+                        us      <= U_TR;
+                    end else if (ik == 1) begin
+                        retire(r_ret, a.fp + 1'b1, 34'(a.fp + 1'b1) >
+                               34'(SW'(cs_rdata[47:32])) + 34'(SW'(cs_rdata[63:48])), tos,
+                               r_pf ? RT_D : RT_F);
+                    end else begin
+                        next_pc <= r_ret;
+                        dl_ok   <= r_pf;
+                        us      <= U_RET2;
+                    end
+                end
+                U_RET2: begin
+                    tos  <= stk_rdata;
+                    dl_w <= code_rdata;
+                    retire(next_pc, a.sp, {{(34-SW){1'b0}}, a.sp} > frame_base, stk_rdata,
+                           dl_ok ? RT_DL : RT_F);
                 end
 
                 // ---------------------------------------- host-call completion

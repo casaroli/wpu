@@ -289,9 +289,10 @@ hand-written tests had missed; both are fixed and have regression tests.
   after.
 - **Step 3, fewer cycles per instruction (in progress):** X decodes the next
   instruction and fetches the one after (D-054): simple instructions take 1 cycle.
-  Loads and stores within one word start in X and take 3. Simulation: **1.52 cycles
-  per instruction** overall (from 2.66), 1.10–1.25 on the -O2 loops; lockstep corpus,
-  random images, formal proof and cover pass; **mutation check 42/42** (a new
+  Loads and stores within one word start in X and take 3; calls take 3 + locals,
+  returns 3–4 (from 7 + locals and 10). Simulation: **1.41 cycles per instruction**
+  overall (from 2.66), 1.08–1.25 on the -O2 programs; lockstep corpus,
+  random images, formal proof and cover pass; **mutation check 45/45** (a new
   directed test, `hazards`, catches the three pairs random images missed).
 
 **M4 status (2026-12-12):** eight hardware contexts on one core, on the Ultra96-v2

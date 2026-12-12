@@ -121,8 +121,10 @@ stops at it.
 | mul | X, MUL ×5, F | 8 |
 | div/rem | X, DIV ×65, F | 68 |
 | select | X, SEL, F | 4 |
-| call | X, CF0, CF1, CZ ×(locals+1), CPUSH, F | 7 + locals |
-| return | X, MVR/MVW ×results, MVDONE, RETPOP, RETW, TR, TRW, F | 8 + 2·results |
+| call, call_indirect | X, (CI, CIW,) CF1, CZ ×locals, D | 3 + locals (+2) |
+| return, one result | X, RET1, D | 3 |
+| return, no result | X, RET1, RET2, D | 4 |
+| return, more results (not in profile v0), or to the host | X, MVR/MVW ×results, MVDONE, RETPOP, RETW, TR, TRW, F | 8 + 2·results |
 | br with keep/drop, br_table | X, (BT1, BT2,) MV…, TR, TRW, F | 8+ |
 
 Memory is accessed by 32-bit words: an access needs 1–3 words (3 only for an
@@ -131,6 +133,15 @@ access within one word (any aligned access up to 4 bytes) starts in X: the load'
 value or the store's write and its tos reload (`stack[sp-3]`, on the other stack
 port) complete in LW/SW, and the next instruction, already fetched, goes to D.
 A store starts in X only when X cannot trap.
+
+**Calls** fetch the target's ENTER in X (direct) or CIW (indirect), when it is
+aligned and inside the code; else CF0 traps BAD_CALL_TARGET as before. CF1 makes the
+checks in the model's order and, only if all pass, pushes the frame on the call
+stack in the same cycle; CZ zeroes one local per cycle and the last step fetches the
+body. **Returns** with at most one result to a caller frame: X writes the result
+(it is `tos`) to `fp` and reads the call-stack entry; RET1 pops the frame and
+fetches the return pc; with no result RET2 reloads `tos` from the caller's stack. A
+return to the host (end of INVOKE) takes the general path.
 
 **Commit record.** Retire captures the commit (pc, opcode, sp, tos, store) and
 folds it into the signature, and writes it to the trace log, one cycle later. A
@@ -142,7 +153,7 @@ context): **2.66 cycles per instruction** over the demo programs, from 2.05
 (fib_iter -O2) to 3.42 (fib_iter -O0) without the pipeline; **1.86 with it**, from
 1.10 (fib_iter -O2) and 1.21 (sha256 -O2) to 2.81 (fib_iter -O0); **1.52 with the
 one-word loads and stores**, from 1.10 (fib_iter -O2) to 2.52 (fib_iter -O0). M4
-needed about 10.8.
+needed about 10.8. Fast calls and returns: **1.41**, fib_rec -O2 1.23 (from 1.66).
 
 ## 3. Host port and register map (VERSION 4)
 
@@ -281,7 +292,7 @@ switching, sharing the pools and the host port under load:
 7. **Scheduling**: quantum, switch counts, PREEMPTED and HALT on running contexts.
    **Perf** (not in the default run's pass criteria): cycles per instruction of the
    demo programs, written to `build/sim/core/perf.json`.
-8. **Mutation check** (`make mutate`, `tools/mutate_core.py`): each of 42 safety
+8. **Mutation check** (`make mutate`, `tools/mutate_core.py`): each of 45 safety
    checks is removed in turn and must be caught by the check named for it: the
    random-image test (instruction checks, the fast-path overflow, and the fast-path
    guards: fetch-ahead and operand-read bounds, tos reload), the formal proof (the
@@ -291,8 +302,9 @@ switching, sharing the pools and the host port under load:
    host can create). The memory fence alone is a survivor by design: P1 holds without
    it (the bounds check already keeps every access in region), so its mutant also
    removes the bounds check and the proof must fail. The pipeline and the one-word
-   memory path add 9 (forwarding, the next instruction's checks, the one globals
-   port, the second stack read's fence, the store's tos reload and byte enables);
+   memory path and the fast calls and returns add 12 (forwarding, the next instruction's checks, the one globals
+   port, the second stack read's fence, the store's tos reload and byte enables,
+   the return's result write and tos reload, the frame push only on success);
    **hazards**, a directed test, runs the pairs random images rarely produce
    against the model.
 9. **Formal** (`make formal`, D-049). SymbiYosys with yosys-slang; RAMs replaced by
@@ -351,8 +363,8 @@ passed. Assign the function's result to a signal first.
 
 ## 7. Known limits
 
-- Speed: about 1.5 cycles per instruction; simple instructions take 1 cycle in the
-  pipeline, loads and stores 3, taken branches 2; calls and returns still take 7–10.
+- Speed: about 1.4 cycles per instruction; simple instructions take 1 cycle in the
+  pipeline, loads and stores 3, taken branches 2, calls 3 + locals, returns 3–4.
 - One core: contexts interleave, they do not run in parallel (more cores: D-005).
 - The instruction checks are complete for the converter's code and for the
   manager's register values; with arbitrary code words *and* arbitrary host-written

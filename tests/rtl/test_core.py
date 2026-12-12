@@ -477,7 +477,7 @@ async def hazards(dut):
     against the model: global.set of one global then global.get of another (one
     globals port), a store whose successor uses the value below it (tos reload: the
     stack RAM is right either way, only the tos register would be stale), sub-word stores
-    (byte enables), local.set then local.get of the same local (forwarding), and
+    (byte enables), a call without result then a tos consumer (tos reload), local.set then local.get of the same local (forwarding), and
     loads of each width at each offset, including words that cross (slow path)."""
     import wasmtime
     from tests.common.simcore import run_jobs
@@ -499,6 +499,11 @@ async def hazards(dut):
           (i32.store16 (i32.add (i32.const 66) (local.get $o)) (i32.const 0x3456))
           (i64.store32 (i32.add (i32.const 68) (local.get $o)) (i64.const 0x789abcde))
           (i64.xor (i64.load (i32.const 64)) (i64.rotl (i64.load (i32.const 72)) (i64.const 1))))
+        (func $void (local i32) i32.const 12345 local.set 0)
+        (func $void1 (param i32) (local i32) i32.const 12345 local.set 1)
+        (func (export "vcall") (param $x i32) (result i32)
+          local.get $x call $void i32.popcnt
+          local.get $x i32.const 99 call $void1 i32.popcnt i32.add)
         (func (export "fwd") (param $x i32) (result i32)
           local.get $x i32.const 1 i32.add local.set $x local.get $x
           local.get $x i32.mul)
@@ -513,7 +518,7 @@ async def hazards(dut):
                            (i32.load16_s (i32.add (i32.const 129) (local.get $o))))))
           (i64.add (local.get $s) (i64.load (i32.add (i32.const 128) (local.get $o))))))"""))
     calls = ([("gsg",)] + [("below", v) for v in (1, 0x7fffffff)] +
-             [("bytes", o) for o in range(4)] + [("fwd", 6)] + [("loads", o) for o in range(8)])
+             [("bytes", o) for o in range(4)] + [("fwd", 6), ("vcall", 0x70f)] + [("loads", o) for o in range(8)])
 
     def body():
         wpu = Wpu(t)
