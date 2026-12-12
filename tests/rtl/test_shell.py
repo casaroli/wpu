@@ -9,6 +9,7 @@ what runs on the Ultra96 (tools/board/wpu_board.py).
 Environment:
     WPU_CORPUS=<pkl>          recorded M1 contexts (default build/corpus/m1.pkl)
     WPU_SHELL_EVERY=<n>       replay every n-th record (default 6)
+    WPU_SHELL_LIMIT=<n>       only the first n of those
     WPU_TESTCASE=<name>       run one cocotb test
 """
 
@@ -180,6 +181,8 @@ async def shell_corpus(dut):
     every = int(os.environ.get("WPU_SHELL_EVERY", "6"))
     lanes = int(os.environ.get("WPU_SHELL_LANES", "2"))
     recs = load(CORPUS)[::every]
+    if os.environ.get("WPU_SHELL_LIMIT"):
+        recs = recs[:int(os.environ["WPU_SHELL_LIMIT"])]
     wpu = (await run_jobs([lambda: Wpu(t)]))[0]
     devs = (await run_jobs([lambda: wpu.carve(lanes)]))[0]
     stats = [ReplayStats() for _ in devs]

@@ -33,7 +33,7 @@ WPU_RTL    := rtl/core/wpu_isa_pkg.sv rtl/core/wpu_ram2.sv rtl/core/wpu_core.sv 
 
 FUZZ_COUNT ?= 2000
 
-.PHONY: test-rtl test-sw spec fuzz corpus mutate formal isa-doc hello hello-board wpu board-files board-test board-notebook clean
+.PHONY: test-rtl test-sw spec fuzz corpus mutate formal isa-doc hello hello-board wpu board-files board-test board-notebook board-bench clean
 
 test-rtl:
 	.venv/bin/pytest -q tests/rtl
@@ -130,6 +130,34 @@ board-notebook: board-files
 	scp -q notebooks/wpu_m4.ipynb $(BOARD):jupyter_notebooks/wpu/
 	ssh $(BOARD) "cd jupyter_notebooks/wpu && sudo bash -c 'source /etc/profile.d/pynq_venv.sh && source /etc/profile.d/xrt_setup.sh && jupyter nbconvert --to notebook --execute --output wpu_m4.ipynb wpu_m4.ipynb'"
 	scp -q $(BOARD):jupyter_notebooks/wpu/wpu_m4.ipynb $(WPU_OUT)/wpu_m4.executed.ipynb
+
+# M5 benchmarks (D-053): the WPU against Wasmtime, WAMR (classic, fast interpreter),
+# Wasm3 and native code on the A53. The runtimes are built on the board from the
+# sources in build/third_party (the board has no internet; versions in docs/benchmarks.md).
+WAMR_TAG  := WAMR-2.4.6
+WASM3_TAG := v0.9.0
+TP := build/third_party
+$(TP)/wamr:
+	git clone -q --depth 1 -b $(WAMR_TAG) https://github.com/bytecodealliance/wasm-micro-runtime $@
+$(TP)/wasm3:
+	git clone -q --depth 1 -b $(WASM3_TAG) https://github.com/wasm3/wasm3 $@
+
+board-bench: $(WPU_OUT)/wpu.bit $(PROGS) $(TP)/wamr $(TP)/wasm3
+	ssh $(BOARD) 'mkdir -p wpu/bench/src/wamr wpu/bench/src/wasm3 wpu/bench/bin'
+	rsync -a $(TP)/wamr/core $(TP)/wamr/build-scripts $(BOARD):wpu/bench/src/wamr/
+	rsync -a $(TP)/wasm3/source $(BOARD):wpu/bench/src/wasm3/
+	rsync -a tools/bench/ $(BOARD):wpu/bench/src/bench/
+	rsync -a tests/programs/ $(BOARD):wpu/bench/src/programs/
+	rsync -a --exclude __pycache__ sw/wpu/ $(BOARD):wpu/bench/wpu/
+	rsync -a $(WPU_OUT)/wpu.bit $(WPU_OUT)/wpu.hwh tools/bench/wpu_bench.py $(BOARD_DIR)/programs $(BOARD):wpu/bench/
+	ssh $(BOARD) 'cd wpu/bench && for m in OFF ON; do \
+	    cmake -S src/bench -B build-$$m -DWAMR_ROOT=$$PWD/src/wamr -DWASM3_ROOT=$$PWD/src/wasm3 \
+	          -DPROGRAMS=$$PWD/src/programs -DWAMR_FAST=$$m > build-$$m.log && \
+	    make -C build-$$m -j4 >> build-$$m.log || exit 1; done && \
+	    cp build-OFF/bench_wamr_classic build-ON/bench_wamr_fast build-ON/bench_wasm3 build-ON/bench_native_* bin/'
+	ssh $(BOARD) "cd wpu/bench && sudo bash -c 'source /etc/profile.d/pynq_venv.sh && source /etc/profile.d/xrt_setup.sh && python3 wpu_bench.py wpu.bit $(BENCH_ARGS)'" \
+	  | tee $(WPU_OUT)/bench.log
+	scp -q $(BOARD):wpu/bench/bench-results.json $(WPU_OUT)/
 
 clean:
 	rm -rf build

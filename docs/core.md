@@ -1,4 +1,4 @@
-# WPU core (M2 core v0; M3 on the board; M4 eight contexts)
+# WPU core (M2 core v0; M3 on the board; M4 eight contexts; M5 fast path)
 
 `rtl/core/wpu_core.sv`: one multi-cycle core shared by **NCTX hardware contexts**
 (8 on the board), full-form instructions, integer profile. It executes WPU images
@@ -7,8 +7,8 @@ checks in the same order, the same trap codes. It is verified against the model 
 lockstep, one commit-log line per retired instruction (D-024), with every context's
 log compared to that context's own model.
 
-The core is deliberately simple. Speed comes in M5: compact forms, top-of-stack
-caching, pipelining, fusion and DDR.
+M5 added a fast path (§2): cached top of stack and fetch-ahead, about 2.7 cycles per
+instruction. Still to come in M5: compact forms, fusion and DDR.
 
 | File | What |
 |---|---|
@@ -63,30 +63,59 @@ correct core; it is the second, independent layer, and the property the formal
 proof covers (§5). The FENCE counter counts blocked accesses; in simulation a
 block is an `$error` (`ESCAPE ...`).
 
-## 2. Execution
+## 2. Execution (M5 fast path)
 
-A control FSM steps through micro-states:
+Three stages run in sequence, not overlapped, except that a simple instruction fetches
+the next one while it executes:
 
 ```
-F0  fetch word 0         (check alignment and code_len -> CODE_OOB)
-F1  decode word 0        (length code, opcode, 128-bit form -> ILLEGAL_OP / CODE_OOB)
-F2  word 1 = B           (F3/F4: imm64 for I64_CONST)
-DISP fuel check (FUEL); index checks (LOCAL_OOB, GLOBAL_OOB, IMPORT_DENIED); pops
-POP/POPW xN              (each pop checks sp > fp + nloc -> STACK_UNDERFLOW)
-EXEC                     (ALU/CMP/CONV in one cycle; DIV/REM: 64-cycle restoring divider)
-...                      (LG/GG local/global read, MR/MW byte-serial memory, BT br_table,
-                          MV keep/drop moves, CF/CZ/CPUSH call sequence, RET return)
-PUSH                     (sp < stack_limit -> STACK_OVERFLOW)
-RETIRE                   (retired++, fuel--)
-COMMIT                   (commit-log line; pc <- next pc; stop if step/halt requested)
+F   fetch pc: both words of the instruction in one cycle (code pool = even and odd
+    32-bit banks). Checks: breakpoint, alignment, code_len -> CODE_OOB
+D   decode: length code, opcode, 128-bit form -> ILLEGAL_OP / CODE_OOB; fuel (FUEL);
+    index and capability checks (LOCAL_OOB, GLOBAL_OOB, IMPORT_DENIED); BRK,
+    UNREACHABLE, HOSTCALL stop here. Reads the operand for X: the local of
+    LOCAL_GET, else stack[sp-2]; the global of GLOBAL_GET.
+    (F2/D2: the imm64 of I64_CONST.)
+X   execute: pops (underflow), the ALU/compare/convert result, at most one stack or
+    global write, the new tos and sp; retire; fetch the next instruction -> D
 ```
 
-Typical costs: `LOCAL_GET` 10 cycles, `I32_ADD` 12, a 4-byte load about 17,
-a division about 76. The average on the test corpus is about 11 cycles per
-instruction.
+**Top-of-stack cache.** `tos` holds a copy of `stack[sp-1]` whenever the frame
+has operands. The stack RAM is always complete: every push writes through. So host
+reads, context switches and the debugger see the same stack as before. Slow paths
+that move values (calls, returns, branches with keep/drop, stores, host-call
+completion) and every context load end with a reload of `tos` (TR, TRW).
 
-The checks happen in the model's order. The model's helper calls
-(`_pop`, `_push`, `_need`, `_call`, `_branch`) map one to one onto micro-states.
+**Simple instructions** finish in X: ALU, compare and convert (except mul and
+div/rem), local/global get/set/tee, constants, drop, nop, br and br_if without
+keep/drop, memory.size. They cost **2 cycles** (D, X). The next fetch is skipped,
+costing one more cycle for U_F, when the target is unaligned or outside the code
+(the trap then comes from F). If the next instruction has a breakpoint, D stops at it.
+
+**Slow paths** leave X for their own states:
+
+| | States after D | Cycles, with D |
+|---|---|---|
+| load (one word) | X, MR ×(words+1), F | 5 |
+| store (one word) | X, MW ×words, TR, TRW, F | 6 |
+| mul | X, MUL ×5, F | 8 |
+| div/rem | X, DIV ×65, F | 68 |
+| select | X, SEL, F | 4 |
+| call | X, CF0, CF1, CZ ×(locals+1), CPUSH, F | 7 + locals |
+| return | X, MVR/MVW ×results, MVDONE, RETPOP, RETW, TR, TRW, F | 8 + 2·results |
+| br with keep/drop, br_table | X, (BT1, BT2,) MV…, TR, TRW, F | 8+ |
+
+Memory is accessed by 32-bit words: an access needs 1–3 words (3 only for an
+unaligned 8-byte access), and the store byte enables come from the address.
+
+**Commit record.** Retire captures the commit (pc, opcode, sp, tos, store) and
+folds it into the signature, and writes it to the trace log, one cycle later. A
+context saved in that cycle is saved with the folded signature (`sig_f`).
+
+The checks happen in the model's order. A failed pop leaves sp where the model's
+one-value-at-a-time pops leave it (the frame base). Measured (`perf` test, one
+context): **2.66 cycles per instruction** over the demo programs, from 2.05
+(fib_iter -O2) to 3.42 (fib_iter -O0). M4 needed about 10.8.
 
 ## 3. Host port and register map (VERSION 4)
 
@@ -184,7 +213,7 @@ instruction without streaming a log out.
 
 ## 4. Commit log and "no escape" checks (simulation only)
 
-With `WPU_TRACE` defined and `+WPU_TRACE=<file>`, COMMIT writes one line per
+With `WPU_TRACE` defined and `+WPU_TRACE=<file>`, the commit record writes one line per
 retired instruction, in the model's format (`debugging.md`) with the context in
 front:
 
@@ -223,10 +252,13 @@ switching, sharing the pools and the host port under load:
 6. **Debug units**: breakpoints and watchpoints are per context and need the
    debug capability; BRK traps without it; a RESUME with a stale GEN is ignored.
 7. **Scheduling**: quantum, switch counts, PREEMPTED and HALT on running contexts.
-8. **Mutation check** (`make mutate`, `tools/mutate_core.py`): each of 27 safety
+   **Perf** (not in the default run's pass criteria): cycles per instruction of the
+   demo programs, written to `build/sim/core/perf.json`.
+8. **Mutation check** (`make mutate`, `tools/mutate_core.py`): each of 32 safety
    checks is removed in turn and must be caught by the check named for it: the
-   random-image test (the 17 instruction checks), the formal proof (fence, clamping,
-   host gating, fills) or the debug-unit test (generation, debug capability).
+   random-image test (18 instruction checks, overflow in both paths, and 3 fast-path
+   guards: fetch-ahead and operand-read bounds, tos reload), the formal proof (fence, clamping,
+   host gating, fills) or the debug-unit test (generation, debug capability, breakpoint after a fetch-ahead).
 9. **Formal** (`make formal`, D-049). SymbiYosys with yosys-slang; RAMs replaced by
    free read data, the host port unconstrained. The k-induction proof (NCTX = 3,
    small pools) shows, for every reachable state: every core access is inside the
@@ -283,7 +315,8 @@ passed. Assign the function's result to a signal first.
 
 ## 7. Known limits
 
-- Speed: about 11 cycles per instruction; one pop or push per cycle pair; byte-serial memory (M5).
+- Speed: about 2.7 cycles per instruction; stages do not overlap except the fetch-ahead;
+  slow paths (loads, stores, calls, returns) still take 5–10 cycles.
 - One core: contexts interleave, they do not run in parallel (more cores: D-005).
 - The instruction checks are complete for the converter's code and for the
   manager's register values; with arbitrary code words *and* arbitrary host-written
