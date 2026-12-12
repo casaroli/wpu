@@ -21,7 +21,7 @@ First connected 2026-12-11.
 | JTAG | FT2232H interface 0 (`/dev/ttyUSB0` until hw_server claims it) | Avnet USB-to-JTAG/UART Pod V1, serial `1234-oj1` |
 | UART console | `/dev/ttyUSB1`, 115200 8N1 | `/dev/serial/by-id/usb-Xilinx_JTAG+Serial_1234-oj1-if01-port0` |
 | USB gadget Ethernet | `enx56af18b3aa3c`, host gets 192.168.3.10x by DHCP from the board | Board `usb0` = **192.168.3.1**; `ssh xilinx@192.168.3.1` (key auth works). Gadget shows as `03fd:010c Xilinx PYNQ-USB`. Micro-USB 3.0 cable plugged **straight into the laptop**; the JTAG pod is on the Genesys hub. |
-| Wi-Fi | `wlan0` on the board | Not configured (down) |
+| Wi-Fi | `wlan0` on the board (WILC3000, **2.4 GHz only**) | Configured 2026-12-12: joins the local 2.4 GHz network at boot (`/etc/network/interfaces.d/wlan0`, `auto wlan0`; hashed key in `/etc/wpa_supplicant.conf`, mode 600, not in this repo). DHCP; it got **192.168.0.188**. Use `make ... BOARD=xilinx@192.168.0.188` when the USB gadget link is down |
 
 ### Operational rules (learned the hard way)
 - **Never unbind/rebind `/sys/kernel/config/usb_gadget/g/UDC` to "fix" the link.**

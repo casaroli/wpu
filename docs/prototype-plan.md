@@ -277,10 +277,13 @@ hand-written tests had missed; both are fixed and have regression tests.
   every 2 s (`~/powerlog.sh` on the board), passed with low currents and the die at
   about 33 °C; the cause is unknown. After the power cycles the USB gadget link did
   not come up (UDC "not attached"); the UART still works.
-- Step 2, benchmarks: harness ready (`tools/bench`, `make board-bench`): WPU (core
-  cycles and with the host manager), Wasmtime 51 (Python), WAMR 2.4.6 classic and
-  fast interpreter, Wasm3 0.9.0, native gcc -O2; compute-only and end-to-end. Not
-  run on the board yet.
+- **Step 2, benchmarks (done, `benchmarks.md`):** WPU vs Wasmtime 51, WAMR 2.4.6
+  (classic, fast), Wasm3 0.9.0 and native gcc -O2 on the A53 at 1.2 GHz; 10
+  benchmarks, all results agree. Per cycle the WPU (2.1–2.6 cycles per instruction)
+  beats the best interpreters about 3×, but at 100 MHz it is 1.5× slower than WAMR
+  classic, ~4× slower than Wasm3/WAMR fast and ~22× slower than Wasmtime in time; end
+  to end it pays ~45 ms of Python converter/manager per module. Next levers: clock
+  (pipelining), cores in parallel, D/X overlap and fusion, a native manager.
 
 **M4 status (2026-12-12):** eight hardware contexts on one core, on the Ultra96-v2
 (`core.md`; decisions D-043 to D-051):
