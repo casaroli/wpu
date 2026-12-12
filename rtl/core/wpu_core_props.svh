@@ -13,6 +13,9 @@
 //     core.
 //  P5 context separation: a context's architectural state and state code change only
 //     by the host (writes, commands) or while that context itself is in the core.
+//  P6 the fill engine never writes a context while that context is RUNNING or in the
+//     core (it would overwrite what the guest stores), and writes only inside the
+//     linear-memory region of the context it was started for.
 
     logic f_past = 1'b0;
     always_ff @(posedge clk) f_past <= 1'b1;
@@ -100,10 +103,29 @@
         end
     end
 
+    // ---- P6 ------------------------------------------------------------------------
+    logic [CW-1:0] f_ctx;                         // the context the fill was started for
+    desc_t         f_desc;                        // its descriptor then (sanitized)
+    always_ff @(posedge clk)
+        if (h_new && h_isctx && h_ctx_ok && h_we && h_off == R_CMD && h_wdata[7:0] == CMD_FILL &&
+            us != U_SWITCH && !h_ctx_busy && f_len == 0) begin
+            f_ctx <= hctx; f_desc <= sanitize(dbank[hctx]);
+        end
+    always_comb if (rst_n && f_past && f_len != 0) begin
+        inv_f_ctx:      assert (32'(f_ctx) < NCTX);
+        inv_f_aligned:  assert (f_len[1:0] == 2'b00);
+        inv_f_desc:     assert (34'(f_desc.mem_base) + 34'(f_desc.mem_bytes) <= 34'(1) << MEM_AW);
+        p6_not_running: assert (st_b[f_ctx] != S_RUNNING && !(loaded && cur == f_ctx));
+        p6_in_region:   assert (34'(f_addr) >= 34'(f_desc.mem_base) &&
+                                34'(f_addr) + 34'(f_len) <= 34'(f_desc.mem_base) +
+                                                            34'(f_desc.mem_bytes));
+    end
+
     // ---- reachability (cover task): the proofs are not vacuous ----------------------
     always_ff @(posedge clk) if (rst_n) begin
         c_store:  cover (mm_a_en && ma_we != 0);                    // a guest store
         c_switch: cover (us == U_SWITCH && loaded && nxt_v && nxt != cur &&
                          st_b[cur] == S_RUNNING);                   // preemption by quantum
         c_two:    cover (st_b[0] == S_RUNNING && st_b[1] == S_RUNNING && loaded);
+        c_fill:   cover (f_len != 0 && loaded);                      // a fill beside a guest
     end

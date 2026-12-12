@@ -952,13 +952,18 @@ module wpu_core
                         if (h_off == R_CMD) begin
                             case (h_wdata[7:0])
                                 CMD_HALT: if (st_b[hctx] == S_RUNNING) halt_b[hctx] <= 1;
-                                CMD_INVOKE: if (!h_ctx_busy) begin
+                                // a context starts only after every fill has finished:
+                                // its own fill (load, memory.grow) must not overwrite
+                                // what it stores
+                                CMD_INVOKE: if (f_len != 0) h_ready <= 0;
+                                else if (!h_ctx_busy) begin
                                     st_b[hctx]   <= S_RUNNING;
                                     rs_b[hctx]   <= RS_INVOKE;
                                     halt_b[hctx] <= 0;
                                     gen_b[hctx]  <= gen_b[hctx] + 1'b1;
                                 end
-                                CMD_RESUME: if (!h_ctx_busy && h_wdata[31:16] == gen_b[hctx]) begin
+                                CMD_RESUME: if (f_len != 0) h_ready <= 0;
+                                else if (!h_ctx_busy && h_wdata[31:16] == gen_b[hctx]) begin
                                     if (st_b[hctx] == S_HALTED || st_b[hctx] == S_PREEMPTED) begin
                                         st_b[hctx] <= S_RUNNING; rs_b[hctx] <= RS_F0SKIP;
                                         halt_b[hctx] <= 0;
@@ -969,10 +974,14 @@ module wpu_core
                                 end
                                 CMD_FILL: if (!h_ctx_busy) begin
                                     if (f_len != 0) h_ready <= 0;           // engine busy: wait
-                                    else if (34'(hd.fill_addr) + 34'(hd.fill_len) <=
+                                    // whole words only, even if the bank holds garbage
+                                    // (it is not reset)
+                                    else if (34'({hd.fill_addr[31:2], 2'b00}) +
+                                             34'({hd.fill_len[31:2], 2'b00}) <=
                                              34'(sanitize(hd).mem_bytes)) begin
-                                        f_addr <= sanitize(hd).mem_base + MEM_AW'(hd.fill_addr);
-                                        f_len  <= hd.fill_len;
+                                        f_addr <= sanitize(hd).mem_base +
+                                                  MEM_AW'({hd.fill_addr[31:2], 2'b00});
+                                        f_len  <= {hd.fill_len[31:2], 2'b00};
                                     end
                                 end
                                 default: ;
