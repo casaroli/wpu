@@ -545,6 +545,11 @@ module wpu_core
     desc_t hd;
     assign ha = (loaded && cur == hctx) ? a : abank[hctx];
     assign hd = dbank[hctx];
+    // the same, sanitized. A named signal: Vivado 2025.1 mis-synthesized a member select
+    // on the function's result (`sanitize(hd).mem_bytes`): FILL never started on the
+    // board while every simulation passed.
+    desc_t hd_s;
+    assign hd_s = sanitize(hd);
 
     function automatic logic is_arch_reg(input logic [7:0] o);
         return o == R_PC || o == R_FP || o == R_NLOC || o == R_SP || o == R_CSP ||
@@ -978,8 +983,8 @@ module wpu_core
                                     // (it is not reset)
                                     else if (34'({hd.fill_addr[31:2], 2'b00}) +
                                              34'({hd.fill_len[31:2], 2'b00}) <=
-                                             34'(sanitize(hd).mem_bytes)) begin
-                                        f_addr <= sanitize(hd).mem_base +
+                                             34'(hd_s.mem_bytes)) begin
+                                        f_addr <= hd_s.mem_base +
                                                   MEM_AW'({hd.fill_addr[31:2], 2'b00});
                                         f_len  <= {hd.fill_len[31:2], 2'b00};
                                     end
