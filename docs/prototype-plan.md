@@ -301,7 +301,12 @@ hand-written tests had missed; both are fixed and have regression tests.
   (`benchmarks.md`). The timing margin is nearly gone: the critical path is the
   stack read → ALU → stack write enable (20 levels), the job of step 5.
   Then loads and stores continue in the pipeline (LW/SW decode the next
-  instruction): **1.26 cycles per instruction** in simulation.
+  instruction): **1.26 cycles per instruction** in simulation. On the board
+  (BUILD 053ed61a, **WNS +0.480 ns**, 20,303 LUTs, 11,300 flip-flops): board test
+  PASS, corpus **1.46**, benchmarks 1.06–1.23 at -O2; the WPU is 1.1–1.5× faster than
+  WAMR classic, within 1.2–2.5× of Wasm3 and WAMR fast (`benchmarks.md`). Step 3
+  ends here: the levers left (taken branches, calls, 64-bit memory) are worth
+  about 0.05 cycles per instruction outside call-heavy code.
 
 **M4 status (2026-12-12):** eight hardware contexts on one core, on the Ultra96-v2
 (`core.md`; decisions D-043 to D-051):

@@ -44,6 +44,30 @@ The demo programs in `tests/programs` (C, `clang --target=wasm32 -mcpu=mvp`, one
 
 Every runtime must return the same result as the native build, or the run fails.
 
+## Results at the end of step 3 (2026-12-12, BUILD 053ed61a)
+
+The step 3 core with loads and stores continuing in the pipeline (Vivado: WNS
++0.480 ns at 100 MHz, 20,303 LUTs). Board test PASS, corpus at 1.46 cycles per
+instruction. All 10 benchmarks agree. Compute only (×: how many times faster than
+the WPU; below 1, the WPU is faster):
+
+| Benchmark | WPU cycles/instr | WPU | Wasmtime | WAMR classic | WAMR fast | Wasm3 | native |
+|---|---|---|---|---|---|---|---|
+| fib_rec(25) -O2 | 1.228 | 37.6 ms | 3.56 ms (11×) | 53.7 ms (0.70×) | 31.6 ms (1.2×) | 25.5 ms (1.5×) | 1.38 ms (27×) |
+| crc32 4 KiB -O2 | 1.132 | 0.88 ms | 0.40 ms (2.2×) | 1.24 ms (0.71×) | 0.44 ms (2.0×) | 0.40 ms (2.2×) | 0.03 ms (28×) |
+| sha256 4 KiB -O2 | 1.062 | 5.85 ms | 0.52 ms (11×) | 7.06 ms (0.83×) | 2.94 ms (2.0×) | 3.07 ms (1.9×) | 0.11 ms (55×) |
+| sort 2048 -O2 | 1.161 | 8.62 ms | 0.77 ms (11×) | 10.3 ms (0.83×) | 3.76 ms (2.3×) | 4.06 ms (2.1×) | 0.23 ms (37×) |
+| fib_rec(25) -O0 | 1.348 | 108.0 ms | 9.09 ms (12×) | 160.6 ms (0.67×) | 70.3 ms (1.5×) | 61.1 ms (1.8×) | 1.38 ms (78×) |
+| crc32 4 KiB -O0 | 1.194 | 3.03 ms | 0.42 ms (7.2×) | 3.96 ms (0.77×) | 1.21 ms (2.5×) | 1.20 ms (2.5×) | 0.03 ms (97×) |
+| sha256 4 KiB -O0 | 1.216 | 19.5 ms | 0.71 ms (27×) | 22.0 ms (0.89×) | 8.97 ms (2.2×) | 9.83 ms (2.0×) | 0.11 ms (184×) |
+| sort 2048 -O0 | 1.373 | 19.9 ms | 1.35 ms (15×) | 23.0 ms (0.86×) | 9.95 ms (2.0×) | 10.2 ms (2.0×) | 0.23 ms (86×) |
+
+At 100 MHz the WPU is **1.1–1.5× faster than WAMR classic** (at -O2 and -O0), within
+**1.2–2.5× of Wasm3 and WAMR fast**, and 11–12× behind Wasmtime on the -O2
+programs. What is left in cycles per instruction is small (taken branches 1.5–4 %
+of instructions at +1 cycle, calls and returns on call-heavy code, 64-bit memory
+in two words), so the next levers are cores in parallel and the clock.
+
 ## Results after fewer cycles per instruction (2026-12-12, BUILD 092b71a0)
 
 Same board, clock and runtimes; the core has the M5 step 3 changes (D-054: decode
