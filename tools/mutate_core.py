@@ -58,7 +58,7 @@ M = {
  "pipeline: stack read fence": (("formal",), ("wire             stk_a_en  = (sa_req && !sa_we && sa_ok) || (sr_req && sr_ok);",
                                               "wire             stk_a_en  = (sa_req && !sa_we && sa_ok) || sr_req;"),
                                              ("|| (sr_req && !sr_ok) ||", "||"),
-                                             ("wire          n_rd   = n_lg || (x_sp >= SW'(2) && x_sp - SW'(2) < d.stack_limit);",
+                                             ("wire          n_rd   = n_lg || (n_sp >= SW'(2) && n_sp - SW'(2) < d.stack_limit);",
                                               "wire          n_rd   = 1'b1;")),
  "fast store: tos reload": (("cocotb", "hazards"), ("                                sr_req = 1; sr_off = a.sp - SW'(3);\n", "")),
  "fast store: byte enables": (("cocotb", "hazards"), ("ma_we    = 4'((16'd1 << xm_sz) - 16'd1) << xm_e[1:0];", "ma_we    = 4'hF;")),
@@ -66,6 +66,7 @@ M = {
  "fast return: result write": (RAND, ("if (ik == 1) begin sa_req = 1; sa_we = 1; sa_off = a.fp; sa_wdata = tos; end", "if (1'b0) begin sa_req = 1; end")),
  "fast return: tos reload": (("cocotb", "hazards"), ("if (ik == 0 && a.fp != 0 && a.fp - 1'b1 < d.stack_limit) begin", "if (1'b0) begin")),
  "fast call: push only on success": (RAND, ("                U_CF1: if (cf1_ok) begin", "                U_CF1: if (1'b1) begin")),
+ "load/store pipeline: sp after load": (("cocotb", "hazards"), ("wire [SW-1:0] n_sp = us == U_LW ? a.sp + 1'b1 :", "wire [SW-1:0] n_sp = us == U_LW ? a.sp :")),
  # ---- M4: contexts, descriptors, debug capability
  "fence: memory":    (("formal",), ("wire             mm_a_en   = ma_req && ma_ok;", "wire             mm_a_en   = ma_req;"),
                                    ("if ({1'b0, e} + 34'(sz) > {1'b0, d.mem_bytes})", "if (1'b0)")),

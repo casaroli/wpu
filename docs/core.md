@@ -115,7 +115,7 @@ stops at it.
 
 | | States after D | Cycles, with D |
 |---|---|---|
-| load or store within one 32-bit word | X, LW or SW, D | 3 |
+| load or store within one 32-bit word | X, LW or SW | 2 (3 when the next instruction goes through D) |
 | load (2–3 words) | X, MR ×(words+1), F | 6–7 |
 | store (2–3 words) | X, MW ×words, TR, TRW, F | 7–8 |
 | mul | X, MUL ×5, F | 8 |
@@ -131,7 +131,8 @@ Memory is accessed by 32-bit words: an access needs 1–3 words (3 only for an
 unaligned 8-byte access), and the store byte enables come from the address. An
 access within one word (any aligned access up to 4 bytes) starts in X: the load's
 value or the store's write and its tos reload (`stack[sp-3]`, on the other stack
-port) complete in LW/SW, and the next instruction, already fetched, goes to D.
+port) complete in LW/SW. LW and SW decode the next instruction (already fetched,
+kept in `dl_w`) under the same conditions as X and continue in X; else it goes to D.
 A store starts in X only when X cannot trap.
 
 **Calls** fetch the target's ENTER in X (direct) or CIW (indirect), when it is
@@ -153,7 +154,8 @@ context): **2.66 cycles per instruction** over the demo programs, from 2.05
 (fib_iter -O2) to 3.42 (fib_iter -O0) without the pipeline; **1.86 with it**, from
 1.10 (fib_iter -O2) and 1.21 (sha256 -O2) to 2.81 (fib_iter -O0); **1.52 with the
 one-word loads and stores**, from 1.10 (fib_iter -O2) to 2.52 (fib_iter -O0). M4
-needed about 10.8. Fast calls and returns: **1.41**, fib_rec -O2 1.23 (from 1.66).
+needed about 10.8. Fast calls and returns: **1.41**, fib_rec -O2 1.23 (from 1.66). Loads and stores
+continuing in the pipeline: **1.26**, sha256 -O2 1.06, sha256 -O0 1.22.
 
 ## 3. Host port and register map (VERSION 4)
 
@@ -292,7 +294,7 @@ switching, sharing the pools and the host port under load:
 7. **Scheduling**: quantum, switch counts, PREEMPTED and HALT on running contexts.
    **Perf** (not in the default run's pass criteria): cycles per instruction of the
    demo programs, written to `build/sim/core/perf.json`.
-8. **Mutation check** (`make mutate`, `tools/mutate_core.py`): each of 45 safety
+8. **Mutation check** (`make mutate`, `tools/mutate_core.py`): each of 46 safety
    checks is removed in turn and must be caught by the check named for it: the
    random-image test (instruction checks, the fast-path overflow, and the fast-path
    guards: fetch-ahead and operand-read bounds, tos reload), the formal proof (the
@@ -304,7 +306,8 @@ switching, sharing the pools and the host port under load:
    removes the bounds check and the proof must fail. The pipeline and the one-word
    memory path and the fast calls and returns add 12 (forwarding, the next instruction's checks, the one globals
    port, the second stack read's fence, the store's tos reload and byte enables,
-   the return's result write and tos reload, the frame push only on success);
+   the return's result write and tos reload, the frame push only on success, the
+   operand read of the instruction after a load);
    **hazards**, a directed test, runs the pairs random images rarely produce
    against the model.
 9. **Formal** (`make formal`, D-049). SymbiYosys with yosys-slang; RAMs replaced by
@@ -363,8 +366,8 @@ passed. Assign the function's result to a signal first.
 
 ## 7. Known limits
 
-- Speed: about 1.4 cycles per instruction; simple instructions take 1 cycle in the
-  pipeline, loads and stores 3, taken branches 2, calls 3 + locals, returns 3–4.
+- Speed: about 1.26 cycles per instruction; simple instructions take 1 cycle in the
+  pipeline, one-word loads and stores 2, taken branches 2, calls 3 + locals, returns 3–4.
 - One core: contexts interleave, they do not run in parallel (more cores: D-005).
 - The instruction checks are complete for the converter's code and for the
   manager's register values; with arbitrary code words *and* arbitrary host-written

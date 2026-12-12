@@ -477,7 +477,8 @@ async def hazards(dut):
     against the model: global.set of one global then global.get of another (one
     globals port), a store whose successor uses the value below it (tos reload: the
     stack RAM is right either way, only the tos register would be stale), sub-word stores
-    (byte enables), a call without result then a tos consumer (tos reload), local.set then local.get of the same local (forwarding), and
+    (byte enables), a call without result then a tos consumer (tos reload), local.set then local.get of the same local (forwarding), a
+    two-operand instruction right after a load or store (its operand read in LW/SW), and
     loads of each width at each offset, including words that cross (slow path)."""
     import wasmtime
     from tests.common.simcore import run_jobs
@@ -504,6 +505,10 @@ async def hazards(dut):
         (func (export "vcall") (param $x i32) (result i32)
           local.get $x call $void i32.popcnt
           local.get $x i32.const 99 call $void1 i32.popcnt i32.add)
+        (func (export "ldop") (param $x i32) (result i32)
+          (i32.store (i32.const 8) (local.get $x))
+          i32.const 7 i32.const 1000 i32.const 8 i32.load i32.sub i32.mul
+          i32.const 7 i32.const 1000 i32.const 12 local.get $x i32.store i32.sub i32.add)
         (func (export "fwd") (param $x i32) (result i32)
           local.get $x i32.const 1 i32.add local.set $x local.get $x
           local.get $x i32.mul)
@@ -518,7 +523,7 @@ async def hazards(dut):
                            (i32.load16_s (i32.add (i32.const 129) (local.get $o))))))
           (i64.add (local.get $s) (i64.load (i32.add (i32.const 128) (local.get $o))))))"""))
     calls = ([("gsg",)] + [("below", v) for v in (1, 0x7fffffff)] +
-             [("bytes", o) for o in range(4)] + [("fwd", 6), ("vcall", 0x70f)] + [("loads", o) for o in range(8)])
+             [("bytes", o) for o in range(4)] + [("fwd", 6), ("vcall", 0x70f), ("ldop", 3)] + [("loads", o) for o in range(8)])
 
     def body():
         wpu = Wpu(t)

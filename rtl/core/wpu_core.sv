@@ -894,8 +894,14 @@ module wpu_core
     // fetched by the previous cycle) and fetches i+2. Only when i completes in U_X,
     // continues in sequence, and i+1 passes every check U_D would make; otherwise i+1
     // goes through U_D (from dl_w) as before.
-    wire [31:0] n_w  = code_rdata[31:0];
-    wire [31:0] n_b  = code_rdata[63:32];
+    // LW and SW (one-word load/store) do the same with i+1 kept in dl_w
+    wire        n_lws = us == U_LW || us == U_SW;
+    wire [63:0] n_src = n_lws ? dl_w : code_rdata;
+    wire        n_v   = n_lws ? dl_ok : nf_v;
+    // sp after i: X computes it; LW pushes on a.sp, SW popped in X already
+    wire [SW-1:0] n_sp = us == U_LW ? a.sp + 1'b1 : us == U_SW ? a.sp : x_sp;
+    wire [31:0] n_w  = n_src[31:0];
+    wire [31:0] n_b  = n_src[63:32];
     wire [9:0]  n_op = n_w[11:2];
     wire        x_seq = x_npc == seq_pc;
     wire [32:0] n2_off = {1'b0, seq_pc} + 33'd8;                 // i+2, if i+1 is 64-bit
@@ -908,7 +914,7 @@ module wpu_core
     endfunction
     logic n_ok;
     always_comb begin
-        n_ok = nf_v && n_w[1:0] == LEN_64 && op_valid(n_op) && !op_is128(n_op) &&
+        n_ok = n_v && n_w[1:0] == LEN_64 && op_valid(n_op) && !op_is128(n_op) &&
                {1'b0, seq_pc} + 33'd8 <= {1'b0, d.code_len} &&
                !(d.debug_en && bp_at(seq_pc)) && !(fuel_en && a.fuel == 64'd1);
         case (n_op)
@@ -929,8 +935,9 @@ module wpu_core
     wire x_lat  = x_seq && nf_v;            // i+1 is in code_rdata: keep it (fetch i+2)
     // the stack read for i+1: its local, or stack[sp' - 2] after i
     wire          n_lg   = n_op == OPC_LOCAL_GET;
-    wire [SW-1:0] n_roff = n_lg ? a.fp + SW'(n_b) : x_sp - SW'(2);
-    wire          n_rd   = n_lg || (x_sp >= SW'(2) && x_sp - SW'(2) < d.stack_limit);
+    wire [SW-1:0] n_roff = n_lg ? a.fp + SW'(n_b) : n_sp - SW'(2);
+    wire          n_rd   = n_lg || (n_sp >= SW'(2) && n_sp - SW'(2) < d.stack_limit);
+    wire          lws_pipe = n_lws && n_ok;
     // stack pointer after a failed pop: the model pops one value at a time
     wire [SW-1:0] uf_sp = ({{(34-SW){1'b0}}, a.sp} > frame_base) ? SW'(frame_base) : a.sp;
 
@@ -1040,7 +1047,17 @@ module wpu_core
                         sa_req = 1; sa_off = a.fp - 1'b1;
                     end
                 end
-                U_MR, U_LW, U_MUL, U_DIV, U_SEL: begin
+                U_LW, U_SW: begin
+                    if (us == U_LW && a.sp < d.stack_limit) begin
+                        sa_req = 1; sa_we = 1; sa_off = a.sp; sa_wdata = pv;
+                    end
+                    if (lws_pipe) begin
+                        if (n_rd) begin sr_req = 1; sr_off = n_roff; end
+                        if (n_op == OPC_GLOBAL_GET) begin ga_req = 1; ga_off = n_b; end
+                        if (n2_ok) fetch(n2_off);
+                    end
+                end
+                U_MR, U_MUL, U_DIV, U_SEL: begin
                     if (us == U_MR && mi < mw_n) begin ma_req = 1; ma_off = ea_w; end
                     if (pv_go && a.sp < d.stack_limit) begin
                         sa_req = 1; sa_we = 1; sa_off = a.sp; sa_wdata = pv;
@@ -1207,6 +1224,17 @@ module wpu_core
         end else
             // the new frame has no operands yet: no tos
             retire(c_target + 32'd8, spn, 1'b0, tos, body_ok ? RT_D : RT_F);
+    endtask
+
+    // LW/SW continue in the pipeline: i+1 (from dl_w) goes to U_X; its operand read
+    // and the fetch of i+2 are in the request block. They write the stack only above
+    // what i+1 reads, so nothing to forward.
+    task automatic lws_next();
+        w0   <= n_w;
+        ib   <= n_b;
+        imm  <= '0;
+        nf_v <= n2_ok;
+        fw_v <= 0;
     endtask
 
     // push pv (slow paths: load, mul, div, select) and retire; the RAM write is above
@@ -1644,11 +1672,15 @@ module wpu_core
                     if (pv_go) push_retire(pv, RT_F);
                     else mi <= mi + 1'b1;
                 end
-                U_LW: push_retire(pv, dl_ok ? RT_DL : RT_F);
+                U_LW: begin
+                    push_retire(pv, lws_pipe ? RT_X : dl_ok ? RT_DL : RT_F);
+                    if (lws_pipe) lws_next();
+                end
                 U_SW: begin
                     tos <= stk_rdata;
                     retire(next_pc, a.sp, {{(34-SW){1'b0}}, a.sp} > frame_base, stk_rdata,
-                           dl_ok ? RT_DL : RT_F);
+                           lws_pipe ? RT_X : dl_ok ? RT_DL : RT_F);
+                    if (lws_pipe) lws_next();
                 end
                 U_MW: begin
                     if (mi + 1'b1 == mw_n) begin
