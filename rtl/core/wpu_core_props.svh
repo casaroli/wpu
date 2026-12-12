@@ -1,4 +1,4 @@
-// Formal properties of wpu_core (M4), included under `ifdef FORMAL (formal/wpu_core.sby).
+// Formal properties of wpu_core (M4, M5), included under `ifdef FORMAL (formal/wpu_core.sby).
 // The RAMs are replaced by formal/wpu_ram2_any.sv (any contents); the host port is
 // unconstrained (any sequence of reads and writes). Proved by k-induction, i.e. for
 // every reachable state, not only within a bounded number of cycles.
@@ -30,9 +30,13 @@
 
     // ---- P1 + P2 -----------------------------------------------------------------
     always_comb if (rst_n) begin
-        if (code_a_en) begin
-            p1_code: assert (34'(code_phys) >= 34'(d.code_base) &&
-                             34'(code_phys) < 34'(d.code_base) + 34'(d.code_len));
+        if (code0_a_en) begin
+            p1_code0: assert (34'(code_phys0) >= 34'(d.code_base) &&
+                              34'(code_phys0) < 34'(d.code_base) + 34'(d.code_len));
+        end
+        if (code1_a_en) begin
+            p1_code1: assert (34'(code_phys1) >= 34'(d.code_base) &&
+                              34'(code_phys1) < 34'(d.code_base) + 34'(d.code_len));
         end
         if (stk_a_en) begin
             p1_stack: assert (34'(stk_phys) >= 34'(d.stack_base) &&
@@ -55,7 +59,7 @@
                             34'(mm_phys) < 34'(d.mem_base) + 34'(d.mem_bytes));
         end
         // the core touches the RAMs only with a context loaded
-        p1_loaded: assert (loaded || !(code_a_en || stk_a_en || cs_a_en || gl_a_en ||
+        p1_loaded: assert (loaded || !(code0_a_en || code1_a_en || stk_a_en || cs_a_en || gl_a_en ||
                                        tb_a_en || mm_a_en));
         if (loaded) begin
             p2_code:    assert (34'(d.code_base) + 34'(d.code_len) <= 34'(1) << CODE_AW);

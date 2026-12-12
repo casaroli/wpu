@@ -416,6 +416,48 @@ async def scheduling(dut):
     dut._log.info(f"scheduling: spinners at {done} when fib finished; {sw} switches")
 
 
+@cocotb.test()
+async def perf(dut):
+    """Cycles per instruction of the demo programs on one context (the board's
+    benchmark with smaller inputs; the core's timing does not depend on the host).
+    Writes build/sim/core/perf.json."""
+    import json
+    from tests.common.simcore import run_jobs
+    from wpu.device import Program, Wpu
+    t, _ = await _setup(dut)
+    mods = {f"{n}.{o}": _c(n, o) for n in ("fib", "crc32", "sha256", "sort")
+            for o in ("O0", "O2")}
+
+    def body():
+        wpu = Wpu(t)
+        rows = []
+        for opt in ("O0", "O2"):
+            for name, calls in (("fib", [("fib_rec", 18), ("fib_iter", 93)]),
+                                ("crc32", [("init",), ("fill", 1, 1024), ("crc32", 1024)]),
+                                ("sha256", [("fill", 1000), ("sha256", 1000)]),
+                                ("sort", [("run", 9, 512)])):
+                p = Program(wpu, mods[f"{name}.{opt}"])
+                for fn, *args in calls:
+                    c0, r0 = p.dev.cycles, p.dev.retired
+                    p.invoke(fn, *args)
+                    cyc, ret = p.dev.cycles - c0, p.dev.retired - r0
+                    if fn in ("fib_rec", "fib_iter", "crc32", "sha256", "run"):
+                        rows.append(dict(prog=f"{name}.{opt}", call=f"{fn}{tuple(args)}",
+                                         instructions=ret, cycles=cyc,
+                                         cpi=round(cyc / max(ret, 1), 3)))
+                p.close()
+        _fence_clear(wpu)
+        return rows
+    rows = (await run_jobs([body]))[0]
+    (BUILD / "perf.json").write_text(json.dumps(rows, indent=1))
+    for r in rows:
+        dut._log.info(f"perf: {r['prog']:<10} {r['call']:<16} {r['instructions']:>8} "
+                      f"instructions {r['cpi']:>6} cycles each")
+    tot_c = sum(r["cycles"] for r in rows)
+    tot_r = sum(r["instructions"] for r in rows)
+    dut._log.info(f"perf: overall {tot_c / tot_r:.3f} cycles per instruction")
+
+
 # ------------------------------------------------------------------ pytest runner
 def _ensure_corpus():
     """(Re-)record the corpus if it is missing or older than what produced it."""

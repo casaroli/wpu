@@ -190,11 +190,13 @@ module wpu_core
     logic [31:0]    wp_hi   [NWP];
 
     // ------------------------------------------------------------ micro-states
+    // Fast path (docs/core.md §2): F fetch, D decode, X execute. A simple instruction
+    // retires in X and fetches the next one there, so it takes two cycles (D, X).
     typedef enum logic [5:0] {
-        U_IDLE, U_F0, U_F1, U_F2, U_F3, U_F4, U_DISP, U_POP, U_POPW, U_EXEC,
-        U_LG, U_LGW, U_GG, U_GGW, U_LS, U_GS, U_PUSH, U_RETIRE, U_COMMIT,
-        U_MR, U_MRW, U_MW, U_DIV, U_BT1, U_BT2, U_BT3, U_MVR, U_MVW, U_MVDONE,
-        U_RETPOP, U_RETW, U_CI, U_CIW, U_CF0, U_CF1, U_CF2, U_CZ, U_CPUSH, U_HCR, U_MUL,
+        U_IDLE, U_F, U_D, U_F2, U_D2, U_X,
+        U_MR, U_MW, U_MUL, U_DIV, U_SEL, U_TR, U_TRW,
+        U_BT1, U_BT2, U_MVR, U_MVW, U_MVDONE, U_RETPOP, U_RETW,
+        U_CI, U_CIW, U_CF0, U_CF1, U_CZ, U_CPUSH, U_HCR,
         U_SWITCH
     } ustate_t;
     ustate_t us;
@@ -209,12 +211,29 @@ module wpu_core
     wire  [3:0]  ik = w0[15:12];
     wire  [15:0] ia = w0[31:16];
 
-    logic [63:0] p0, p1, p2, result;
-    logic [1:0]  pop_n, pop_i;
-    // memory access
+    // Top of stack: a copy of stack[sp - 1], valid whenever sp > fp + nloc in U_D, U_X
+    // and the states after them (the stack RAM stays complete: writes go through).
+    // In U_X, stk_rdata holds stack[sp - 2] (or the local of LOCAL_GET), read in U_D.
+    logic [63:0] tos;
+    logic        from_pf;           // U_D: fetched by the previous instruction's U_X
+    logic        tr_ret;            // U_TR: retire after reloading tos (else fetch)
+    logic [63:0] p0, p1;            // tos and the second operand, kept for slow paths
+    // memory access (word-wide: up to three words for an unaligned 8-byte access)
     logic [32:0] ea;
-    logic [3:0]  msize, mi;
+    logic [3:0]  msize;
+    logic [1:0]  mi, mw_n;          // word counter, number of words
     logic [63:0] mval;
+    logic [95:0] mbuf, ms_d;        // load words; store data shifted into place
+    logic [11:0] ms_be;             // store byte enables
+    // commit record: folded into the signature (and the trace) the cycle after retire
+    logic        cr_v, cr_tv, cr_st;
+    logic [CW-1:0] cr_ctx;
+    logic [63:0] cr_ret, cr_tos, cr_val;
+    logic [31:0] cr_pc;
+    logic [9:0]  cr_opc;
+    logic [SW-1:0] cr_sp;
+    logic [32:0] cr_ea;
+    logic [3:0]  cr_size;
     // value moves (branch keep/drop, return)
     logic [SW-1:0] mv_src, mv_dst;
     logic [3:0]    mv_n, mv_i;
@@ -228,11 +247,9 @@ module wpu_core
     logic [SW-1:0] c_newfp;
     // br_table
     logic [35:0]   bt_ent;
-    logic [3:0]    bt_k;
-    logic [15:0]   bt_a;
     // multiplier (pipelined: inputs, product, 2 more stages, so DSP48 cascades meet timing)
     logic [63:0]   mul_a, mul_b, mul_s0, mul_s1, mul_s2;
-    logic [1:0]    mul_cnt;
+    logic [2:0]    mul_cnt;
     // divider
     logic [63:0]   dv_q, dv_r, dv_d;
     logic [6:0]    dv_cnt;
@@ -240,48 +257,55 @@ module wpu_core
     // retire bookkeeping
     logic          r_done;
     logic          st_valid;
-    logic [32:0]   st_ea;
-    logic [3:0]    st_size;
-    logic [63:0]   st_val;
     logic          wp_pend;             // a watchpoint matched this instruction
     logic [3:0]    wp_idx;
 
     // ------------------------------------------------------------ memories
     // core side (port A): request + offset in the context's region, then the fence
-    logic            ca_req;  logic [32:0] ca_off;                         // code (bytes)
+    // code: a fetch reads the word at cf_off and, with cf_two, the next one (the pool is
+    // two banks of 32-bit words, even and odd, so both arrive in the same cycle)
+    logic            cf_req, cf_two;  logic [32:0] cf_off;
+    wire  [32:0]     ca0_off = cf_off, ca1_off = cf_off + 33'd4;
+    wire             ca0_req = cf_req, ca1_req = cf_req && cf_two;
     logic            sa_req;  logic sa_we; logic [SW-1:0] sa_off; logic [63:0] sa_wdata;
     logic            ka_req;  logic ka_we; logic [CSW-1:0] ka_off; logic [63:0] ka_wdata;
     logic            ga_req;  logic ga_we; logic [31:0] ga_off; logic [63:0] ga_wdata;
     logic            ta_req;  logic [31:0] ta_off;
     logic            ma_req;  logic [3:0] ma_we; logic [32:0] ma_off; logic [31:0] ma_wdata;
 
-    wire ca_ok = ca_off < {1'b0, d.code_len};
+    wire ca0_ok = ca0_off < {1'b0, d.code_len};
+    wire ca1_ok = ca1_off < {1'b0, d.code_len};
     wire sa_ok = sa_off < d.stack_limit;
     wire ka_ok = ka_off < d.cstack_limit;
     wire ga_ok = ga_off < d.n_globals;
     wire ta_ok = ta_off < d.table_len;
     wire ma_ok = ma_off < d.mem_bytes;
-    wire fence_hit = (ca_req && !ca_ok) || (sa_req && !sa_ok) || (ka_req && !ka_ok) ||
+    wire fence_hit = (ca0_req && !ca0_ok) || (ca1_req && !ca1_ok) || (sa_req && !sa_ok) || (ka_req && !ka_ok) ||
                      (ga_req && !ga_ok) || (ta_req && !ta_ok) || (ma_req && !ma_ok);
 
-    wire [CODE_AW-1:0]    code_phys = d.code_base + CODE_AW'(ca_off);
+    wire [CODE_AW-1:0]    code_phys0 = d.code_base + CODE_AW'(ca0_off);
+    wire [CODE_AW-1:0]    code_phys1 = d.code_base + CODE_AW'(ca1_off);
     wire [STACK_AW-1:0]   stk_phys  = d.stack_base + STACK_AW'(sa_off);
     wire [CSTACK_AW-1:0]  cs_phys   = d.cstack_base + CSTACK_AW'(ka_off);
     wire [GLOBALS_AW-1:0] gl_phys   = d.globals_base + GLOBALS_AW'(ga_off);
     wire [TABLE_AW-1:0]   tb_phys   = d.table_base + TABLE_AW'(ta_off);
     wire [MEM_AW-1:0]     mm_phys   = d.mem_base + MEM_AW'(ma_off);
 
-    wire             code_a_en = ca_req && ca_ok;
+    wire             code0_a_en = ca0_req && ca0_ok;
+    wire             code1_a_en = ca1_req && ca1_ok;
     wire             stk_a_en  = sa_req && sa_ok;
     wire             cs_a_en   = ka_req && ka_ok;
     wire             gl_a_en   = ga_req && ga_ok;
     wire             tb_a_en   = ta_req && ta_ok;
     wire             mm_a_en   = ma_req && ma_ok;
-    logic [31:0]     code_rdata, mm_rdata;
+    logic [63:0]     code_rdata;    // {word at cf_off + 4, word at cf_off}
+    logic [31:0]     mm_rdata;
     logic [63:0]     stk_rdata, cs_rdata, gl_rdata, tb_rdata;
 
     // host side (port B)
-    logic            code_b_en; logic [3:0] code_b_we; logic [CODE_AW-3:0] code_b_addr;
+    logic            hq_we;         // the pending host access (host port, below)
+    logic [31:0]     hq_addr, hq_wdata;
+    logic            code_b_en; logic [3:0] code_b_we; logic [CODE_AW-4:0] code_b_addr;
     logic            stk_b_en;  logic [7:0] stk_b_we;  logic [STACK_AW-1:0] stk_b_addr;
     logic            cs_b_en;   logic [7:0] cs_b_we;   logic [CSTACK_AW-1:0] cs_b_addr;
     logic            gl_b_en;   logic [7:0] gl_b_we;   logic [GLOBALS_AW-1:0] gl_b_addr;
@@ -290,10 +314,23 @@ module wpu_core
     logic [31:0]     b_wdata32, code_b_rdata, mm_b_rdata;
     logic [63:0]     stk_b_rdata, cs_b_rdata, gl_b_rdata, tb_b_rdata;
 
-    wpu_ram2 #(.W(32), .AW(CODE_AW - 2)) u_code (.clk,
-        .a_en(code_a_en), .a_we(4'b0), .a_addr(code_phys[CODE_AW-1:2]), .a_wdata(32'b0),
-        .a_rdata(code_rdata), .b_en(code_b_en), .b_we(code_b_we), .b_addr(code_b_addr),
-        .b_wdata(b_wdata32), .b_rdata(code_b_rdata));
+    // even (bank 0) and odd (bank 1) words; word 0 of a fetch goes to bank code_phys0[2]
+    wire             c_sw = code_phys0[2];
+    logic            c_sw_r;
+    logic [31:0]     ce_rdata, co_rdata, ce_b_rdata, co_b_rdata;
+    always_ff @(posedge clk) if (cf_req) c_sw_r <= c_sw;
+    assign code_rdata = c_sw_r ? {ce_rdata, co_rdata} : {co_rdata, ce_rdata};
+    assign code_b_rdata = hq_addr[2] ? co_b_rdata : ce_b_rdata;
+    wpu_ram2 #(.W(32), .AW(CODE_AW - 3)) u_code_e (.clk,
+        .a_en(c_sw ? code1_a_en : code0_a_en), .a_we(4'b0),
+        .a_addr(c_sw ? code_phys1[CODE_AW-1:3] : code_phys0[CODE_AW-1:3]), .a_wdata(32'b0),
+        .a_rdata(ce_rdata), .b_en(code_b_en && !hq_addr[2]), .b_we(code_b_we),
+        .b_addr(code_b_addr), .b_wdata(b_wdata32), .b_rdata(ce_b_rdata));
+    wpu_ram2 #(.W(32), .AW(CODE_AW - 3)) u_code_o (.clk,
+        .a_en(c_sw ? code0_a_en : code1_a_en), .a_we(4'b0),
+        .a_addr(c_sw ? code_phys0[CODE_AW-1:3] : code_phys1[CODE_AW-1:3]), .a_wdata(32'b0),
+        .a_rdata(co_rdata), .b_en(code_b_en && hq_addr[2]), .b_we(code_b_we),
+        .b_addr(code_b_addr), .b_wdata(b_wdata32), .b_rdata(co_b_rdata));
     wpu_ram2 #(.W(64), .AW(STACK_AW)) u_stack (.clk,
         .a_en(stk_a_en), .a_we({8{sa_we}}), .a_addr(stk_phys), .a_wdata(sa_wdata),
         .a_rdata(stk_rdata), .b_en(stk_b_en), .b_we(stk_b_we), .b_addr(stk_b_addr),
@@ -350,7 +387,6 @@ module wpu_core
     endfunction
 
     wire [33:0] frame_base = 34'(a.fp) + 34'(a.nloc);      // fp + nloc
-    wire        pop_underflow = {{(34-SW){1'b0}}, a.sp} <= frame_base;
 
     // need(n): fewer than n values above the frame's operand base
     function automatic logic need_fail(input logic [SW-1:0] s, input logic [33:0] base,
@@ -444,7 +480,8 @@ module wpu_core
     // one ALU: unary ops take the top of stack, binary ops (a = second popped, b = top)
     wire        alu_unary = (icls == CLS_CONV) || (icls == CLS_ALU && iop[4:0] < 5'd3) ||
                             (icls == CLS_CMP && iop[4:0] == 5'd0);
-    wire [63:0] alu_y = alu(icls, iop, alu_unary ? p0 : p1, alu_unary ? 64'd0 : p0);
+    wire [63:0] nos = stk_rdata;        // in U_X: stack[sp - 2]
+    wire [63:0] alu_y = alu(icls, iop, alu_unary ? tos : nos, alu_unary ? 64'd0 : tos);
 
     always_ff @(posedge clk) begin
         mul_a  <= p1;              // the low bits of a product depend only on the low bits
@@ -461,12 +498,12 @@ module wpu_core
     endfunction
     function automatic logic [63:0] sig_next(
             input logic [63:0] s, input logic [31:0] cpc, input logic [9:0] code,
-            input logic [15:0] csp_, input logic tos_v, input logic [63:0] tos,
+            input logic [15:0] csp_, input logic tos_v, input logic [63:0] tv,
             input logic stv, input logic [32:0] stea, input logic [3:0] stsz,
             input logic [63:0] stval);
         logic [63:0] x, y, z, v, t;
         x = {cpc, tos_v, stv, 4'd0, code, csp_};
-        y = tos_v ? tos : 64'd0;
+        y = tos_v ? tv : 64'd0;
         z = stv ? {27'd0, stea, stsz} : 64'd0;
         v = stv ? stval : 64'd0;
         t = rotl64(s, 7) ^ x;
@@ -474,7 +511,7 @@ module wpu_core
         t = rotl64(t, 17) ^ (z << 20);
         return t + v;
     endfunction
-    wire [32:0] ea_i = ea + 33'(mi);              // address of the current byte
+    wire [32:0] ea_w = {ea[32:2], 2'b00} + {29'd0, mi, 2'b00};   // word mi of the access
 
     // ------------------------------------------------------------ scheduler
     // next context in state RUNNING after `cur`, round-robin (cur itself last)
@@ -523,8 +560,6 @@ module wpu_core
 
     // ------------------------------------------------------------ host port
     logic [1:0]  hs;                 // 0 idle, 1 RAM access, 2 RAM data
-    logic        hq_we;
-    logic [31:0] hq_addr, hq_wdata;
     // linear memory has the upper half of the window (128 MiB), the others 16 MiB each
     function automatic logic [3:0] region(input logic [31:0] x);
         return x[27] ? 4'h8 : {1'b0, x[26:24]};
@@ -540,10 +575,16 @@ module wpu_core
     wire  [7:0]  h_off = h_addr[7:0];
     // A context's registers can be written only while it is not RUNNING and not in the core.
     wire         h_ctx_busy = st_b[hctx] == S_RUNNING || (loaded && cur == hctx);
+    // the signature with the last commit folded in (the fold is one cycle late)
+    wire [63:0] sig_f = cr_v ? sig_next(a.sig, cr_pc, cr_opc, 16'(cr_sp), cr_tv, cr_tos,
+                                        cr_st, cr_ea, cr_size, cr_val) : a.sig;
+    arch_t a_sv;                    // the active context as it is saved
+    always_comb begin a_sv = a; a_sv.sig = sig_f; end
+
     // what the host sees of a context: live values while it is in the core
     arch_t ha;
     desc_t hd;
-    assign ha = (loaded && cur == hctx) ? a : abank[hctx];
+    assign ha = (loaded && cur == hctx) ? a_sv : abank[hctx];
     assign hd = dbank[hctx];
     // the same, sanitized. A named signal: Vivado 2025.1 mis-synthesized a member select
     // on the function's result (`sanitize(hd).mem_bytes`): FILL never started on the
@@ -723,9 +764,9 @@ module wpu_core
     logic [CW-1:0] abank_wa;
     arch_t         abank_wd;
     always_comb begin
-        abank_we = 0; abank_wa = cur; abank_wd = a;
+        abank_we = 0; abank_wa = cur; abank_wd = a_sv;
         if (us == U_SWITCH && loaded) begin
-            abank_we = 1; abank_wa = cur; abank_wd = a;
+            abank_we = 1; abank_wa = cur; abank_wd = a_sv;
         end else if (h_arch_wr) begin
             abank_we = 1; abank_wa = hctx; abank_wd = arch_write(abank[hctx], h_off, h_wdata);
         end
@@ -739,57 +780,169 @@ module wpu_core
 `endif
 `endif
 
+    // ------------------------------------------------------------ execute stage (U_X)
+    // What an instruction does in U_X, computed once and used both by the RAM requests
+    // and by the FSM. A "simple" instruction completes here: it pops, writes at most one
+    // stack slot or global, sets tos, retires, and fetches the next instruction.
+    wire [31:0] seq_pc = a.pc + ((w0[1:0] == LEN_128) ? 32'd16 : 32'd8);
+    logic [1:0]    x_pops;          // values the instruction pops (checked: underflow)
+    logic          x_simple, x_sw, x_gw;
+    logic          x_push;          // pushes one value after its pops
+    logic          x_grow;          // ... and so grows the stack (overflow check)
+    logic [SW-1:0] x_sp, x_woff;
+    logic [63:0]   x_wdata, x_tos;
+    logic [31:0]   x_npc;
+    always_comb begin
+        logic taken;
+        x_pops = 0; x_simple = 0; x_sw = 0; x_gw = 0; x_push = 0; x_grow = 0;
+        x_woff = a.sp; x_wdata = '0; x_tos = tos; x_npc = seq_pc;
+        taken = (tos[31:0] != 0) ^ (opc == OPC_BR_UNLESS);
+        case (icls)
+            CLS_ALU, CLS_CMP, CLS_CONV: begin
+                x_pops = alu_unary ? 2'd1 : 2'd2;
+                if (!is_mul && !is_div) begin
+                    x_simple = 1; x_sw = 1; x_push = 1; x_woff = a.sp - SW'(x_pops);
+                    x_wdata = alu_y; x_tos = alu_y;
+                end
+            end
+            CLS_VAR: begin
+                x_simple = 1;
+                case (opc)
+                    OPC_LOCAL_GET:  begin x_grow = 1; x_sw = 1; x_wdata = nos; x_tos = nos; end
+                    OPC_LOCAL_SET:  begin x_pops = 1; x_sw = 1; x_woff = a.fp + SW'(ib);
+                                          x_wdata = tos; x_tos = nos; end
+                    OPC_LOCAL_TEE:  begin x_pops = 1; x_sw = 1; x_woff = a.fp + SW'(ib);
+                                          x_wdata = tos; x_push = 1; end   // pop + push
+                    OPC_GLOBAL_GET: begin x_grow = 1; x_sw = 1; x_wdata = gl_rdata; x_tos = gl_rdata; end
+                    OPC_GLOBAL_SET: begin x_pops = 1; x_gw = 1; x_tos = nos; end
+                    OPC_I32_CONST:  begin x_grow = 1; x_sw = 1; x_wdata = {32'd0, ib}; x_tos = {32'd0, ib}; end
+                    default:        begin x_grow = 1; x_sw = 1; x_wdata = imm; x_tos = imm; end   // I64_CONST
+                endcase
+            end
+            CLS_LOAD:  x_pops = 1;
+            CLS_STORE: x_pops = 2;
+            default: begin   // CLS_CTRL
+                case (opc)
+                    OPC_NOP:  x_simple = 1;
+                    OPC_DROP: begin x_pops = 1; x_simple = 1; x_tos = nos; end
+                    OPC_BR:   if (ia == 0) begin x_simple = 1; x_npc = ib; end
+                    OPC_BR_IF, OPC_BR_UNLESS: begin
+                        x_pops = 1;
+                        if (!taken || ia == 0) begin
+                            x_simple = 1; x_tos = nos;
+                            if (taken) x_npc = ib;
+                        end
+                    end
+                    OPC_BR_TABLE, OPC_CALL_INDIRECT, OPC_MEMORY_GROW: x_pops = 1;
+                    OPC_SELECT: x_pops = 2'd3;
+                    OPC_MEMORY_SIZE: begin
+                        x_simple = 1; x_grow = 1; x_sw = 1;
+                        x_wdata = {47'd0, d.mem_bytes[32:16]}; x_tos = x_wdata;
+                    end
+                    default: ;
+                endcase
+            end
+        endcase
+        if (x_grow) x_push = 1;
+        x_sp = a.sp - SW'(x_pops) + (x_push ? SW'(1) : SW'(0));
+    end
+    wire x_uf  = x_pops != 0 && need_fail(a.sp, frame_base, 34'(x_pops));
+    wire x_ovf = x_grow && a.sp >= d.stack_limit;
+    // the next instruction can be fetched now: aligned and inside the code region
+    wire x_pf  = x_simple && x_npc[1:0] == 0 && {1'b0, x_npc} + 33'd4 <= {1'b0, d.code_len};
+    wire x_go  = us == U_X && !x_uf && x_simple && !x_ovf;     // completes in U_X
+    // stack pointer after a failed pop: the model pops one value at a time
+    wire [SW-1:0] uf_sp = ({{(34-SW){1'b0}}, a.sp} > frame_base) ? SW'(frame_base) : a.sp;
+
+    // slow paths that end by pushing one value and retiring (the push may overflow)
+    logic        pv_go;
+    logic [63:0] pv;
+    always_comb begin
+        logic [95:0] lw;
+        logic [63:0] v, r, mask;
+        pv_go = 0; pv = '0;
+        lw = mbuf; lw[{mw_n - 2'd1, 5'b00000} +: 32] = mm_rdata;          // last word arrives now
+        v = 64'(lw >> {ea[1:0], 3'b000});
+        v = (msize == 8) ? v : (v & ((64'd1 << {msize, 3'b000}) - 1));
+        r = iop[2] ? sx(v, 8 * int'(msize)) : v;
+        mask = dv_w64 ? 64'hFFFF_FFFF_FFFF_FFFF : 64'hFFFF_FFFF;
+        case (us)
+            U_MR:  begin pv_go = mi == mw_n; pv = iop[3] ? r : (r & 64'hFFFF_FFFF); end
+            U_MUL: begin pv_go = mul_cnt == 0; pv = iop[5] ? mul_s2 : {32'd0, mul_s2[31:0]}; end
+            U_DIV: begin
+                pv_go = dv_cnt == 0;
+                pv = (dv_rem ? (dv_negr ? ~dv_r + 1 : dv_r) : (dv_negq ? ~dv_q + 1 : dv_q)) & mask;
+            end
+            U_SEL: begin pv_go = 1; pv = (p0[31:0] != 0) ? stk_rdata : p1; end
+            default: ;
+        endcase
+    end
+
     // ------------------------------------------------------------ RAM port requests
     // core side: what the current micro-state accesses (offsets in the context's region)
+    task automatic fetch(input logic [32:0] off);
+        cf_req = 1; cf_off = off;
+        cf_two = off + 33'd8 <= {1'b0, d.code_len};
+    endtask
     always_comb begin
-        ca_req = 0; ca_off = '0;
+        logic [9:0]  dop;
+        logic [31:0] db;
+        cf_req = 0; cf_two = 0; cf_off = '0;
         sa_req = 0; sa_we = 0; sa_off = '0; sa_wdata = '0;
         ka_req = 0; ka_we = 0; ka_off = '0; ka_wdata = '0;
         ga_req = 0; ga_we = 0; ga_off = '0; ga_wdata = '0;
         ta_req = 0; ta_off = '0;
         ma_req = 0; ma_we = '0; ma_off = '0; ma_wdata = '0;
+        dop = code_rdata[11:2];
+        db  = code_rdata[63:32];
         if (loaded) begin
             case (us)
-                U_F0: if (a.pc[1:0] == 0 && {1'b0, a.pc} + 33'd4 <= {1'b0, d.code_len} &&
-                          !(bp_hit && d.debug_en && !skip_bp)) begin
-                    ca_req = 1; ca_off = {1'b0, a.pc};
+                U_F: if (a.pc[1:0] == 0 && {1'b0, a.pc} + 33'd4 <= {1'b0, d.code_len} &&
+                         !(bp_hit && d.debug_en && !skip_bp))
+                    fetch({1'b0, a.pc});
+                // operands for U_X: the local of LOCAL_GET, else stack[sp - 2]; a global
+                U_D: begin
+                    if (dop == OPC_LOCAL_GET) begin
+                        if ({1'b0, db} < 33'(a.nloc)) begin sa_req = 1; sa_off = a.fp + SW'(db); end
+                    end else if (a.sp >= SW'(2) && a.sp - SW'(2) < d.stack_limit) begin
+                        sa_req = 1; sa_off = a.sp - SW'(2);
+                    end
+                    if (dop == OPC_GLOBAL_GET && db < d.n_globals) begin ga_req = 1; ga_off = db; end
                 end
-                U_F1: if ({1'b0, a.pc} + 33'd8 <= {1'b0, d.code_len}) begin
-                    ca_req = 1; ca_off = {1'b0, a.pc} + 33'd4;
+                U_F2: fetch({1'b0, a.pc} + 33'd8);
+                U_X: begin
+                    if (x_go) begin
+                        if (x_sw) begin sa_req = 1; sa_we = 1; sa_off = x_woff; sa_wdata = x_wdata; end
+                        if (x_gw) begin ga_req = 1; ga_we = 1; ga_off = ib; ga_wdata = tos; end
+                    end
+                    if (x_pf) fetch({1'b0, x_npc});
+                    // SELECT: the third operand
+                    if (!x_uf && icls == CLS_CTRL && opc == OPC_SELECT) begin
+                        sa_req = 1; sa_off = a.sp - SW'(3);
+                    end
                 end
-                U_F2: if ({1'b0, a.pc} + 33'd16 <= {1'b0, d.code_len}) begin
-                    ca_req = 1; ca_off = {1'b0, a.pc} + 33'd8;
+                U_MR, U_MUL, U_DIV, U_SEL: begin
+                    if (us == U_MR && mi < mw_n) begin ma_req = 1; ma_off = ea_w; end
+                    if (pv_go && a.sp < d.stack_limit) begin
+                        sa_req = 1; sa_we = 1; sa_off = a.sp; sa_wdata = pv;
+                    end
                 end
-                U_F3: begin ca_req = 1; ca_off = {1'b0, a.pc} + 33'd12; end
-                U_POP: if (!pop_underflow) begin sa_req = 1; sa_off = a.sp - 1'b1; end
-                U_LG: begin sa_req = 1; sa_off = a.fp + SW'(ib); end
-                U_LS: begin sa_req = 1; sa_we = 1; sa_off = a.fp + SW'(ib); sa_wdata = p0; end
-                U_GG: begin ga_req = 1; ga_off = ib; end
-                U_GS: begin ga_req = 1; ga_we = 1; ga_off = ib; ga_wdata = p0; end
-                U_PUSH: if (a.sp < d.stack_limit) begin
-                    sa_req = 1; sa_we = 1; sa_off = a.sp; sa_wdata = result;
+                U_MW: if (mi < mw_n) begin
+                    ma_req = 1; ma_off = ea_w;
+                    ma_we = ms_be[{mi, 2'b00} +: 4]; ma_wdata = ms_d[{mi, 5'b00000} +: 32];
                 end
-                U_RETIRE: if ({{(34-SW){1'b0}}, a.sp} > frame_base) begin
+                // reload tos = stack[sp - 1]
+                U_TR: if (a.sp != 0 && a.sp - 1'b1 < d.stack_limit) begin
                     sa_req = 1; sa_off = a.sp - 1'b1;
                 end
-                U_MR: begin ma_req = 1; ma_off = ea_i; end
-                U_MW: begin
-                    ma_req = 1;
-                    ma_off = ea_i;
-                    ma_we = 4'b0001 << ea_i[1:0];
-                    ma_wdata = {4{mval[mi*8 +: 8]}};
-                end
-                U_BT1: begin ca_req = 1; ca_off = bt_ent[32:0]; end
-                U_BT2: begin ca_req = 1; ca_off = bt_ent[32:0] + 33'd4; end
+                U_BT1: fetch(bt_ent[32:0]);
                 U_MVR: begin sa_req = 1; sa_off = mv_src + SW'(mv_i); end
                 U_MVW: begin sa_req = 1; sa_we = 1; sa_off = mv_dst + SW'(mv_i);
                              sa_wdata = stk_rdata; end
                 U_RETPOP: if (a.csp != 0) begin ka_req = 1; ka_off = a.csp - 1'b1; end
                 U_CI: begin ta_req = 1; ta_off = p0[31:0]; end
-                U_CF0: if (c_target[1:0] == 0 && {1'b0, c_target} + 33'd8 <= {1'b0, d.code_len}) begin
-                    ca_req = 1; ca_off = {1'b0, c_target};
-                end
-                U_CF1: begin ca_req = 1; ca_off = {1'b0, c_target} + 33'd4; end
+                U_CF0: if (c_target[1:0] == 0 && {1'b0, c_target} + 33'd8 <= {1'b0, d.code_len})
+                    fetch({1'b0, c_target});
                 U_CZ: if (zcnt != 0) begin
                     sa_req = 1; sa_we = 1; sa_off = a.sp; sa_wdata = '0;
                 end
@@ -805,7 +958,7 @@ module wpu_core
     // host side: the pending host RAM access, or the fill engine on linear memory
     always_comb begin
         b_wdata32 = hq_wdata;
-        code_b_en = 0; code_b_we = '0; code_b_addr = hq_addr[CODE_AW-1:2];
+        code_b_en = 0; code_b_we = '0; code_b_addr = hq_addr[CODE_AW-1:3];
         stk_b_en = 0;  stk_b_we = '0;  stk_b_addr = hq_addr[STACK_AW+2:3];
         cs_b_en = 0;   cs_b_we = '0;   cs_b_addr = hq_addr[CSTACK_AW+2:3];
         gl_b_en = 0;   gl_b_we = '0;   gl_b_addr = hq_addr[GLOBALS_AW+2:3];
@@ -850,22 +1003,119 @@ module wpu_core
         us       <= U_CF0;
     endtask
 
-    // start a taken branch with keep/drop
-    task automatic branch(input logic [3:0] k, input logic [15:0] dr, input logic [31:0] t);
+    // start a taken branch with keep/drop (sp: the stack pointer after the pops)
+    task automatic branch(input logic [3:0] k, input logic [15:0] dr, input logic [31:0] t,
+                          input logic [SW-1:0] spv);
         if (dr == 0) begin
             next_pc <= t;
-            us      <= U_RETIRE;
-        end else if (need_fail(a.sp, frame_base, 34'(k) + 34'(dr))) begin
+            tr_ret  <= 1;
+            us      <= U_TR;
+        end else if (need_fail(spv, frame_base, 34'(k) + 34'(dr))) begin
             trap(TRAP_STACK_UNDERFLOW);
         end else begin
-            mv_src    <= a.sp - SW'(k);
-            mv_dst    <= a.sp - SW'(k) - SW'(dr);
+            mv_src    <= spv - SW'(k);
+            mv_dst    <= spv - SW'(k) - SW'(dr);
             mv_n      <= k;
             mv_i      <= 0;
             mv_ret    <= 0;
             mv_drop   <= dr;
             mv_target <= t;
             us        <= (k == 0) ? U_MVDONE : U_MVR;
+        end
+    endtask
+
+    // Retire the current instruction: count it, record its commit (the signature is
+    // folded in the next cycle), then stop or continue. pf: the next instruction is
+    // being fetched (U_X), so continue in U_D.
+    task automatic retire(input logic [31:0] npc, input logic [SW-1:0] spn, input logic tv,
+                          input logic [63:0] tn, input logic pf);
+        a.retired <= a.retired + 1;
+        if (fuel_en) a.fuel <= a.fuel - 1;
+        a.pc      <= npc;
+        cr_v      <= 1;
+        cr_ctx    <= cur;
+        cr_ret    <= a.retired + 1;
+        cr_pc     <= a.pc;
+        cr_opc    <= opc;
+        cr_sp     <= spn;
+        cr_tv     <= tv;
+        cr_tos    <= tn;
+        cr_st     <= st_valid;
+        cr_ea     <= ea;
+        cr_size   <= msize;
+        cr_val    <= (msize == 8) ? mval : (mval & ((64'd1 << {msize, 3'b000}) - 1));
+        st_valid  <= 0;
+        wp_pend   <= 0;
+        r_done    <= 0;
+        from_pf   <= 0;
+        if (r_done) begin
+            st_b[cur] <= S_DONE;
+            us <= U_SWITCH;
+        end else if (wp_pend && d.debug_en) begin
+            stop(S_HALTED, {wp_idx, DBG_WP});
+        end else if (halt_b[cur]) begin
+            stop(S_HALTED, {4'd0, DBG_HALT});
+            halt_b[cur] <= 0;
+        end else if (step_on) begin
+            stop(S_HALTED, {4'd0, DBG_STEP});
+        end else if (stop_on && a.retired + 1 == d.stop_at) begin
+            stop(S_HALTED, {4'd0, DBG_STOP});
+        end else if (quantum != 0 && q_cnt + 1 >= quantum && others_running) begin
+            rs_b[cur] <= RS_F0;               // preempted by the scheduler
+            us <= U_SWITCH;
+        end else begin
+            q_cnt <= q_cnt + 1;
+            if (pf) begin from_pf <= 1; us <= U_D; end
+            else us <= U_F;
+        end
+    endtask
+
+    // push pv (slow paths: load, mul, div, select) and retire; the RAM write is above
+    task automatic push_retire(input logic [63:0] v);
+        if (a.sp >= d.stack_limit) trap(TRAP_STACK_OVERFLOW);
+        else begin
+            a.sp <= a.sp + 1'b1;
+            tos  <= v;
+            retire(next_pc, a.sp + 1'b1, {{(34-SW){1'b0}}, a.sp + 1'b1} > frame_base, v, 1'b0);
+        end
+    endtask
+
+    // checks before execution (the model's order): fuel, then the instruction's own
+    // index and capability checks; instructions that stop the context stop here
+    task automatic dispatch(input logic [31:0] w, input logic [31:0] b);
+        logic [9:0] o;
+        o = w[11:2];
+        if (fuel_en && a.fuel == 0) begin
+            if (yield_on) stop(S_PREEMPTED, 8'd0);   // the host may add fuel
+            else trap(TRAP_FUEL);
+        end else begin
+            us <= U_X;
+            case (o)
+                OPC_LOCAL_GET, OPC_LOCAL_SET, OPC_LOCAL_TEE:
+                    if ({1'b0, b} >= 33'(a.nloc)) trap(TRAP_LOCAL_OOB);
+                OPC_GLOBAL_GET, OPC_GLOBAL_SET:
+                    if (b >= d.n_globals) trap(TRAP_GLOBAL_OOB);
+                OPC_UNREACHABLE: trap(TRAP_UNREACHABLE);
+                OPC_ENTER:       trap(TRAP_ILLEGAL_OP);
+                // BRK stops for the debugger only with the debug capability
+                OPC_BRK: if (d.debug_en) stop(S_HALTED, {4'd0, DBG_BRK});
+                         else trap(TRAP_ILLEGAL_OP);
+                OPC_HOSTCALL: begin
+                    if (b >= 32'd64 || !d.import_cap[b[5:0]])
+                        trap(TRAP_IMPORT_DENIED);
+                    else if (need_fail(a.sp, frame_base, 34'(w[31:16])))
+                        trap(TRAP_STACK_UNDERFLOW);
+                    else begin
+                        a.sp       <= a.sp - SW'(w[31:16]);
+                        a.hc_kind  <= 0;
+                        a.hc_idx   <= b[5:0];
+                        a.hc_nargs <= w[31:16];
+                        a.hc_nres  <= w[15:12];
+                        stop(S_HOSTCALL, a.dbg);
+                    end
+                end
+                default: ;
+            endcase
         end
     endtask
 
@@ -877,13 +1127,14 @@ module wpu_core
         loaded   <= 1;
         q_cnt    <= '0;
         skip_bp  <= 0;
+        from_pf  <= 0;
         st_valid <= 0;
         r_done   <= 0;
         wp_pend  <= 0;
         switches <= switches + 1;
         case (rs_b[n])
-            RS_F0:     us <= U_F0;
-            RS_F0SKIP: begin skip_bp <= 1; us <= U_F0; end
+            RS_F0:     begin tr_ret <= 0; us <= U_TR; end
+            RS_F0SKIP: begin skip_bp <= 1; tr_ret <= 0; us <= U_TR; end
             RS_HCR: begin
                 // complete a host call: the instruction is HOSTCALL or MEMORY_GROW
                 w0      <= {20'd0, abank[n].hc_kind ? OPC_MEMORY_GROW : OPC_HOSTCALL, LEN_64};
@@ -1022,6 +1273,8 @@ module wpu_core
 
             // ------------------------------------------------ core
             if (loaded) a.cyc <= a.cyc + 1;
+            // fold the last commit into the signature (U_SWITCH saves sig_f directly)
+            if (cr_v) begin a.sig <= sig_f; cr_v <= 0; end
             case (us)
                 U_IDLE: if (nxt_v) load(nxt);
 
@@ -1030,7 +1283,7 @@ module wpu_core
                 U_SWITCH: begin
                     if (nxt_v && nxt == cur && st_b[cur] == S_RUNNING) begin
                         q_cnt <= '0;                  // nobody else to run: continue
-                        us    <= U_F0;
+                        us    <= U_F;
                     end else if (nxt_v) begin
                         load(nxt);
                     end else begin
@@ -1039,285 +1292,174 @@ module wpu_core
                     end
                 end
 
-                U_F0: begin
+                // ---------------------------------------- fetch and decode
+                U_F: begin
                     if (bp_hit && d.debug_en && !skip_bp)
                         stop(S_HALTED, {bp_idx, DBG_BP});
                     else if (a.pc[1:0] != 0 || {1'b0, a.pc} + 33'd4 > {1'b0, d.code_len})
                         trap(TRAP_CODE_OOB);
                     else
-                        us <= U_F1;
+                        us <= U_D;
                     skip_bp  <= 0;
                     st_valid <= 0;
                     r_done   <= 0;
                     wp_pend  <= 0;
                 end
-                U_F1: begin
-                    w0 <= code_rdata;
-                    if (code_rdata[1:0] != LEN_64 && code_rdata[1:0] != LEN_128)
+                U_D: begin
+                    logic [31:0] w;
+                    w = code_rdata[31:0];
+                    w0 <= w;
+                    ib <= code_rdata[63:32];
+                    imm <= '0;
+                    // a fetch ahead skipped U_F's breakpoint check (alignment and bounds
+                    // were checked before fetching)
+                    if (from_pf && bp_hit && d.debug_en)
+                        stop(S_HALTED, {bp_idx, DBG_BP});
+                    else if (w[1:0] != LEN_64 && w[1:0] != LEN_128)
                         trap(TRAP_ILLEGAL_OP);
-                    else if ({1'b0, a.pc} + (code_rdata[1:0] == LEN_128 ? 33'd16 : 33'd8)
+                    else if ({1'b0, a.pc} + (w[1:0] == LEN_128 ? 33'd16 : 33'd8)
                              > {1'b0, d.code_len})
                         trap(TRAP_CODE_OOB);
-                    else if (!op_valid(code_rdata[11:2]) ||
-                             op_is128(code_rdata[11:2]) != (code_rdata[1:0] == LEN_128))
+                    else if (!op_valid(w[11:2]) || op_is128(w[11:2]) != (w[1:0] == LEN_128))
                         trap(TRAP_ILLEGAL_OP);
-                    else
+                    else if (w[1:0] == LEN_128)
                         us <= U_F2;
+                    else
+                        dispatch(w, code_rdata[63:32]);
+                    from_pf <= 0;
                 end
-                U_F2: begin
-                    ib  <= code_rdata;
-                    imm <= '0;
-                    us  <= (w0[1:0] == LEN_128) ? U_F3 : U_DISP;
-                end
-                U_F3: begin imm[31:0] <= code_rdata; us <= U_F4; end
-                U_F4: begin imm[63:32] <= code_rdata; us <= U_DISP; end
+                U_F2: us <= U_D2;
+                U_D2: begin imm <= code_rdata; dispatch(w0, ib); end
 
-                // ---------------------------------------- dispatch
-                U_DISP: begin
-                    next_pc <= a.pc + ((w0[1:0] == LEN_128) ? 32'd16 : 32'd8);
-                    pop_i   <= 0;
-                    if (fuel_en && a.fuel == 0) begin
-                        if (yield_on) stop(S_PREEMPTED, 8'd0);   // the host may add fuel
-                        else trap(TRAP_FUEL);
+                // ---------------------------------------- execute
+                U_X: begin
+                    p0      <= tos;
+                    p1      <= nos;
+                    next_pc <= seq_pc;
+                    if (x_uf) begin
+                        a.sp <= uf_sp;
+                        trap(TRAP_STACK_UNDERFLOW);
+                    end else if (x_simple) begin
+                        if (x_ovf) trap(TRAP_STACK_OVERFLOW);
+                        else begin
+                            a.sp <= x_sp;
+                            tos  <= x_tos;
+                            retire(x_npc, x_sp, {{(34-SW){1'b0}}, x_sp} > frame_base, x_tos, x_pf);
+                        end
                     end else begin
-                        pop_n <= 0;
-                        us    <= U_EXEC;
+                        a.sp <= a.sp - SW'(x_pops);
                         case (icls)
-                            CLS_ALU: begin pop_n <= (iop[4:0] < 3) ? 2'd1 : 2'd2; us <= U_POP; end
-                            CLS_CMP: begin pop_n <= (iop[4:0] == 0) ? 2'd1 : 2'd2; us <= U_POP; end
-                            CLS_CONV, CLS_LOAD: begin pop_n <= 2'd1; us <= U_POP; end
-                            CLS_STORE: begin pop_n <= 2'd2; us <= U_POP; end
-                            CLS_VAR: begin
-                                if ((opc == OPC_LOCAL_GET || opc == OPC_LOCAL_SET ||
-                                     opc == OPC_LOCAL_TEE) && {1'b0, ib} >= 33'(a.nloc))
-                                    trap(TRAP_LOCAL_OOB);
-                                else if ((opc == OPC_GLOBAL_GET || opc == OPC_GLOBAL_SET) &&
-                                         ib >= d.n_globals)
-                                    trap(TRAP_GLOBAL_OOB);
-                                else if (opc == OPC_LOCAL_SET || opc == OPC_LOCAL_TEE ||
-                                         opc == OPC_GLOBAL_SET) begin
-                                    pop_n <= 2'd1; us <= U_POP;
+                            CLS_ALU, CLS_CMP, CLS_CONV: begin
+                                if (is_mul) begin
+                                    mul_cnt <= 3'd4;
+                                    us      <= U_MUL;
+                                end else begin   // div/rem: x = second operand, y = top
+                                    logic [63:0] x, y, mask;
+                                    logic w, sgn;
+                                    w = iop[5];
+                                    mask = w ? 64'hFFFF_FFFF_FFFF_FFFF : 64'hFFFF_FFFF;
+                                    x = nos & mask;
+                                    y = tos & mask;
+                                    sgn = (iop[4:0] == 5'd6) || (iop[4:0] == 5'd8);
+                                    if (y == 0) trap(TRAP_DIV_ZERO);
+                                    else if (iop[4:0] == 5'd6 &&
+                                             x == (w ? 64'h8000_0000_0000_0000 : 64'h8000_0000) &&
+                                             y == mask)
+                                        trap(TRAP_INT_OVERFLOW);
+                                    else begin
+                                        logic xn, yn;
+                                        xn = sgn && (w ? x[63] : x[31]);
+                                        yn = sgn && (w ? y[63] : y[31]);
+                                        dv_q    <= xn ? ((~x + 1) & mask) : x;   // |x| shifts into the quotient
+                                        dv_d    <= yn ? ((~y + 1) & mask) : y;
+                                        dv_r    <= '0;
+                                        dv_cnt  <= 7'd64;
+                                        dv_negq <= xn ^ yn;
+                                        dv_negr <= xn;
+                                        dv_rem  <= (iop[4:0] >= 5'd8);
+                                        dv_w64  <= w;
+                                        us      <= U_DIV;
+                                    end
                                 end
+                            end
+                            CLS_LOAD, CLS_STORE: begin
+                                /* verilator lint_off UNUSEDSIGNAL */
+                                logic [63:0] addr;
+                                /* verilator lint_on UNUSEDSIGNAL */
+                                logic [32:0] e;
+                                logic [4:0]  wm;
+                                logic [3:0]  sz;
+                                addr = (icls == CLS_LOAD) ? tos : nos;
+                                e  = {1'b0, addr[31:0]} + {1'b0, ib};
+                                sz = 4'd1 << iop[1:0];
+                                wm = wp_match(e, sz, icls == CLS_STORE);
+                                ea      <= e;
+                                msize   <= sz;
+                                mi      <= 0;
+                                mw_n    <= 2'((4'(e[1:0]) + sz + 4'd3) >> 2);
+                                mbuf    <= '0;
+                                mval    <= (icls == CLS_STORE) ? tos : 64'd0;
+                                ms_d    <= 96'(tos) << {e[1:0], 3'b000};
+                                ms_be   <= 12'((16'd1 << sz) - 16'd1) << e[1:0];
+                                wp_pend <= wm[4];
+                                wp_idx  <= wm[3:0];
+                                if ({1'b0, e} + 34'(sz) > {1'b0, d.mem_bytes})
+                                    trap(TRAP_OOB_MEMORY);
+                                else
+                                    us <= (icls == CLS_LOAD) ? U_MR : U_MW;
                             end
                             default: begin   // CLS_CTRL
                                 case (opc)
-                                    OPC_UNREACHABLE: trap(TRAP_UNREACHABLE);
-                                    OPC_ENTER:       trap(TRAP_ILLEGAL_OP);
-                                    // BRK stops for the debugger only with the debug capability
-                                    OPC_BRK: if (d.debug_en) stop(S_HALTED, {4'd0, DBG_BRK});
-                                             else trap(TRAP_ILLEGAL_OP);
-                                    OPC_BR_IF, OPC_BR_UNLESS, OPC_BR_TABLE, OPC_CALL_INDIRECT,
-                                    OPC_DROP, OPC_MEMORY_GROW: begin pop_n <= 2'd1; us <= U_POP; end
-                                    OPC_SELECT: begin pop_n <= 2'd3; us <= U_POP; end
-                                    OPC_HOSTCALL: begin
-                                        if (ib >= 32'd64 || !d.import_cap[ib[5:0]])
-                                            trap(TRAP_IMPORT_DENIED);
-                                        else if (need_fail(a.sp, frame_base, 34'(ia)))
+                                    OPC_BR:        branch(ik, ia, ib, a.sp);
+                                    OPC_BR_IF, OPC_BR_UNLESS: branch(ik, ia, ib, a.sp - 1'b1);
+                                    OPC_BR_TABLE: begin
+                                        logic [31:0] idx;
+                                        logic [35:0] ent;
+                                        idx = (tos[31:0] < ib) ? tos[31:0] : ib;
+                                        ent = 36'(a.pc) + 36'd8 + {idx, 3'b000};
+                                        bt_ent <= ent;
+                                        if (ent + 36'd8 > 36'(d.code_len)) trap(TRAP_CODE_OOB);
+                                        else us <= U_BT1;
+                                    end
+                                    OPC_RETURN: begin
+                                        if (need_fail(a.sp, frame_base, 34'(ik)))
                                             trap(TRAP_STACK_UNDERFLOW);
                                         else begin
-                                            a.sp       <= a.sp - SW'(ia);
-                                            a.hc_kind  <= 0;
-                                            a.hc_idx   <= ib[5:0];
-                                            a.hc_nargs <= ia;
-                                            a.hc_nres  <= ik;
-                                            stop(S_HOSTCALL, a.dbg);
+                                            mv_src <= a.sp - SW'(ik);
+                                            mv_dst <= a.fp;
+                                            mv_n   <= ik;
+                                            mv_i   <= 0;
+                                            mv_ret <= 1;
+                                            us     <= (ik == 0) ? U_MVDONE : U_MVR;
                                         end
                                     end
-                                    default: ;
+                                    OPC_CALL: start_call(ib, seq_pc, 1'b0);
+                                    OPC_CALL_INDIRECT: begin
+                                        if (tos[31:0] >= d.table_len) trap(TRAP_INDIRECT_OOB);
+                                        else us <= U_CI;
+                                    end
+                                    OPC_SELECT: us <= U_SEL;
+                                    OPC_MEMORY_GROW: begin
+                                        // host-assisted: the delta stays in stack[sp]
+                                        a.hc_kind  <= 1;
+                                        a.hc_idx   <= 0;
+                                        a.hc_nargs <= 16'd1;
+                                        a.hc_nres  <= 4'd1;
+                                        stop(S_HOSTCALL, a.dbg);
+                                    end
+                                    default: trap(TRAP_ILLEGAL_OP);
                                 endcase
                             end
                         endcase
                     end
                 end
 
-                U_POP: begin
-                    if (pop_underflow) trap(TRAP_STACK_UNDERFLOW);
-                    else begin a.sp <= a.sp - 1'b1; us <= U_POPW; end
-                end
-                U_POPW: begin
-                    case (pop_i)
-                        2'd0: p0 <= stk_rdata;
-                        2'd1: p1 <= stk_rdata;
-                        default: p2 <= stk_rdata;
-                    endcase
-                    pop_i <= pop_i + 1'b1;
-                    us <= (pop_i + 1'b1 < pop_n) ? U_POP : U_EXEC;
-                end
-
-                // ---------------------------------------- execute
-                U_EXEC: begin
-                    case (icls)
-                        CLS_ALU, CLS_CMP, CLS_CONV: begin
-                            if (is_mul) begin
-                                mul_cnt <= 2'd3;
-                                us      <= U_MUL;
-                            end else if (is_div) begin
-                                // x = p1 (second popped), y = p0 (top)
-                                logic [63:0] x, y, mask;
-                                logic w, sgn;
-                                w = iop[5];
-                                mask = w ? 64'hFFFF_FFFF_FFFF_FFFF : 64'hFFFF_FFFF;
-                                x = p1 & mask;
-                                y = p0 & mask;
-                                sgn = (iop[4:0] == 5'd6) || (iop[4:0] == 5'd8);
-                                if (y == 0) trap(TRAP_DIV_ZERO);
-                                else if (iop[4:0] == 5'd6 &&
-                                         x == (w ? 64'h8000_0000_0000_0000 : 64'h8000_0000) &&
-                                         y == mask)
-                                    trap(TRAP_INT_OVERFLOW);
-                                else begin
-                                    logic xn, yn;
-                                    xn = sgn && (w ? x[63] : x[31]);
-                                    yn = sgn && (w ? y[63] : y[31]);
-                                    dv_q    <= xn ? ((~x + 1) & mask) : x;   // |x| shifts into the quotient
-                                    dv_d    <= yn ? ((~y + 1) & mask) : y;
-                                    dv_r    <= '0;
-                                    dv_cnt  <= 7'd64;
-                                    dv_negq <= xn ^ yn;
-                                    dv_negr <= xn;
-                                    dv_rem  <= (iop[4:0] >= 5'd8);
-                                    dv_w64  <= w;
-                                    us      <= U_DIV;
-                                end
-                            end else begin
-                                result <= alu_y;
-                                us <= U_PUSH;
-                            end
-                        end
-                        CLS_VAR: begin
-                            case (opc)
-                                OPC_LOCAL_GET:  us <= U_LG;
-                                OPC_LOCAL_SET, OPC_LOCAL_TEE: us <= U_LS;
-                                OPC_GLOBAL_GET: us <= U_GG;
-                                OPC_GLOBAL_SET: us <= U_GS;
-                                OPC_I32_CONST:  begin result <= {32'd0, ib}; us <= U_PUSH; end
-                                default:        begin result <= imm; us <= U_PUSH; end   // I64_CONST
-                            endcase
-                        end
-                        CLS_LOAD, CLS_STORE: begin
-                            /* verilator lint_off UNUSEDSIGNAL */
-                            logic [63:0] addr;
-                            /* verilator lint_on UNUSEDSIGNAL */
-                            logic [32:0] e;
-                            logic [4:0]  wm;
-                            addr = (icls == CLS_LOAD) ? p0 : p1;
-                            e = {1'b0, addr[31:0]} + {1'b0, ib};
-                            wm = wp_match(e, 4'd1 << iop[1:0], icls == CLS_STORE);
-                            ea      <= e;
-                            msize   <= 4'd1 << iop[1:0];
-                            mi      <= 0;
-                            mval    <= (icls == CLS_STORE) ? p0 : 64'd0;
-                            wp_pend <= wm[4];
-                            wp_idx  <= wm[3:0];
-                            if ({1'b0, e} + 34'(4'd1 << iop[1:0]) > {1'b0, d.mem_bytes})
-                                trap(TRAP_OOB_MEMORY);
-                            else
-                                us <= (icls == CLS_LOAD) ? U_MR : U_MW;
-                        end
-                        default: begin   // CLS_CTRL
-                            case (opc)
-                                OPC_NOP, OPC_DROP: us <= U_RETIRE;
-                                OPC_BR:        branch(ik, ia, ib);
-                                OPC_BR_IF:     if (p0[31:0] != 0) branch(ik, ia, ib); else us <= U_RETIRE;
-                                OPC_BR_UNLESS: if (p0[31:0] == 0) branch(ik, ia, ib); else us <= U_RETIRE;
-                                OPC_BR_TABLE: begin
-                                    logic [31:0] idx;
-                                    logic [35:0] ent;
-                                    idx = (p0[31:0] < ib) ? p0[31:0] : ib;
-                                    ent = 36'(a.pc) + 36'd8 + {idx, 3'b000};
-                                    bt_ent <= ent;
-                                    if (ent + 36'd8 > 36'(d.code_len)) trap(TRAP_CODE_OOB);
-                                    else us <= U_BT1;
-                                end
-                                OPC_RETURN: begin
-                                    if (need_fail(a.sp, frame_base, 34'(ik)))
-                                        trap(TRAP_STACK_UNDERFLOW);
-                                    else begin
-                                        mv_src <= a.sp - SW'(ik);
-                                        mv_dst <= a.fp;
-                                        mv_n   <= ik;
-                                        mv_i   <= 0;
-                                        mv_ret <= 1;
-                                        us     <= (ik == 0) ? U_MVDONE : U_MVR;
-                                    end
-                                end
-                                OPC_CALL: start_call(ib, next_pc, 1'b0);
-                                OPC_CALL_INDIRECT: begin
-                                    if (p0[31:0] >= d.table_len) trap(TRAP_INDIRECT_OOB);
-                                    else us <= U_CI;
-                                end
-                                OPC_SELECT: begin
-                                    result <= (p0[31:0] != 0) ? p2 : p1;
-                                    us <= U_PUSH;
-                                end
-                                OPC_MEMORY_SIZE: begin
-                                    result <= {47'd0, d.mem_bytes[32:16]};
-                                    us <= U_PUSH;
-                                end
-                                OPC_MEMORY_GROW: begin
-                                    // host-assisted: the delta stays in stack[sp]
-                                    a.hc_kind  <= 1;
-                                    a.hc_idx   <= 0;
-                                    a.hc_nargs <= 16'd1;
-                                    a.hc_nres  <= 4'd1;
-                                    stop(S_HOSTCALL, a.dbg);
-                                end
-                                default: trap(TRAP_ILLEGAL_OP);
-                            endcase
-                        end
-                    endcase
-                end
-
-                U_LG:  us <= U_LGW;
-                U_LGW: begin result <= stk_rdata; us <= U_PUSH; end
-                U_GG:  us <= U_GGW;
-                U_GGW: begin result <= gl_rdata; us <= U_PUSH; end
-                U_LS: begin
-                    if (opc == OPC_LOCAL_TEE) begin result <= p0; us <= U_PUSH; end
-                    else us <= U_RETIRE;
-                end
-                U_GS: us <= U_RETIRE;
-
-                U_PUSH: begin
-                    if (a.sp >= d.stack_limit) trap(TRAP_STACK_OVERFLOW);
-                    else begin a.sp <= a.sp + 1'b1; us <= U_RETIRE; end
-                end
-
-                // ---------------------------------------- memory (byte-serial)
-                U_MR: us <= U_MRW;
-                U_MRW: begin
-                    logic [63:0] v;
-                    v = mval | (64'(mm_rdata[ea_i[1:0]*8 +: 8]) << (mi * 8));
-                    mval <= v;
-                    if (mi + 1'b1 == msize) begin
-                        logic [63:0] r;
-                        r = iop[2] ? sx(v, 8 * int'(msize)) : v;
-                        result <= iop[3] ? r : (r & 64'hFFFF_FFFF);
-                        us <= U_PUSH;
-                    end else begin
-                        mi <= mi + 1'b1;
-                        us <= U_MR;
-                    end
-                end
-                U_MW: begin
-                    if (mi + 1'b1 == msize) begin
-                        st_valid <= 1;
-                        st_ea    <= ea;
-                        st_size  <= msize;
-                        st_val   <= (msize == 8) ? mval : (mval & ((64'd1 << (msize * 8)) - 1));
-                        us <= U_RETIRE;
-                    end else mi <= mi + 1'b1;
-                end
-
+                // ---------------------------------------- slow paths that push and retire
+                U_SEL: push_retire(pv);
                 U_MUL: begin
                     if (mul_cnt != 0) mul_cnt <= mul_cnt - 1'b1;
-                    else begin
-                        result <= iop[5] ? mul_s2 : {32'd0, mul_s2[31:0]};
-                        us <= U_PUSH;
-                    end
+                    else push_retire(pv);
                 end
-
-                // ---------------------------------------- divider (restoring)
                 U_DIV: begin
                     if (dv_cnt != 0) begin
                         logic [64:0] rr;
@@ -1330,20 +1472,36 @@ module wpu_core
                             dv_q <= {dv_q[62:0], 1'b0};
                         end
                         dv_cnt <= dv_cnt - 1'b1;
-                    end else begin
-                        logic [63:0] r, mask;
-                        mask = dv_w64 ? 64'hFFFF_FFFF_FFFF_FFFF : 64'hFFFF_FFFF;
-                        r = dv_rem ? (dv_negr ? ~dv_r + 1 : dv_r)
-                                   : (dv_negq ? ~dv_q + 1 : dv_q);
-                        result <= r & mask;
-                        us <= U_PUSH;
-                    end
+                    end else push_retire(pv);
+                end
+
+                // ---------------------------------------- memory (word-wide)
+                // word mi is requested while word mi - 1 arrives
+                U_MR: begin
+                    if (mi != 0) mbuf[{mi - 2'd1, 5'b00000} +: 32] <= mm_rdata;
+                    if (pv_go) push_retire(pv);
+                    else mi <= mi + 1'b1;
+                end
+                U_MW: begin
+                    if (mi + 1'b1 == mw_n) begin
+                        st_valid <= 1;
+                        tr_ret   <= 1;
+                        us       <= U_TR;
+                    end else mi <= mi + 1'b1;
+                end
+
+                // ---------------------------------------- reload tos, then retire or fetch
+                U_TR:  us <= U_TRW;
+                U_TRW: begin
+                    tos <= stk_rdata;
+                    if (tr_ret) retire(next_pc, a.sp, {{(34-SW){1'b0}}, a.sp} > frame_base,
+                                       stk_rdata, 1'b0);
+                    else us <= U_F;
                 end
 
                 // ---------------------------------------- br_table
                 U_BT1: us <= U_BT2;
-                U_BT2: begin bt_k <= code_rdata[15:12]; bt_a <= code_rdata[31:16]; us <= U_BT3; end
-                U_BT3: branch(bt_k, bt_a, code_rdata);
+                U_BT2: branch(code_rdata[15:12], code_rdata[31:16], code_rdata[63:32], a.sp);
 
                 // ---------------------------------------- value moves
                 U_MVR: us <= U_MVW;
@@ -1355,7 +1513,8 @@ module wpu_core
                     if (!mv_ret) begin
                         a.sp    <= a.sp - SW'(mv_drop);
                         next_pc <= mv_target;
-                        us      <= U_RETIRE;
+                        tr_ret  <= 1;
+                        us      <= U_TR;
                     end else begin
                         a.sp <= a.fp + SW'(mv_n);
                         us   <= U_RETPOP;
@@ -1373,7 +1532,8 @@ module wpu_core
                         next_pc <= a.pc;
                     end else
                         next_pc <= cs_rdata[31:0];
-                    us <= U_RETIRE;
+                    tr_ret <= 1;
+                    us     <= U_TR;
                 end
 
                 // ---------------------------------------- calls
@@ -1388,19 +1548,19 @@ module wpu_core
                         trap(TRAP_BAD_CALL_TARGET);
                     else us <= U_CF1;
                 end
+                // code_rdata = {nlocals, ENTER nparams}
                 U_CF1: begin
                     if (code_rdata[11:0] != {OPC_ENTER, LEN_64}) trap(TRAP_BAD_CALL_TARGET);
-                    else begin c_nparams <= code_rdata[31:16]; us <= U_CF2; end
-                end
-                U_CF2: begin
-                    if (a.csp >= d.cstack_limit) trap(TRAP_CALL_DEPTH);
-                    else if (need_fail(a.sp, frame_base, 34'(c_nparams))) trap(TRAP_STACK_UNDERFLOW);
-                    else if ({1'b0, 33'(a.sp)} + {2'b0, code_rdata} > 34'(d.stack_limit))
+                    else if (a.csp >= d.cstack_limit) trap(TRAP_CALL_DEPTH);
+                    else if (need_fail(a.sp, frame_base, 34'(code_rdata[31:16])))
+                        trap(TRAP_STACK_UNDERFLOW);
+                    else if ({1'b0, 33'(a.sp)} + {2'b0, code_rdata[63:32]} > 34'(d.stack_limit))
                         trap(TRAP_STACK_OVERFLOW);
                     else begin
-                        c_nlocals <= code_rdata;
-                        zcnt      <= code_rdata;
-                        c_newfp   <= a.sp - SW'(c_nparams);
+                        c_nparams <= code_rdata[31:16];
+                        c_nlocals <= code_rdata[63:32];
+                        zcnt      <= code_rdata[63:32];
+                        c_newfp   <= a.sp - SW'(code_rdata[31:16]);
                         us        <= U_CZ;
                     end
                 end
@@ -1412,7 +1572,6 @@ module wpu_core
                     a.csp   <= a.csp + 1'b1;
                     a.fp    <= c_newfp;
                     a.nloc  <= SW'(c_nparams) + SW'(c_nlocals);
-                    next_pc <= c_target + 32'd8;
                     if (c_invoke) begin
                         // INVOKE: the frame is set up, nothing has retired. With step
                         // (or a stop at the current count) halt at the entry.
@@ -1420,9 +1579,10 @@ module wpu_core
                         if (step_on || (stop_on && a.retired == d.stop_at))
                             stop(S_HALTED, {4'd0, DBG_ENTRY});
                         else
-                            us <= U_F0;
+                            us <= U_F;
                     end else
-                        us <= U_RETIRE;
+                        // the new frame has no operands yet: no tos
+                        retire(c_target + 32'd8, a.sp, 1'b0, tos, 1'b0);
                 end
 
                 // ---------------------------------------- host-call completion
@@ -1430,43 +1590,9 @@ module wpu_core
                     if ({1'b0, 33'(a.sp)} + 34'(a.hc_nres) > 34'(d.stack_limit))
                         trap(TRAP_STACK_OVERFLOW);
                     else begin
-                        a.sp <= a.sp + SW'(a.hc_nres);
-                        us   <= U_RETIRE;
-                    end
-                end
-
-                // ---------------------------------------- retire
-                U_RETIRE: begin
-                    a.retired <= a.retired + 1;
-                    if (fuel_en) a.fuel <= a.fuel - 1;
-                    us <= U_COMMIT;
-                end
-                U_COMMIT: begin
-`ifdef WPU_TRACE
-                    trace_line();
-`endif
-                    a.sig <= sig_next(a.sig, a.pc, opc, 16'(a.sp),
-                                      {{(34-SW){1'b0}}, a.sp} > frame_base, stk_rdata,
-                                      st_valid, st_ea, st_size, st_val);
-                    a.pc <= next_pc;
-                    if (r_done) begin
-                        st_b[cur] <= S_DONE;
-                        us <= U_SWITCH;
-                    end else if (wp_pend && d.debug_en) begin
-                        stop(S_HALTED, {wp_idx, DBG_WP});
-                    end else if (halt_b[cur]) begin
-                        stop(S_HALTED, {4'd0, DBG_HALT});
-                        halt_b[cur] <= 0;
-                    end else if (step_on) begin
-                        stop(S_HALTED, {4'd0, DBG_STEP});
-                    end else if (stop_on && a.retired == d.stop_at) begin
-                        stop(S_HALTED, {4'd0, DBG_STOP});
-                    end else if (quantum != 0 && q_cnt + 1 >= quantum && others_running) begin
-                        rs_b[cur] <= RS_F0;               // preempted by the scheduler
-                        us <= U_SWITCH;
-                    end else begin
-                        q_cnt <= q_cnt + 1;
-                        us <= U_F0;
+                        a.sp   <= a.sp + SW'(a.hc_nres);
+                        tr_ret <= 1;
+                        us     <= U_TR;
                     end
                 end
                 default: us <= U_IDLE;
@@ -1483,17 +1609,18 @@ module wpu_core
         string fname;
         if ($value$plusargs("WPU_TRACE=%s", fname)) trace_fd = $fopen(fname, "w");
     end
-    task automatic trace_line();
-        string tos, st;
-        if (trace_fd == 0) return;
-        tos = ({{(34-SW){1'b0}}, a.sp} > frame_base) ? $sformatf("%0h", stk_rdata) : "-";
-        st  = st_valid ? $sformatf(" M[%0h]/%0d=%0h", st_ea, st_size, st_val) : "";
-        $fwrite(trace_fd, "@%0d %0d %0h %s sp=%0d tos=%s%s\n", cur, a.retired, a.pc,
-                op_name(opc), a.sp, tos, st);
-    endtask
-    // flush when a context stops, so the host sees its complete log
-    always_ff @(posedge clk)
-        if (us == U_SWITCH && st_b[cur] != S_RUNNING && trace_fd != 0) $fflush(trace_fd);
+    // one line per commit, from the commit record; flushed when a context stops, so
+    // the host sees its complete log
+    always_ff @(posedge clk) if (trace_fd != 0) begin
+        if (cr_v) begin
+            string tos_s, st;
+            tos_s = cr_tv ? $sformatf("%0h", cr_tos) : "-";
+            st    = cr_st ? $sformatf(" M[%0h]/%0d=%0h", cr_ea, cr_size, cr_val) : "";
+            $fwrite(trace_fd, "@%0d %0d %0h %s sp=%0d tos=%s%s\n", cr_ctx, cr_ret, cr_pc,
+                    op_name(cr_opc), cr_sp, tos_s, st);
+        end
+        if (us == U_SWITCH && st_b[cur] != S_RUNNING) $fflush(trace_fd);
+    end
 `endif
 
 `ifndef SYNTHESIS
@@ -1502,8 +1629,8 @@ module wpu_core
     // The instruction checks (traps) must catch every out-of-region access before the
     // fence does: in a correct core the fence never blocks anything (D-008, D-009).
     always_ff @(posedge clk) if (rst_n && fence_hit)
-        $error("ESCAPE: fence blocked an access (ctx %0d, us %0d: code %0b/%0h stack %0b/%0h cstack %0b/%0h globals %0b/%0h table %0b/%0h mem %0b/%0h)",
-               cur, us, ca_req, ca_off, sa_req, sa_off, ka_req, ka_off, ga_req, ga_off,
+        $error("ESCAPE: fence blocked an access (ctx %0d, us %0d: code %0b/%0h/%0b stack %0b/%0h cstack %0b/%0h globals %0b/%0h table %0b/%0h mem %0b/%0h)",
+               cur, us, ca0_req, ca0_off, ca1_req, sa_req, sa_off, ka_req, ka_off, ga_req, ga_off,
                ta_req, ta_off, ma_req, ma_off);
 `endif
 `endif

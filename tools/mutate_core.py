@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Mutation check of the core's safety checks (M2, extended in M4).
+"""Mutation check of the core's safety checks (M2, extended in M4 and M5).
 
 Removes each hardware safety check from rtl/core/wpu_core.sv in turn and runs the
 check that must notice: the random-image test (lockstep with the model + the fence's
@@ -23,22 +23,30 @@ RAND = ("cocotb", "random_images")
 M = {
  # ---- instruction checks (the model's traps): lockstep or the fence's ESCAPE
  "push overflow":    (RAND, ("if (a.sp >= d.stack_limit) trap(TRAP_STACK_OVERFLOW);", "if (1'b0) trap(TRAP_STACK_OVERFLOW);")),
- "pop underflow":    (RAND, ("if (pop_underflow) trap(TRAP_STACK_UNDERFLOW);", "if (1'b0) trap(TRAP_STACK_UNDERFLOW);")),
- "local index":      (RAND, ("opc == OPC_LOCAL_TEE) && {1'b0, ib} >= 33'(a.nloc))", "opc == OPC_LOCAL_TEE) && 1'b0)")),
- "global index":     (RAND, ("ib >= d.n_globals)\n", "1'b0)\n")),
- "memory bounds":    (RAND, ("if ({1'b0, e} + 34'(4'd1 << iop[1:0]) > {1'b0, d.mem_bytes})", "if (1'b0)")),
- "table bounds":     (RAND, ("if (p0[31:0] >= d.table_len) trap(TRAP_INDIRECT_OOB);", "if (1'b0) trap(TRAP_INDIRECT_OOB);")),
+ "push overflow (fast)": (RAND, ("wire x_ovf = x_grow && a.sp >= d.stack_limit;", "wire x_ovf = 1'b0;")),
+ "pop underflow":    (RAND, ("wire x_uf  = x_pops != 0 && need_fail(a.sp, frame_base, 34'(x_pops));", "wire x_uf  = 1'b0;")),
+ "local index":      (RAND, ("if ({1'b0, b} >= 33'(a.nloc)) trap(TRAP_LOCAL_OOB);", "if (1'b0) trap(TRAP_LOCAL_OOB);")),
+ "global index":     (RAND, ("if (b >= d.n_globals) trap(TRAP_GLOBAL_OOB);", "if (1'b0) trap(TRAP_GLOBAL_OOB);")),
+ "memory bounds":    (RAND, ("if ({1'b0, e} + 34'(sz) > {1'b0, d.mem_bytes})", "if (1'b0)")),
+ "table bounds":     (RAND, ("if (tos[31:0] >= d.table_len) trap(TRAP_INDIRECT_OOB);", "if (1'b0) trap(TRAP_INDIRECT_OOB);")),
  "type check":       (RAND, ("else if ({16'd0, tb_rdata[47:32]} != ib) trap(TRAP_INDIRECT_TYPE);", "")),
  "call depth":       (RAND, ("if (a.csp >= d.cstack_limit) trap(TRAP_CALL_DEPTH);", "if (1'b0) trap(TRAP_CALL_DEPTH);")),
  "ENTER landing pad": (RAND, ("if (code_rdata[11:0] != {OPC_ENTER, LEN_64}) trap(TRAP_BAD_CALL_TARGET);", "if (1'b0) trap(TRAP_BAD_CALL_TARGET);")),
- "frame overflow":   (RAND, ("else if ({1'b0, 33'(a.sp)} + {2'b0, code_rdata} > 34'(d.stack_limit))", "else if (1'b0)")),
- "branch underflow": (RAND, ("end else if (need_fail(a.sp, frame_base, 34'(k) + 34'(dr))) begin", "end else if (1'b0) begin")),
+ "frame overflow":   (RAND, ("else if ({1'b0, 33'(a.sp)} + {2'b0, code_rdata[63:32]} > 34'(d.stack_limit))", "else if (1'b0)")),
+ "branch underflow": (RAND, ("end else if (need_fail(spv, frame_base, 34'(k) + 34'(dr))) begin", "end else if (1'b0) begin")),
  "divide by zero":   (RAND, ("if (y == 0) trap(TRAP_DIV_ZERO);", "if (1'b0) trap(TRAP_DIV_ZERO);")),
  "fuel":             (RAND, ("if (fuel_en && a.fuel == 0) begin", "if (1'b0) begin")),
- "import capability": (RAND, ("if (ib >= 32'd64 || !d.import_cap[ib[5:0]])", "if (ib >= 32'd64)")),
+ "import capability": (RAND, ("if (b >= 32'd64 || !d.import_cap[b[5:0]])", "if (b >= 32'd64)")),
  "null entry":       (RAND, ("if (tb_rdata[31:0] == NULL_PC) trap(TRAP_INDIRECT_NULL);", "if (tb_rdata[31:0] == NULL_PC && 1'b0) trap(TRAP_INDIRECT_NULL);")),
  "code bounds":      (RAND, ("else if (a.pc[1:0] != 0 || {1'b0, a.pc} + 33'd4 > {1'b0, d.code_len})", "else if (a.pc[1:0] != 0)")),
  "br_table bounds":  (RAND, ("if (ent + 36'd8 > 36'(d.code_len)) trap(TRAP_CODE_OOB);", "if (1'b0) trap(TRAP_CODE_OOB);")),
+ # ---- M5: the fast path (fetch ahead, speculative operand reads, tos cache)
+ "fetch-ahead bounds": (RAND, ("wire x_pf  = x_simple && x_npc[1:0] == 0 && {1'b0, x_npc} + 33'd4 <= {1'b0, d.code_len};",
+                               "wire x_pf  = x_simple && x_npc[1:0] == 0;")),
+ "operand read bounds": (RAND, ("end else if (a.sp >= SW'(2) && a.sp - SW'(2) < d.stack_limit) begin",
+                                "end else if (1'b1) begin")),
+ "tos reload":       (RAND, ("                    tos <= stk_rdata;\n                    if (tr_ret)", "                    if (tr_ret)")),
+ "breakpoint after fetch-ahead": (("cocotb", "debug_units"), ("if (from_pf && bp_hit && d.debug_en)", "if (1'b0)")),
  # ---- M4: contexts, descriptors, debug capability
  "fence: memory":    (("formal",), ("wire             mm_a_en   = ma_req && ma_ok;", "wire             mm_a_en   = ma_req;")),
  "fence: stack":     (("formal",), ("wire             stk_a_en  = sa_req && sa_ok;", "wire             stk_a_en  = sa_req;")),
