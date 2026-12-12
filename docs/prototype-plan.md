@@ -233,10 +233,10 @@ isolation and density story holds up. Every Zynq-family board reuses
 | **M2** | Core v0 in simulation | **Done 2026-12-11** (`core.md`; results in §5; context banking moved to M4, D-036). Single context (state banked for N), multi-cycle core; full-form decode; integer profile, calls, BRAM memory; all hardware safety checks and traps (D-009); halt/step/inspect; passes the M1 tests in Verilator + cocotb via `SimTransport`, with **lockstep commit-log comparison** against the model; random-image fuzzing shows no escapes |
 | **M3** | Core v0 on the board | **Done 2026-12-11** (`core.md` §6; status below). Runs on Ultra96 at ≥100 MHz from Jupyter; LUT/BRAM/Fmax recorded; same tests pass on hardware; basic checkpoint + host-call log + **reverse step** from Python |
 | **M4** | **Isolation + multi-tenancy (the demo)** | **Done 2026-12-12** (`core.md`; status in §5). N=4–8 contexts, round-robin; descriptors, fuel/preemption, capability-checked host calls, typed `call_indirect`; hardware breakpoints/watchpoints + debug capability; isolation test suite (each `evil_*` traps, neighbours bit-exact); **SymbiYosys proofs** of the memory-bounds and descriptor-protection properties; **demo notebook** |
-| **M5** | Performance + DDR | Steps 1–3 **done 2026-12-12**: fast core, benchmarks against Wasm3, WAMR and Wasmtime on the A53, 1.06–1.23 cycles per instruction at -O2. Step 4: linear memory in DDR over AXI HP (cache, dirty-page bits, XMPU/SMMU fence) |
-| **M6** | Core features | Profile v1 (what toolchains emit by default; floats to decide); WASI preview 1 in a native manager; component model with each core module in its own context (calls between components in software, measured), WASI 0.2/0.3; compact encodings + expander; GDB-remote stub, source-level and reverse debugging (`roadmap.md`) |
-| **M7** | Cores in parallel + hardware calls between components | N cores, own code and stack pools each, linear memory in DDR; contexts pinned to a core; a capability-gated cross-context call (same core or across cores) and a shared copy engine, designed together (D-059); proofs per core and for calls and copies |
-| **M8** | Clock speed | Deeper pipeline, 250–300 MHz target; last, because the clock depends on the final logic and placement (D-055) |
+| **M5** | Performance + DDR | Steps 1–3 **done 2026-12-12**: fast core, benchmarks against Wasm3, WAMR and Wasmtime on the A53, 1.06–1.23 cycles per instruction at -O2. Step 4: linear memory in DDR over AXI HP (cache, dirty-page bits, XMPU/SMMU fence), part of release R1 (`roadmap.md`) |
+| **M6** | Core features (releases R1–R3, `roadmap.md`) | R1 (with M5 step 4): profile v1 (what toolchains emit by default; floats accepted, emulated by the host at first), WASI preview 1, native manager. R2: threads on one core (shared memory, atomics, wait/notify, wasi-threads). R3: component model with each core module in its own context, calls between components in software (measured), WASI 0.2/0.3. When needed: compact encodings + expander; GDB-remote stub, source-level and reverse debugging |
+| **M7** | Release R4: cores in parallel + hardware calls between components + atomics across cores | N cores, own code and stack pools each, linear memory in DDR; contexts pinned to a core; a capability-gated cross-context call (same core or across cores) and a shared copy engine, designed together (D-059); proofs per core and for calls and copies |
+| **M8** | Release R5: clock speed | Deeper pipeline, 250–300 MHz target; last, because the clock depends on the final logic and placement (D-055) |
 | **M9** | Port to board #2 | New shell; same tests pass; scaled-up contexts/cores and measurements |
 
 M4 is the first point where we can demonstrate something nobody else has shown.
@@ -312,7 +312,8 @@ hand-written tests had missed; both are fixed and have regression tests.
   about 0.05 cycles per instruction outside call-heavy code.
 - **Order from here (D-055, agreed, replaces D-053's order):** step 4 linear memory
   in DDR; then M6 core features (WASI, component model, profile v1), M7 cores,
-  M8 clock speed last (`roadmap.md`).
+  M8 clock speed last; cut into releases R1–R5 that each end in something usable,
+  with three design seams fixed up front (D-061, `roadmap.md`).
 
 **M4 status (2026-12-12):** eight hardware contexts on one core, on the Ultra96-v2
 (`core.md`; decisions D-043 to D-051):
