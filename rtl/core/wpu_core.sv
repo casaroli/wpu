@@ -216,6 +216,11 @@ module wpu_core
     // In U_X, stk_rdata holds stack[sp - 2] (or the local of LOCAL_GET), read in U_D.
     logic [63:0] tos;
     logic        from_pf;           // U_D: fetched by the previous instruction's U_X
+    logic        nf_v;              // U_X: code_rdata holds the next sequential instruction
+    logic        dl_v;              // U_D: decode dl_w, not code_rdata
+    logic [63:0] dl_w;
+    logic        fw_v;              // U_X: the operand is fw_d (written while it was read)
+    logic [63:0] fw_d;
     logic        tr_ret;            // U_TR: retire after reloading tos (else fetch)
     logic [63:0] p0, p1;            // tos and the second operand, kept for slow paths
     // memory access (word-wide: up to three words for an unaligned 8-byte access)
@@ -268,6 +273,7 @@ module wpu_core
     wire  [32:0]     ca0_off = cf_off, ca1_off = cf_off + 33'd4;
     wire             ca0_req = cf_req, ca1_req = cf_req && cf_two;
     logic            sa_req;  logic sa_we; logic [SW-1:0] sa_off; logic [63:0] sa_wdata;
+    logic            sr_req;  logic [SW-1:0] sr_off;     // stack read of the next instruction (U_X)
     logic            ka_req;  logic ka_we; logic [CSW-1:0] ka_off; logic [63:0] ka_wdata;
     logic            ga_req;  logic ga_we; logic [31:0] ga_off; logic [63:0] ga_wdata;
     logic            ta_req;  logic [31:0] ta_off;
@@ -276,16 +282,18 @@ module wpu_core
     wire ca0_ok = ca0_off < {1'b0, d.code_len};
     wire ca1_ok = ca1_off < {1'b0, d.code_len};
     wire sa_ok = sa_off < d.stack_limit;
+    wire sr_ok = sr_off < d.stack_limit;
     wire ka_ok = ka_off < d.cstack_limit;
     wire ga_ok = ga_off < d.n_globals;
     wire ta_ok = ta_off < d.table_len;
     wire ma_ok = ma_off < d.mem_bytes;
-    wire fence_hit = (ca0_req && !ca0_ok) || (ca1_req && !ca1_ok) || (sa_req && !sa_ok) || (ka_req && !ka_ok) ||
+    wire fence_hit = (ca0_req && !ca0_ok) || (ca1_req && !ca1_ok) || (sa_req && !sa_ok) || (sr_req && !sr_ok) || (ka_req && !ka_ok) ||
                      (ga_req && !ga_ok) || (ta_req && !ta_ok) || (ma_req && !ma_ok);
 
     wire [CODE_AW-1:0]    code_phys0 = d.code_base + CODE_AW'(ca0_off);
     wire [CODE_AW-1:0]    code_phys1 = d.code_base + CODE_AW'(ca1_off);
     wire [STACK_AW-1:0]   stk_phys  = d.stack_base + STACK_AW'(sa_off);
+    wire [STACK_AW-1:0]   stk_rphys = d.stack_base + STACK_AW'(sr_off);
     wire [CSTACK_AW-1:0]  cs_phys   = d.cstack_base + CSTACK_AW'(ka_off);
     wire [GLOBALS_AW-1:0] gl_phys   = d.globals_base + GLOBALS_AW'(ga_off);
     wire [TABLE_AW-1:0]   tb_phys   = d.table_base + TABLE_AW'(ta_off);
@@ -293,7 +301,10 @@ module wpu_core
 
     wire             code0_a_en = ca0_req && ca0_ok;
     wire             code1_a_en = ca1_req && ca1_ok;
-    wire             stk_a_en  = sa_req && sa_ok;
+    // stack: the core reads on port A and writes on port B (the host uses port B when
+    // the core does not write), so U_X can write and read for the next instruction at once
+    wire             stk_a_en  = (sa_req && !sa_we && sa_ok) || (sr_req && sr_ok);
+    wire             stk_w_en  = sa_req && sa_we && sa_ok;
     wire             cs_a_en   = ka_req && ka_ok;
     wire             gl_a_en   = ga_req && ga_ok;
     wire             tb_a_en   = ta_req && ta_ok;
@@ -332,9 +343,10 @@ module wpu_core
         .a_rdata(co_rdata), .b_en(code_b_en && hq_addr[2]), .b_we(code_b_we),
         .b_addr(code_b_addr), .b_wdata(b_wdata32), .b_rdata(co_b_rdata));
     wpu_ram2 #(.W(64), .AW(STACK_AW)) u_stack (.clk,
-        .a_en(stk_a_en), .a_we({8{sa_we}}), .a_addr(stk_phys), .a_wdata(sa_wdata),
-        .a_rdata(stk_rdata), .b_en(stk_b_en), .b_we(stk_b_we), .b_addr(stk_b_addr),
-        .b_wdata({2{b_wdata32}}), .b_rdata(stk_b_rdata));
+        .a_en(stk_a_en), .a_we(8'b0), .a_addr(sr_req ? stk_rphys : stk_phys), .a_wdata(64'b0),
+        .a_rdata(stk_rdata), .b_en(stk_w_en || stk_b_en), .b_we(stk_w_en ? 8'hFF : stk_b_we),
+        .b_addr(stk_w_en ? stk_phys : stk_b_addr), .b_wdata(stk_w_en ? sa_wdata : {2{b_wdata32}}),
+        .b_rdata(stk_b_rdata));
     wpu_ram2 #(.W(64), .AW(CSTACK_AW)) u_cstack (.clk,
         .a_en(cs_a_en), .a_we({8{ka_we}}), .a_addr(cs_phys), .a_wdata(ka_wdata),
         .a_rdata(cs_rdata), .b_en(cs_b_en), .b_we(cs_b_we), .b_addr(cs_b_addr),
@@ -480,7 +492,7 @@ module wpu_core
     // one ALU: unary ops take the top of stack, binary ops (a = second popped, b = top)
     wire        alu_unary = (icls == CLS_CONV) || (icls == CLS_ALU && iop[4:0] < 5'd3) ||
                             (icls == CLS_CMP && iop[4:0] == 5'd0);
-    wire [63:0] nos = stk_rdata;        // in U_X: stack[sp - 2]
+    wire [63:0] nos = fw_v ? fw_d : stk_rdata;   // in U_X: stack[sp - 2] or the local
     wire [63:0] alu_y = alu(icls, iop, alu_unary ? tos : nos, alu_unary ? 64'd0 : tos);
 
     always_ff @(posedge clk) begin
@@ -851,6 +863,48 @@ module wpu_core
     // the next instruction can be fetched now: aligned and inside the code region
     wire x_pf  = x_simple && x_npc[1:0] == 0 && {1'b0, x_npc} + 33'd4 <= {1'b0, d.code_len};
     wire x_go  = us == U_X && !x_uf && x_simple && !x_ovf;     // completes in U_X
+
+    // ---- the pipeline: while U_X executes instruction i, it decodes i+1 (in code_rdata,
+    // fetched by the previous cycle) and fetches i+2. Only when i completes in U_X,
+    // continues in sequence, and i+1 passes every check U_D would make; otherwise i+1
+    // goes through U_D (from dl_w) as before.
+    wire [31:0] n_w  = code_rdata[31:0];
+    wire [31:0] n_b  = code_rdata[63:32];
+    wire [9:0]  n_op = n_w[11:2];
+    wire        x_seq = x_npc == seq_pc;
+    wire [32:0] n2_off = {1'b0, seq_pc} + 33'd8;                 // i+2, if i+1 is 64-bit
+    wire        n2_ok  = n2_off[1:0] == 0 && n2_off + 33'd8 <= {1'b0, d.code_len};
+    function automatic logic bp_at(input logic [31:0] pc);
+        logic h;
+        h = 0;
+        for (int i = 0; i < NBP; i++) if (bp_en[i] && bp_ctx[i] == 4'(cur) && bp_pc[i] == pc) h = 1;
+        return h;
+    endfunction
+    logic n_ok;
+    always_comb begin
+        n_ok = nf_v && n_w[1:0] == LEN_64 && op_valid(n_op) && !op_is128(n_op) &&
+               {1'b0, seq_pc} + 33'd8 <= {1'b0, d.code_len} &&
+               !(d.debug_en && bp_at(seq_pc)) && !(fuel_en && a.fuel == 64'd1);
+        case (n_op)
+            OPC_LOCAL_GET, OPC_LOCAL_SET, OPC_LOCAL_TEE:
+                if ({1'b0, n_b} >= 33'(a.nloc)) n_ok = 0;
+            OPC_GLOBAL_GET: if (n_b >= d.n_globals || x_gw) n_ok = 0;   // one globals port
+            OPC_GLOBAL_SET: if (n_b >= d.n_globals) n_ok = 0;
+            OPC_UNREACHABLE, OPC_ENTER, OPC_BRK, OPC_HOSTCALL: n_ok = 0;
+            default: ;
+        endcase
+    end
+    wire x_pipe = x_go && x_seq && n_ok;
+    // U_D fetches the instruction after its own (64-bit forms), for U_X
+    wire [63:0] d_wb = dl_v ? dl_w : code_rdata;
+    wire [32:0] d_n_off = {1'b0, a.pc} + 33'd8;
+    wire        d_n_ok  = d_wb[1:0] == LEN_64 && d_n_off[1:0] == 0 &&
+                          d_n_off + 33'd8 <= {1'b0, d.code_len};
+    wire x_lat  = x_seq && nf_v;            // i+1 is in code_rdata: keep it (fetch i+2)
+    // the stack read for i+1: its local, or stack[sp' - 2] after i
+    wire          n_lg   = n_op == OPC_LOCAL_GET;
+    wire [SW-1:0] n_roff = n_lg ? a.fp + SW'(n_b) : x_sp - SW'(2);
+    wire          n_rd   = n_lg || (x_sp >= SW'(2) && x_sp - SW'(2) < d.stack_limit);
     // stack pointer after a failed pop: the model pops one value at a time
     wire [SW-1:0] uf_sp = ({{(34-SW){1'b0}}, a.sp} > frame_base) ? SW'(frame_base) : a.sp;
 
@@ -893,8 +947,9 @@ module wpu_core
         ga_req = 0; ga_we = 0; ga_off = '0; ga_wdata = '0;
         ta_req = 0; ta_off = '0;
         ma_req = 0; ma_we = '0; ma_off = '0; ma_wdata = '0;
-        dop = code_rdata[11:2];
-        db  = code_rdata[63:32];
+        sr_req = 0; sr_off = '0;
+        dop = dl_v ? dl_w[11:2] : code_rdata[11:2];
+        db  = dl_v ? dl_w[63:32] : code_rdata[63:32];
         if (loaded) begin
             case (us)
                 U_F: if (a.pc[1:0] == 0 && {1'b0, a.pc} + 33'd4 <= {1'b0, d.code_len} &&
@@ -908,6 +963,8 @@ module wpu_core
                         sa_req = 1; sa_off = a.sp - SW'(2);
                     end
                     if (dop == OPC_GLOBAL_GET && db < d.n_globals) begin ga_req = 1; ga_off = db; end
+                    // the next instruction in sequence, for U_X
+                    if (d_n_ok) fetch(d_n_off);
                 end
                 U_F2: fetch({1'b0, a.pc} + 33'd8);
                 U_X: begin
@@ -915,7 +972,13 @@ module wpu_core
                         if (x_sw) begin sa_req = 1; sa_we = 1; sa_off = x_woff; sa_wdata = x_wdata; end
                         if (x_gw) begin ga_req = 1; ga_we = 1; ga_off = ib; ga_wdata = tos; end
                     end
-                    if (x_pf) fetch({1'b0, x_npc});
+                    if (x_lat) begin
+                        if (n2_ok) fetch(n2_off);
+                    end else if (x_pf) fetch({1'b0, x_npc});
+                    if (x_pipe) begin
+                        if (n_rd) begin sr_req = 1; sr_off = n_roff; end
+                        if (n_op == OPC_GLOBAL_GET) begin ga_req = 1; ga_off = n_b; end
+                    end
                     // SELECT: the third operand
                     if (!x_uf && icls == CLS_CTRL && opc == OPC_SELECT) begin
                         sa_req = 1; sa_off = a.sp - SW'(3);
@@ -969,7 +1032,9 @@ module wpu_core
         end else if (hs == 2'd1) begin
             case (hq_region)
                 4'h1: begin code_b_en = 1; code_b_we = {4{hq_we}}; end
-                4'h2: begin stk_b_en = 1; stk_b_we = hq_we ? (hq_addr[2] ? 8'hF0 : 8'h0F) : 8'h00; end
+                4'h2: if (!stk_w_en) begin
+                    stk_b_en = 1; stk_b_we = hq_we ? (hq_addr[2] ? 8'hF0 : 8'h0F) : 8'h00;
+                end
                 4'h3: begin cs_b_en = 1;  cs_b_we = hq_we ? (hq_addr[2] ? 8'hF0 : 8'h0F) : 8'h00; end
                 4'h4: begin gl_b_en = 1;  gl_b_we = hq_we ? (hq_addr[2] ? 8'hF0 : 8'h0F) : 8'h00; end
                 4'h5: begin tb_b_en = 1;  tb_b_we = hq_we ? (hq_addr[2] ? 8'hF0 : 8'h0F) : 8'h00; end
@@ -1025,10 +1090,12 @@ module wpu_core
     endtask
 
     // Retire the current instruction: count it, record its commit (the signature is
-    // folded in the next cycle), then stop or continue. pf: the next instruction is
-    // being fetched (U_X), so continue in U_D.
+    // folded in the next cycle), then stop or continue. How to continue (U_X only):
+    // RT_F fetch in U_F; RT_D the next instruction is being fetched: U_D; RT_X it was
+    // decoded in this cycle: U_X; RT_DL it is in dl_w: U_D.
+    localparam logic [1:0] RT_F = 2'd0, RT_D = 2'd1, RT_X = 2'd2, RT_DL = 2'd3;
     task automatic retire(input logic [31:0] npc, input logic [SW-1:0] spn, input logic tv,
-                          input logic [63:0] tn, input logic pf);
+                          input logic [63:0] tn, input logic [1:0] pf);
         a.retired <= a.retired + 1;
         if (fuel_en) a.fuel <= a.fuel - 1;
         a.pc      <= npc;
@@ -1065,8 +1132,12 @@ module wpu_core
             us <= U_SWITCH;
         end else begin
             q_cnt <= q_cnt + 1;
-            if (pf) begin from_pf <= 1; us <= U_D; end
-            else us <= U_F;
+            case (pf)
+                RT_D:    begin from_pf <= 1; us <= U_D; end
+                RT_X:    us <= U_X;
+                RT_DL:   begin from_pf <= 1; dl_v <= 1; us <= U_D; end
+                default: us <= U_F;
+            endcase
         end
     endtask
 
@@ -1076,7 +1147,7 @@ module wpu_core
         else begin
             a.sp <= a.sp + 1'b1;
             tos  <= v;
-            retire(next_pc, a.sp + 1'b1, {{(34-SW){1'b0}}, a.sp + 1'b1} > frame_base, v, 1'b0);
+            retire(next_pc, a.sp + 1'b1, {{(34-SW){1'b0}}, a.sp + 1'b1} > frame_base, v, RT_F);
         end
     endtask
 
@@ -1256,7 +1327,7 @@ module wpu_core
                     hs <= 2'd1;
                 end
             end else if (hs == 2'd1) begin
-                hs <= 2'd2;
+                if (!(hq_region == 4'h2 && stk_w_en)) hs <= 2'd2;   // the core writes the stack: wait
             end else if (hs == 2'd2) begin
                 case (hq_region)
                     4'h1: h_rdata <= code_b_rdata;
@@ -1307,10 +1378,13 @@ module wpu_core
                 end
                 U_D: begin
                     logic [31:0] w;
-                    w = code_rdata[31:0];
+                    w = d_wb[31:0];
                     w0 <= w;
-                    ib <= code_rdata[63:32];
+                    ib <= d_wb[63:32];
                     imm <= '0;
+                    dl_v <= 0;
+                    fw_v <= 0;
+                    nf_v <= d_n_ok;
                     // a fetch ahead skipped U_F's breakpoint check (alignment and bounds
                     // were checked before fetching)
                     if (from_pf && bp_hit && d.debug_en)
@@ -1325,11 +1399,11 @@ module wpu_core
                     else if (w[1:0] == LEN_128)
                         us <= U_F2;
                     else
-                        dispatch(w, code_rdata[63:32]);
+                        dispatch(w, d_wb[63:32]);
                     from_pf <= 0;
                 end
                 U_F2: us <= U_D2;
-                U_D2: begin imm <= code_rdata; dispatch(w0, ib); end
+                U_D2: begin imm <= code_rdata; nf_v <= 0; fw_v <= 0; dispatch(w0, ib); end
 
                 // ---------------------------------------- execute
                 U_X: begin
@@ -1344,7 +1418,18 @@ module wpu_core
                         else begin
                             a.sp <= x_sp;
                             tos  <= x_tos;
-                            retire(x_npc, x_sp, {{(34-SW){1'b0}}, x_sp} > frame_base, x_tos, x_pf);
+                            retire(x_npc, x_sp, {{(34-SW){1'b0}}, x_sp} > frame_base, x_tos,
+                                   x_pipe ? RT_X : x_lat ? RT_DL : x_pf ? RT_D : RT_F);
+                            // decode i+1 (used only if it continues in U_X or U_D)
+                            dl_w <= code_rdata;
+                            if (x_pipe) begin
+                                w0   <= n_w;
+                                ib   <= n_b;
+                                imm  <= '0;
+                                nf_v <= n2_ok;
+                                fw_v <= n_rd && x_sw && n_roff == x_woff;
+                                fw_d <= x_wdata;
+                            end
                         end
                     end else begin
                         a.sp <= a.sp - SW'(x_pops);
@@ -1495,7 +1580,7 @@ module wpu_core
                 U_TRW: begin
                     tos <= stk_rdata;
                     if (tr_ret) retire(next_pc, a.sp, {{(34-SW){1'b0}}, a.sp} > frame_base,
-                                       stk_rdata, 1'b0);
+                                       stk_rdata, RT_F);
                     else us <= U_F;
                 end
 
@@ -1582,7 +1667,7 @@ module wpu_core
                             us <= U_F;
                     end else
                         // the new frame has no operands yet: no tos
-                        retire(c_target + 32'd8, a.sp, 1'b0, tos, 1'b0);
+                        retire(c_target + 32'd8, a.sp, 1'b0, tos, RT_F);
                 end
 
                 // ---------------------------------------- host-call completion

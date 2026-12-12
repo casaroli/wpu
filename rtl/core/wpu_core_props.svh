@@ -38,10 +38,17 @@
             p1_code1: assert (34'(code_phys1) >= 34'(d.code_base) &&
                               34'(code_phys1) < 34'(d.code_base) + 34'(d.code_len));
         end
-        if (stk_a_en) begin
-            p1_stack: assert (34'(stk_phys) >= 34'(d.stack_base) &&
-                              34'(stk_phys) < 34'(d.stack_base) + 34'(d.stack_limit));
+        if (stk_a_en) begin                       // core reads (port A)
+            p1_stack: assert (34'(sr_req ? stk_rphys : stk_phys) >= 34'(d.stack_base) &&
+                              34'(sr_req ? stk_rphys : stk_phys) <
+                              34'(d.stack_base) + 34'(d.stack_limit));
         end
+        if (stk_w_en) begin                       // core writes (port B)
+            p1_stack_w: assert (34'(stk_phys) >= 34'(d.stack_base) &&
+                                34'(stk_phys) < 34'(d.stack_base) + 34'(d.stack_limit));
+        end
+        // the two read requests never coincide (port A has one address)
+        p1_stack_one_read: assert (!(sr_req && sa_req && !sa_we));
         if (cs_a_en) begin
             p1_cstack: assert (34'(cs_phys) >= 34'(d.cstack_base) &&
                                34'(cs_phys) < 34'(d.cstack_base) + 34'(d.cstack_limit));
@@ -59,7 +66,7 @@
                             34'(mm_phys) < 34'(d.mem_base) + 34'(d.mem_bytes));
         end
         // the core touches the RAMs only with a context loaded
-        p1_loaded: assert (loaded || !(code0_a_en || code1_a_en || stk_a_en || cs_a_en || gl_a_en ||
+        p1_loaded: assert (loaded || !(code0_a_en || code1_a_en || stk_a_en || stk_w_en || cs_a_en || gl_a_en ||
                                        tb_a_en || mm_a_en));
         if (loaded) begin
             p2_code:    assert (34'(d.code_base) + 34'(d.code_len) <= 34'(1) << CODE_AW);

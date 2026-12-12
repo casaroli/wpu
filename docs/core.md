@@ -63,10 +63,11 @@ correct core; it is the second, independent layer, and the property the formal
 proof covers (§5). The FENCE counter counts blocked accesses; in simulation a
 block is an `$error` (`ESCAPE ...`).
 
-## 2. Execution (M5 fast path)
+## 2. Execution (M5 fast path and pipeline)
 
-Three stages run in sequence, not overlapped, except that a simple instruction fetches
-the next one while it executes:
+Three stages: F fetch, D decode, X execute. For straight-line code they overlap:
+while X executes instruction *i*, it also decodes *i+1* (fetched in the previous
+cycle) and fetches *i+2*, so **a simple instruction takes one cycle**.
 
 ```
 F   fetch pc: both words of the instruction in one cycle (code pool = even and odd
@@ -74,11 +75,28 @@ F   fetch pc: both words of the instruction in one cycle (code pool = even and o
 D   decode: length code, opcode, 128-bit form -> ILLEGAL_OP / CODE_OOB; fuel (FUEL);
     index and capability checks (LOCAL_OOB, GLOBAL_OOB, IMPORT_DENIED); BRK,
     UNREACHABLE, HOSTCALL stop here. Reads the operand for X: the local of
-    LOCAL_GET, else stack[sp-2]; the global of GLOBAL_GET.
-    (F2/D2: the imm64 of I64_CONST.)
+    LOCAL_GET, else stack[sp-2]; the global of GLOBAL_GET. Fetches the next
+    instruction. (F2/D2: the imm64 of I64_CONST.)
 X   execute: pops (underflow), the ALU/compare/convert result, at most one stack or
-    global write, the new tos and sp; retire; fetch the next instruction -> D
+    global write, the new tos and sp; retire. Then, in the same cycle:
+    - pipeline: if i continues in sequence and i+1 passes every check D would make,
+      decode i+1, read its operand, fetch i+2, and stay in X;
+    - else i+1 (or a branch target, fetched now) goes through D.
 ```
+
+**Pipeline conditions.** X decodes *i+1* itself only when *i* completes in X and
+does not branch, and *i+1* is a valid 64-bit instruction inside the code region,
+has no breakpoint, will still have fuel, passes its local/global index check, and
+is not BRK, UNREACHABLE, ENTER or HOSTCALL. Otherwise *i+1* takes the D cycle, with
+its words kept in `dl_w`, and D makes the checks in the model's order. So every
+trap and stop happens exactly where it did before. A taken branch costs one cycle
+more (its target goes through D).
+
+**Stack ports.** X writes the stack (port B; the host waits for a cycle without a
+core write) while the decode of *i+1* reads it (port A). If the read hits the slot
+being written (e.g. `local.set $x` then `local.get $x`), the written value is
+forwarded (`fw_v`, `fw_d`). The next instruction cannot read a global in the cycle
+its predecessor writes one (one globals port): that pair goes through D.
 
 **Top-of-stack cache.** `tos` holds a copy of `stack[sp-1]` whenever the frame
 has operands. The stack RAM is always complete: every push writes through. So host
@@ -88,9 +106,10 @@ completion) and every context load end with a reload of `tos` (TR, TRW).
 
 **Simple instructions** finish in X: ALU, compare and convert (except mul and
 div/rem), local/global get/set/tee, constants, drop, nop, br and br_if without
-keep/drop, memory.size. They cost **2 cycles** (D, X). The next fetch is skipped,
-costing one more cycle for U_F, when the target is unaligned or outside the code
-(the trap then comes from F). If the next instruction has a breakpoint, D stops at it.
+keep/drop, memory.size. In the pipeline they cost **1 cycle**; after D, 2. A
+fetch-ahead is skipped, costing a U_F cycle, when the target is unaligned or outside
+the code (the trap then comes from F). If the next instruction has a breakpoint, D
+stops at it.
 
 **Slow paths** leave X for their own states:
 
@@ -115,7 +134,8 @@ context saved in that cycle is saved with the folded signature (`sig_f`).
 The checks happen in the model's order. A failed pop leaves sp where the model's
 one-value-at-a-time pops leave it (the frame base). Measured (`perf` test, one
 context): **2.66 cycles per instruction** over the demo programs, from 2.05
-(fib_iter -O2) to 3.42 (fib_iter -O0). M4 needed about 10.8.
+(fib_iter -O2) to 3.42 (fib_iter -O0) without the pipeline; **1.86 with it**, from
+1.10 (fib_iter -O2) and 1.21 (sha256 -O2) to 2.81 (fib_iter -O0). M4 needed about 10.8.
 
 ## 3. Host port and register map (VERSION 4)
 

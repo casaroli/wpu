@@ -49,10 +49,21 @@ M = {
                                 "end else if (1'b1) begin")),
  "tos reload":       (RAND, ("                    tos <= stk_rdata;\n                    if (tr_ret)", "                    if (tr_ret)")),
  "breakpoint after fetch-ahead": (("cocotb", "debug_units"), ("if (from_pf && bp_hit && d.debug_en)", "if (1'b0)")),
+ # ---- M5: the pipeline (decode of the next instruction inside U_X)
+ "pipeline: forwarding": (RAND, ("fw_v <= n_rd && x_sw && n_roff == x_woff;", "fw_v <= 0;")),
+ "pipeline: local index": (RAND, ("                if ({1'b0, n_b} >= 33'(a.nloc)) n_ok = 0;\n", "")),
+ "pipeline: fuel":   (RAND, ("!(d.debug_en && bp_at(seq_pc)) && !(fuel_en && a.fuel == 64'd1);", "!(d.debug_en && bp_at(seq_pc));")),
+ "pipeline: breakpoint": (("cocotb", "debug_units"), ("!(d.debug_en && bp_at(seq_pc)) && !(fuel_en", "!(fuel_en")),
+ "pipeline: one globals port": (RAND, ("OPC_GLOBAL_GET: if (n_b >= d.n_globals || x_gw) n_ok = 0;", "OPC_GLOBAL_GET: if (n_b >= d.n_globals) n_ok = 0;")),
+ "pipeline: stack read fence": (("formal",), ("wire             stk_a_en  = (sa_req && !sa_we && sa_ok) || (sr_req && sr_ok);",
+                                              "wire             stk_a_en  = (sa_req && !sa_we && sa_ok) || sr_req;"),
+                                             ("|| (sr_req && !sr_ok) ||", "||"),
+                                             ("wire          n_rd   = n_lg || (x_sp >= SW'(2) && x_sp - SW'(2) < d.stack_limit);",
+                                              "wire          n_rd   = 1'b1;")),
  # ---- M4: contexts, descriptors, debug capability
  "fence: memory":    (("formal",), ("wire             mm_a_en   = ma_req && ma_ok;", "wire             mm_a_en   = ma_req;"),
                                    ("if ({1'b0, e} + 34'(sz) > {1'b0, d.mem_bytes})", "if (1'b0)")),
- "fence: stack":     (("formal",), ("wire             stk_a_en  = sa_req && sa_ok;", "wire             stk_a_en  = sa_req;")),
+ "fence: stack":     (("formal",), ("wire             stk_w_en  = sa_req && sa_we && sa_ok;", "wire             stk_w_en  = sa_req && sa_we;")),
  "sanitize at load": (("formal",), ("        y.mem_bytes    = (x.mem_bytes > lim(32'hFFFF_FFFF, MEM_AW, 32'(y.mem_base)))\n"
                                     "                         ? lim(32'hFFFF_FFFF, MEM_AW, 32'(y.mem_base)) : x.mem_bytes;\n", "")),
  "busy context write": (("formal",), ("wire h_ctx_wr  = h_new && h_we && h_isctx && h_ctx_ok && us != U_SWITCH && !h_ctx_busy;",
