@@ -1,0 +1,30 @@
+# SymbiYosys: isolation properties of the WPU core (rtl/core/wpu_core_props.svh).
+#   sby -f formal/wpu_core.sby            (all tasks)
+#   sby -f formal/wpu_core.sby prove      (unbounded: k-induction)
+# Small pools and 3 contexts keep the solver fast; the properties do not depend on
+# the sizes (every width is a parameter).
+[tasks]
+prove
+cover
+
+[options]
+prove: mode prove
+prove: depth 4
+cover: mode cover
+cover: depth 40
+
+[engines]
+smtbmc yices
+
+[script]
+prove: read_slang -DFORMAL --top wpu_core -G NCTX=3 -G CODE_AW=8 -G STACK_AW=5 -G CSTACK_AW=3 -G GLOBALS_AW=3 -G TABLE_AW=3 -G MEM_AW=8 -G NBP=1 -G NWP=1 wpu_isa_pkg.sv wpu_ram2_any.sv wpu_core.sv
+cover: read_slang -DFORMAL --top wpu_core -G NCTX=3 -G CODE_AW=8 -G STACK_AW=5 -G CSTACK_AW=3 -G GLOBALS_AW=3 -G TABLE_AW=3 -G MEM_AW=8 -G NBP=1 -G NWP=1 wpu_isa_pkg.sv wpu_ram2_any.sv wpu_core.sv
+prep -top wpu_core
+memory_map
+opt -fast
+
+[files]
+../rtl/core/wpu_isa_pkg.sv
+wpu_ram2_any.sv
+../rtl/core/wpu_core.sv
+../rtl/core/wpu_core_props.svh

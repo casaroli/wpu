@@ -1,8 +1,8 @@
-// Simulation top for tests/rtl/test_core.py: wpu_core with a free-running clock
+// Simulation top for tests/rtl/test_core.py: wpu_core (NCTX contexts) with a free-running clock
 // generated inside the simulator (much faster than a cocotb-driven clock).
 `default_nettype none
 module wpu_core_tb #(
-    parameter int CODE_AW = 20, STACK_AW = 14, CSTACK_AW = 10, GLOBALS_AW = 10,
+    parameter int NCTX = 8, CODE_AW = 20, STACK_AW = 14, CSTACK_AW = 10, GLOBALS_AW = 10,
     parameter int TABLE_AW = 16, MEM_AW = 26
 ) (
     input  wire         rst_n,
@@ -13,12 +13,13 @@ module wpu_core_tb #(
     output logic        h_ready,
     output logic [31:0] h_rdata,
     output logic        o_running,
+    output logic [NCTX-1:0] o_run,
     output logic        clk
 );
     initial clk = 1'b0;
     always #5 clk = ~clk;
 
-    wpu_core #(.CODE_AW(CODE_AW), .STACK_AW(STACK_AW), .CSTACK_AW(CSTACK_AW),
+    wpu_core #(.NCTX(NCTX), .CODE_AW(CODE_AW), .STACK_AW(STACK_AW), .CSTACK_AW(CSTACK_AW),
                .GLOBALS_AW(GLOBALS_AW), .TABLE_AW(TABLE_AW), .MEM_AW(MEM_AW)) u_core (.*);
 endmodule
 `default_nettype wire

@@ -1,19 +1,20 @@
-// axil_wpu: the WPU core behind an AXI4-Lite slave port (M3 board shell).
+// axil_wpu: the WPU core behind an AXI4-Lite slave port (board shell, M3; M4 contexts).
 //
 // Bridges AXI4-Lite to the core's request/acknowledge host port. The AXI byte address
 // is the host-port address: the 256 MiB window holds the core's regions at
-// 0x00_00000 (registers), 0x01_000000 (code) ... 0x08_000000 (linear memory); see
+// 0x0000000 (registers), 0x1000000 (code pool) ... 0x8000000 (linear-memory pool); see
 // rtl/core/wpu_core.sv and docs/core.md.
 //
 // 32-bit accesses only: a write whose WSTRB is not 4'hF is acknowledged and dropped
 // (the core has no byte enables on its host port). Never SLVERR: a bus error on the
 // PS side can be fatal. One transaction at a time; a pending write goes first.
-// A FILL command holds its write response until the fill completes.
+// While the fill engine runs, pool accesses wait for it (a few hundred microseconds at most).
 
 `default_nettype none
 
 module axil_wpu #(
     parameter int ADDR_W     = 28,
+    parameter int NCTX       = 8,
     parameter int CODE_AW    = 16,
     parameter int STACK_AW   = 14,
     parameter int CSTACK_AW  = 10,
@@ -44,16 +45,17 @@ module axil_wpu #(
     output logic              s_axil_rvalid,
     input  wire               s_axil_rready,
 
-    output logic              o_running
+    output logic              o_running,
+    output logic [NCTX-1:0]   o_run
 );
     // ---------------------------------------------------------------- core
     logic        h_valid, h_we, h_ready;
     logic [31:0] h_addr, h_wdata, h_rdata;
 
-    wpu_core #(.CODE_AW(CODE_AW), .STACK_AW(STACK_AW), .CSTACK_AW(CSTACK_AW),
+    wpu_core #(.NCTX(NCTX), .CODE_AW(CODE_AW), .STACK_AW(STACK_AW), .CSTACK_AW(CSTACK_AW),
                .GLOBALS_AW(GLOBALS_AW), .TABLE_AW(TABLE_AW), .MEM_AW(MEM_AW),
                .BUILD_ID(BUILD_ID)) u_core (
-        .clk, .rst_n, .h_valid, .h_we, .h_addr, .h_wdata, .h_ready, .h_rdata, .o_running);
+        .clk, .rst_n, .h_valid, .h_we, .h_addr, .h_wdata, .h_ready, .h_rdata, .o_running, .o_run);
 
     // ---------------------------------------------------------------- AXI side
     logic              aw_have, w_have, ar_have;

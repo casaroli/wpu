@@ -43,6 +43,10 @@ class Halted(Exception):
     """The context stopped for the debugger (BRK)."""
 
 
+class Preempted(Exception):
+    """Fuel ran out with `fuel_yield`: add fuel and `resume()` (hardware state PREEMPTED)."""
+
+
 HostFn = Callable[[list[int]], list[int]]
 
 
@@ -92,6 +96,8 @@ class Context:
     fuel: int | None = None
     trace: Callable[[str], None] | None = None
     sign: bool = False                 # keep `signature` (commit_sig over every commit)
+    debug: bool = True                 # debug capability: without it BRK traps ILLEGAL_OP
+    fuel_yield: bool = False           # fuel exhausted: stop resumably instead of trapping
 
     def __post_init__(self):
         img = self.image
@@ -149,11 +155,16 @@ class Context:
             self.stack[self.sp] = v & (M32 if t == I32 else M64)
             self.sp += 1
         self.pc = -1
+        self._results = ftype.results
         self._call(entry, HOST_RETURN)
+        return self.resume()
+
+    def resume(self) -> list[int]:
+        """Continue the current call (after Preempted, or Halted once the BRK is gone)."""
         self._run()
-        n = len(ftype.results)
+        n = len(self._results)
         return [self.stack[i] & (M32 if t == I32 else M64)
-                for i, t in zip(range(n), ftype.results)]
+                for i, t in zip(range(n), self._results)]
 
     def memory_read(self, addr: int, n: int) -> bytes:
         return bytes(self.mem[addr:addr + n])
@@ -228,6 +239,8 @@ class Context:
                 self._trap(insn)
             if self.fuel is not None:
                 if self.fuel == 0:
+                    if self.fuel_yield:
+                        raise Preempted(pc)
                     self._trap(Trap.FUEL)
             done = self._exec(insn, pc)
             self.retired += 1
@@ -445,6 +458,8 @@ class Context:
         elif n == "ENTER":
             self._trap(Trap.ILLEGAL_OP)          # only valid as a call target
         elif n == "BRK":
+            if not self.debug:
+                self._trap(Trap.ILLEGAL_OP)      # debugging is a capability (D-018)
             raise Halted(pc)
         elif n == "DROP":
             self._pop()

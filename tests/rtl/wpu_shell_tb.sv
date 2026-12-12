@@ -1,8 +1,8 @@
-// Simulation top for tests/rtl/test_shell.py: the board shell (axil_wpu: core v0 behind
+// Simulation top for tests/rtl/test_shell.py: the board shell (axil_wpu: the core behind
 // AXI4-Lite) with the board's RAM sizes and a clock generated inside the simulator.
 `default_nettype none
 module wpu_shell_tb #(
-    parameter int CODE_AW = 16, STACK_AW = 14, CSTACK_AW = 10, GLOBALS_AW = 10,
+    parameter int NCTX = 8, CODE_AW = 16, STACK_AW = 14, CSTACK_AW = 10, GLOBALS_AW = 10,
     parameter int TABLE_AW = 12, MEM_AW = 19,
     parameter logic [31:0] BUILD_ID = 32'h5157_0001
 ) (
@@ -25,12 +25,13 @@ module wpu_shell_tb #(
     output logic        s_axil_rvalid,
     input  wire         s_axil_rready,
     output logic        o_running,
+    output logic [NCTX-1:0] o_run,
     output logic        clk
 );
     initial clk = 1'b0;
     always #5 clk = ~clk;
 
-    axil_wpu #(.ADDR_W(28), .CODE_AW(CODE_AW), .STACK_AW(STACK_AW), .CSTACK_AW(CSTACK_AW),
+    axil_wpu #(.ADDR_W(28), .NCTX(NCTX), .CODE_AW(CODE_AW), .STACK_AW(STACK_AW), .CSTACK_AW(CSTACK_AW),
                .GLOBALS_AW(GLOBALS_AW), .TABLE_AW(TABLE_AW), .MEM_AW(MEM_AW),
                .BUILD_ID(BUILD_ID)) u_shell (.*);
 endmodule

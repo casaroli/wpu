@@ -1,16 +1,22 @@
-"""Manager side of a WPU core v0 context over its host port (M3).
+"""Manager side of the WPU over its host port (M3; contexts and isolation in M4).
 
-`Device` drives rtl/core/wpu_core.sv through a `Transport`: 32-bit reads and writes
-at host-port addresses. On the board the transport is the PYNQ MMIO window of the
-AXI-Lite shell (`MMIOTransport`); in simulation, tests/rtl/test_shell.py drives the
-same shell through a cocotb AXI-Lite master. The code here is synchronous and runs
-unchanged on both (Python >= 3.10, no dependencies beyond wpu itself).
+`Wpu` is the chip: identity, pool sizes, the scheduler, breakpoints and watchpoints,
+and the allocator that gives each context its own region of every pool. `Device` is
+one hardware context: load a module, call, serve host calls, debug. Both drive
+rtl/core/wpu_core.sv through a `Transport` of 32-bit reads and writes at host-port
+addresses. On the board the transport is the PYNQ MMIO window of the AXI-Lite shell
+(`MMIOTransport`); in simulation, the tests drive the same core through cocotb
+(tests/common/simcore.py, tests/rtl/test_shell.py). The code here is synchronous and
+runs unchanged on both (Python >= 3.10, no dependencies beyond wpu itself).
+
+Several contexts run at once: give each its own thread (`run_parallel`). A `Device`
+touches only its own registers and regions, so the threads need no locks.
 
 Also here:
 - `replay()`: run a recorded model context (tests/common/record.py) on the model and
-  the device call by call. Each call's outcome, the retired count, the commit
-  signature (SIG: a hash of the whole commit log, debugging.md), the globals, the
-  memory size and at the end all of linear memory must match.
+  a device call by call. Each call's outcome, the retired count, the commit signature
+  (SIG: a hash of the whole commit log, debugging.md), the globals, the memory size
+  and at the end all of linear memory must match.
 - `Session`: debugging a call. Step, run to an instruction, checkpoint, and reverse
   step: restore the nearest checkpoint and re-execute to the target with the host
   calls answered from the host-call log (D-017, D-019, D-020).
@@ -19,32 +25,51 @@ Also here:
 from __future__ import annotations
 
 import dataclasses
+import threading
 import time
 from dataclasses import dataclass, field
 
 from .image import I32, Image, Import
 from .isa import Trap
-from .model import PAGE, Context, Halted, TrapError
+from .model import PAGE, Context, Halted, Preempted, TrapError
 
 M32, M64 = (1 << 32) - 1, (1 << 64) - 1
 
-# regions and registers (rtl/core/wpu_core.sv, docs/core.md)
-REG, CODE, STACK, CSTACK, GLOBALS, TABLE, MEM = (0x00 << 24, 0x01 << 24, 0x02 << 24,
-                                                 0x03 << 24, 0x04 << 24, 0x05 << 24, 0x08 << 24)
-R = dict(ID=0x000, VERSION=0x004, STATE=0x008, TRAP=0x00C, TRAP_PC=0x010, CMD=0x014,
-         CTRL=0x018, ENTRY=0x01C, PC=0x020, FP=0x024, NLOC=0x028, SP=0x02C, CSP=0x030,
-         RET_LO=0x034, RET_HI=0x038, FUEL_LO=0x03C, FUEL_HI=0x040, CODE_LEN=0x044,
-         STACK_LIM=0x048, CSTACK_LIM=0x04C, N_GLOBALS=0x050, TABLE_LEN=0x054, MEM=0x058,
-         CAP_LO=0x060, CAP_HI=0x064, HC_KIND=0x068, HC_IDX=0x06C, HC_NARGS=0x070,
-         HC_NRES=0x074, CODE_MAX=0x078, STACK_MAX=0x07C, CSTACK_MAX=0x080,
-         GLOBALS_MAX=0x084, TABLE_MAX=0x088, MEM_MAX=0x08C, CYC_LO=0x090, CYC_HI=0x094,
-         FILL_ADDR=0x098, FILL_LEN=0x09C, SIG_LO=0x0A0, SIG_HI=0x0A4, STOP_LO=0x0A8,
-         STOP_HI=0x0AC, BUILD=0x0B0)
+# regions (address bits [27:24]); pool addresses are physical
+REG, CODE, STACK, CSTACK, GLOBALS, TABLE, MEM = (0x0 << 24, 0x1 << 24, 0x2 << 24,
+                                                 0x3 << 24, 0x4 << 24, 0x5 << 24, 0x8 << 24)
+# global registers (rtl/core/wpu_core.sv, docs/core.md)
+G = dict(ID=0x000, VERSION=0x004, NCTX=0x008, BUILD=0x00C, CODE_MAX=0x010, STACK_MAX=0x014,
+         CSTACK_MAX=0x018, GLOBALS_MAX=0x01C, TABLE_MAX=0x020, MEM_MAX=0x024, CYC_LO=0x028,
+         CYC_HI=0x02C, QUANTUM=0x030, CUR=0x034, STATES0=0x038, STATES1=0x03C,
+         FENCE=0x040, SWITCHES=0x044, FILL_BUSY=0x048, NDBG=0x04C)
+BP, WP = 0x100, 0x180           # + 16*i: breakpoint / watchpoint registers
+# per-context registers: 0x1000 + 0x100*c + offset
+CTX_REGS = 0x1000
+R = dict(CTX=0x00, STATE=0x08, TRAP=0x0C, TRAP_PC=0x10, CMD=0x14, CTRL=0x18, ENTRY=0x1C,
+         PC=0x20, FP=0x24, NLOC=0x28, SP=0x2C, CSP=0x30, RET_LO=0x34, RET_HI=0x38,
+         FUEL_LO=0x3C, FUEL_HI=0x40, CODE_LEN=0x44, STACK_LIM=0x48, CSTACK_LIM=0x4C,
+         N_GLOBALS=0x50, TABLE_LEN=0x54, MEM=0x58, CAP_LO=0x60, CAP_HI=0x64, HC_KIND=0x68,
+         HC_IDX=0x6C, HC_NARGS=0x70, HC_NRES=0x74, CYC_LO=0x90, CYC_HI=0x94,
+         FILL_ADDR=0x98, FILL_LEN=0x9C, SIG_LO=0xA0, SIG_HI=0xA4, STOP_LO=0xA8,
+         STOP_HI=0xAC, CODE_BASE=0xC0, STACK_BASE=0xC4, CSTACK_BASE=0xC8,
+         GLOBALS_BASE=0xCC, TABLE_BASE=0xD0, MEM_BASE=0xD4, DEBUG=0xD8, DBG=0xDC, GEN=0xE0)
 CMD_INVOKE, CMD_RESUME, CMD_HALT, CMD_FILL = 1, 2, 3, 4
-S_READY, S_RUNNING, S_DONE, S_TRAPPED, S_HOSTCALL, S_HALTED = range(6)
-CTRL_STEP, CTRL_FUEL, CTRL_STOP = 1, 2, 4
+S_READY, S_RUNNING, S_DONE, S_TRAPPED, S_HOSTCALL, S_HALTED, S_PREEMPTED = range(7)
+STATE_NAMES = ("READY", "RUNNING", "DONE", "TRAPPED", "HOSTCALL", "HALTED", "PREEMPTED")
+CTRL_STEP, CTRL_FUEL, CTRL_STOP, CTRL_YIELD = 1, 2, 4, 8
+DBG_NAMES = {1: "BRK", 2: "STEP", 3: "STOP", 4: "HALT", 5: "BREAKPOINT", 6: "WATCHPOINT",
+             7: "ENTRY"}
 CORE_ID = 0x57505531
+VERSION = 4
 CAPS = ("CODE_MAX", "STACK_MAX", "CSTACK_MAX", "GLOBALS_MAX", "TABLE_MAX", "MEM_MAX")
+# pool -> (region address, bytes per unit, base register, limit register)
+POOLS = {"CODE_MAX": (CODE, 1, "CODE_BASE", "CODE_LEN"),
+         "STACK_MAX": (STACK, 8, "STACK_BASE", "STACK_LIM"),
+         "CSTACK_MAX": (CSTACK, 8, "CSTACK_BASE", "CSTACK_LIM"),
+         "GLOBALS_MAX": (GLOBALS, 8, "GLOBALS_BASE", "N_GLOBALS"),
+         "TABLE_MAX": (TABLE, 8, "TABLE_BASE", "TABLE_LEN"),
+         "MEM_MAX": (MEM, 1, "MEM_BASE", "MEM")}
 
 
 class ReplayEnd(Exception):
@@ -61,7 +86,7 @@ class Mismatch(AssertionError):
 
 @dataclass(frozen=True)
 class Outcome:
-    kind: str                      # ok, trap, halted, aborted
+    kind: str                      # ok, trap, halted, preempted, aborted
     values: tuple = ()
     trap: int = 0
     pc: int = 0
@@ -92,10 +117,11 @@ class Transport:
         for i, w in enumerate(words):
             self.write(addr + 4 * i, w)
 
-    def wait_stop(self, timeout_s: float) -> bool:
-        """Wait until the context is not RUNNING; False on timeout."""
+    def wait_stop(self, ctx: int, timeout_s: float) -> bool:
+        """Wait until context `ctx` is not RUNNING; False on timeout."""
         end = time.monotonic() + timeout_s
-        while self.read(REG | R["STATE"]) == S_RUNNING:
+        a = REG | CTX_REGS | ctx << 8 | R["STATE"]
+        while self.read(a) == S_RUNNING:
             if time.monotonic() > end:
                 return False
         return True
@@ -125,7 +151,126 @@ class MMIOTransport(Transport):
             a[b + i] = w
 
 
-# ------------------------------------------------------------------------ device
+# ------------------------------------------------------------------------ chip
+class Pool:
+    """First-fit allocator over one pool (units: bytes or slots)."""
+
+    def __init__(self, size: int, align: int = 1):
+        self.size, self.align = size, align
+        self.used: dict[int, int] = {}          # base -> size
+
+    def alloc(self, n: int) -> int | None:
+        n = max(n, 0)
+        pos = 0
+        for b in sorted(self.used):
+            if b - pos >= n:
+                return self._take(pos, n)
+            pos = -(-(b + self.used[b]) // self.align) * self.align
+        return self._take(pos, n) if self.size - pos >= n else None
+
+    def _take(self, b: int, n: int) -> int:
+        if n:
+            self.used[b] = n
+        return b
+
+    def free(self, b: int) -> None:
+        self.used.pop(b, None)
+
+    @property
+    def free_units(self) -> int:
+        return self.size - sum(self.used.values())
+
+
+class Wpu:
+    """The whole WPU: pools, contexts, scheduler and hardware debug units."""
+
+    def __init__(self, t: Transport, clock_hz: float = 100e6):
+        self.t = t
+        self.clock_hz = clock_hz
+        self.caps = {k: self.g(k) for k in CAPS}
+        self.nctx = self.g("NCTX")
+        nd = self.g("NDBG")
+        self.nbp, self.nwp = nd & 0xFFFF, nd >> 16
+        self.pools = {k: Pool(v, 4 if k in ("CODE_MAX", "MEM_MAX") else 1)
+                      for k, v in self.caps.items()}
+        self.contexts = [Device(self, c) for c in range(self.nctx)]
+
+    def g(self, name: str) -> int:
+        return self.t.read(REG | G[name])
+
+    def gset(self, name: str, v: int) -> None:
+        self.t.write(REG | G[name], v & M32)
+
+    def info(self) -> dict:
+        d = {k: self.g(k) for k in ("ID", "VERSION", "BUILD", "NCTX")}
+        d.update(self.caps)
+        return d
+
+    @property
+    def cycles(self) -> int:
+        lo = self.g("CYC_LO")
+        return lo | self.g("CYC_HI") << 32
+
+    def states(self) -> list[int]:
+        s = self.g("STATES0") | (self.g("STATES1") << 32 if self.nctx > 8 else 0)
+        return [(s >> (4 * c)) & 0xF for c in range(self.nctx)]
+
+    def free_context(self) -> Device:
+        for d in self.contexts:
+            if not d.allocated:
+                return d
+        raise RuntimeError("no free hardware context")
+
+    def carve(self, n: int | None = None, **limit) -> list[Device]:
+        """Split every pool equally between the first n contexts (default: all).
+        Keyword limits (e.g. STACK_MAX=2048) cap a context's share of that pool."""
+        n = n or self.nctx
+        out = []
+        for d in self.contexts[:n]:
+            d.allocate({k: min(limit.get(k, 1 << 62), self.caps[k] // n) for k in CAPS})
+            out.append(d)
+        return out
+
+    # ------------------------------------------------------------ debug units
+    def set_breakpoint(self, i: int, ctx: int | None, pc: int = 0) -> None:
+        """Hardware breakpoint i: stop context ctx before the instruction at pc
+        (None disables it). Acts only on contexts with the debug capability."""
+        self.t.write(REG | BP + 16 * i + 4, pc & M32)
+        self.t.write(REG | BP + 16 * i, 0 if ctx is None else 1 | ctx << 8)
+
+    def set_watchpoint(self, i: int, ctx: int | None, lo: int = 0, hi: int = 0,
+                       loads: bool = True, stores: bool = True) -> None:
+        """Hardware watchpoint i: stop context ctx after a load/store that touches
+        linear-memory bytes [lo, hi] (inclusive; None disables it)."""
+        self.t.write(REG | WP + 16 * i + 4, lo & M32)
+        self.t.write(REG | WP + 16 * i + 8, hi & M32)
+        mode = 0 if ctx is None else (int(loads) | int(stores) << 1)
+        self.t.write(REG | WP + 16 * i, mode | (ctx or 0) << 8)
+
+
+def run_parallel(fns) -> list:
+    """Run callables in threads (one per context); return their results in order.
+    Exceptions are re-raised in the caller."""
+    out: list = [None] * len(fns)
+    err: list = [None] * len(fns)
+
+    def run(i, f):
+        try:
+            out[i] = f()
+        except BaseException as e:          # noqa: BLE001 - re-raised below
+            err[i] = e
+    ts = [threading.Thread(target=run, args=(i, f)) for i, f in enumerate(fns)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    for e in err:
+        if e is not None:
+            raise e
+    return out
+
+
+# ------------------------------------------------------------------------ context
 @dataclass
 class HostEvent:
     retired: int                   # RETIRED when the core stopped for the host call
@@ -152,24 +297,73 @@ class Snapshot:
 
 
 class Device:
-    """One WPU context: the manager's view (load, call, host calls, debug)."""
+    """One hardware context: the manager's view (load, call, host calls, debug).
+
+    Its regions are allocated from the WPU's pools (`allocate`, `Wpu.carve`); `caps`
+    are the region sizes, and the pool windows (CODE, STACK, ... MEM) point at the
+    region, so offset 0 is the context's first byte / slot."""
 
     # registers a snapshot saves and restores (order matters: STATE last)
     SNAP_REGS = ("CTRL", "ENTRY", "PC", "FP", "NLOC", "SP", "CSP", "RET_LO", "RET_HI",
-                 "FUEL_LO", "FUEL_HI", "CODE_LEN", "STACK_LIM", "CSTACK_LIM", "N_GLOBALS",
-                 "TABLE_LEN", "MEM", "CAP_LO", "CAP_HI", "SIG_LO", "SIG_HI", "STOP_LO",
-                 "STOP_HI", "TRAP", "TRAP_PC", "STATE")
+                 "FUEL_LO", "FUEL_HI", "MEM", "SIG_LO", "SIG_HI", "STOP_LO", "STOP_HI",
+                 "TRAP", "TRAP_PC", "STATE")
 
-    def __init__(self, t: Transport, clock_hz: float = 100e6):
-        self.t = t
-        self.clock_hz = clock_hz
-        self.mem_high = 0           # highest linear-memory byte ever made accessible
+    def __init__(self, wpu: Wpu, index: int):
+        self.wpu, self.t, self.index = wpu, wpu.t, index
+        self.clock_hz = wpu.clock_hz
+        self.rbase = REG | CTX_REGS | index << 8
+        self.allocated = False
+        self.bases: dict[str, int] = {}
+        self.caps = {k: 0 for k in CAPS}
+        self.CODE, self.STACK, self.CSTACK = CODE, STACK, CSTACK
+        self.GLOBALS, self.TABLE, self.MEM = GLOBALS, TABLE, MEM
         self.mem_max_pages = 0
+        self.gen = 0
+        self.debug = True
         self.imports: dict = {}
         self.result_types: dict = {}
         self.log: list[HostEvent] = []      # every host-call response, in order
         self.replay_log: dict[int, HostEvent] | None = None   # answers when re-executing
-        self.caps = {k: self.reg(k) for k in CAPS}
+
+    # ------------------------------------------------------------ regions
+    def allocate(self, sizes: dict) -> None:
+        """Give this context a region of each pool (sizes keyed like CAPS)."""
+        self.release()
+        got = {}
+        for k in CAPS:
+            b = self.wpu.pools[k].alloc(sizes.get(k, 0))
+            if b is None:
+                for kk, bb in got.items():
+                    self.wpu.pools[kk].free(bb)
+                raise MemoryError(f"context {self.index}: no room for {sizes[k]} in {k}")
+            got[k] = b
+        self.bases, self.caps, self.allocated = got, {k: sizes.get(k, 0) for k in CAPS}, True
+        if self.state == S_RUNNING:
+            self.set("CMD", CMD_HALT)
+            self.t.wait_stop(self.index, 1.0)
+        self.set("STATE", S_READY)
+        for k, (addr, unit, breg, _) in POOLS.items():
+            self.set(breg, got[k])              # also clears the region's limit
+            setattr(self, {CODE: "CODE", STACK: "STACK", CSTACK: "CSTACK", GLOBALS: "GLOBALS",
+                           TABLE: "TABLE", MEM: "MEM"}[addr], addr + unit * got[k])
+
+    def release(self) -> None:
+        """Clear the context and return its regions (memory zeroed first)."""
+        if not self.allocated:
+            return
+        if self.state == S_RUNNING:
+            self.set("CMD", CMD_HALT)
+            self.t.wait_stop(self.index, 1.0)
+        self.set("STATE", S_READY)
+        self.set("MEM", self.caps["MEM_MAX"])
+        self.fill_zero(0, self.caps["MEM_MAX"])
+        for k, (_, _, breg, _) in POOLS.items():
+            self.set(breg, self.bases[k])       # limits back to 0
+            self.wpu.pools[k].free(self.bases[k])
+        self.set64("CAP", 0)
+        self.set("DEBUG", 0)
+        self.allocated = False
+        self.caps = {k: 0 for k in CAPS}
 
     # ------------------------------------------------------------ register access
     def rd(self, addr: int) -> int:
@@ -179,10 +373,10 @@ class Device:
         self.t.write(addr, v & M32)
 
     def reg(self, name: str) -> int:
-        return self.t.read(REG | R[name])
+        return self.t.read(self.rbase | R[name])
 
     def set(self, name: str, v: int) -> None:
-        self.t.write(REG | R[name], v & M32)
+        self.t.write(self.rbase | R[name], v & M32)
 
     def reg64(self, name: str) -> int:
         return self.reg(name + "_LO") | self.reg(name + "_HI") << 32
@@ -209,13 +403,15 @@ class Device:
         self.t.write_block(base, words)
 
     def fill_zero(self, addr: int, n: int) -> None:
+        """Zero n bytes of this context's memory from addr (within MEM)."""
         if n > 0:
             self.set("FILL_ADDR", addr)
             self.set("FILL_LEN", n)
             self.set("CMD", CMD_FILL)
 
     def info(self) -> dict:
-        d = {k: self.reg(k) for k in ("ID", "VERSION", "BUILD")}
+        d = self.wpu.info()
+        d["CTX"] = self.index
         d.update(self.caps)
         return d
 
@@ -229,39 +425,49 @@ class Device:
 
     @property
     def cycles(self) -> int:
+        """Cycles this context has spent in the core."""
         lo = self.reg("CYC_LO")
         return lo | self.reg("CYC_HI") << 32       # may tear across a carry; good enough
 
     # ------------------------------------------------------------ loading
-    def load(self, ctx: Context, import_cap: int, imports: dict) -> None:
+    def load(self, ctx: Context, import_cap: int, imports: dict, debug: bool = True) -> None:
         """Load an instantiated model context's state (the manager's job)."""
         img = ctx.image
         code = bytes(img.code) + b"\0" * (-len(img.code) % 4)
+        need = {"CODE_MAX": len(code), "STACK_MAX": ctx.stack_slots,
+                "CSTACK_MAX": ctx.call_depth, "GLOBALS_MAX": len(ctx.globals),
+                "TABLE_MAX": len(ctx.table), "MEM_MAX": len(ctx.mem)}
+        if not self.allocated:
+            self.allocate(need)
+        for k, n in need.items():
+            if n > self.caps[k]:
+                raise MemoryError(f"context {self.index}: {k} needs {n}, region {self.caps[k]}")
         if self.state == S_RUNNING:
             self.set("CMD", CMD_HALT)
-            self.t.wait_stop(1.0)
+            self.t.wait_stop(self.index, 1.0)
         self.set("STATE", S_READY)
-        self.t.write_block(CODE, [int.from_bytes(code[i:i + 4], "little")
-                                  for i in range(0, len(code), 4)])
+        self.t.write_block(self.CODE, [int.from_bytes(code[i:i + 4], "little")
+                                       for i in range(0, len(code), 4)])
         self.set("CODE_LEN", len(img.code))
-        self.wr64_block(GLOBALS, [g & M64 for g in ctx.globals])
+        self.wr64_block(self.GLOBALS, [g & M64 for g in ctx.globals])
         self.set("N_GLOBALS", len(ctx.globals))
-        self.wr64_block(TABLE, [(pc & M32) | (tid & 0xFFFF) << 32 for pc, tid in ctx.table])
+        self.wr64_block(self.TABLE, [(pc & M32) | (tid & 0xFFFF) << 32 for pc, tid in ctx.table])
         self.set("TABLE_LEN", len(ctx.table))
         n = len(ctx.mem)
-        self.fill_zero(0, min(self.mem_high, n) if self.mem_high else n)
+        self.set("MEM", n)
+        self.fill_zero(0, n)                  # the region may hold an earlier tenant's data
         mem = bytes(ctx.mem)
         for i in range(0, n, 4):
             w = int.from_bytes(mem[i:i + 4], "little")
             if w:
-                self.wr(MEM + i, w)
-        self.set("MEM", n)
-        self.mem_high = max(self.mem_high, n)
-        self.mem_max_pages = ctx.mem_max_pages
+                self.wr(self.MEM + i, w)
+        self.mem_max_pages = min(ctx.mem_max_pages, self.caps["MEM_MAX"] // PAGE)
         self.set("STACK_LIM", ctx.stack_slots)
         self.set("CSTACK_LIM", ctx.call_depth)
         cap = import_cap & sum(1 << k for k in imports if k < 64)
         self.set64("CAP", cap)
+        self.set("DEBUG", int(debug))
+        self.debug = debug
         self.set64("RET", ctx.retired)
         self.imports = imports
         self.result_types = {im.wasm_index: img.types[im.type_id].results
@@ -272,7 +478,8 @@ class Device:
     # ------------------------------------------------------------ calls
     def prepare(self, entry: int, args, ptypes, fuel: int | None, ctrl: int = 0) -> None:
         """Set up an INVOKE: arguments in stack slots 0.., an empty frame, SIG = 0."""
-        self.wr64_block(STACK, [a & (M32 if t == I32 else M64) for a, t in zip(args, ptypes)])
+        self.wr64_block(self.STACK, [a & (M32 if t == I32 else M64)
+                                     for a, t in zip(args, ptypes)])
         self.set("SP", len(args))
         self.set("FP", 0)
         self.set("NLOC", 0)
@@ -283,30 +490,39 @@ class Device:
             self.set64("FUEL", fuel)
         self.set("ENTRY", entry)
 
+    def command(self, cmd: int) -> None:
+        if cmd == CMD_INVOKE:
+            self.set("CMD", CMD_INVOKE)
+            self.gen = self.reg("GEN")
+        else:
+            self.set("CMD", cmd | self.gen << 16)
+
     def run(self, cmd: int, budget: int, step_through: bool = False) -> int:
-        """Send INVOKE or RESUME; serve host calls until DONE, TRAPPED or HALTED.
-        `budget` is in cycles. Returns the state; raises HostAbort/ReplayEnd."""
-        timeout = max(2.0, 20 * budget / self.clock_hz)
-        self.set("CMD", cmd)
+        """Send INVOKE or RESUME; serve host calls until DONE, TRAPPED, HALTED or
+        PREEMPTED. `budget` is in cycles of this context. Returns the state;
+        raises HostAbort/ReplayEnd."""
+        # other contexts share the core: allow for them in the timeout
+        timeout = max(2.0, 20 * self.wpu.nctx * budget / self.clock_hz)
+        self.command(cmd)
         while True:
-            if not self.t.wait_stop(timeout):
+            if not self.t.wait_stop(self.index, timeout):
                 self.set("CMD", CMD_HALT)
-                self.t.wait_stop(1.0)
-                raise Mismatch(f"device still running after {budget} cycles "
+                self.t.wait_stop(self.index, 1.0)
+                raise Mismatch(f"context {self.index} still running after {budget} cycles "
                                f"(pc {self.reg('PC'):#x}, retired {self.retired})")
             st = self.state
             if st == S_HOSTCALL:
                 self._hostcall()
-                self.set("CMD", CMD_RESUME)
+                self.command(CMD_RESUME)
                 continue
             if st == S_HALTED and step_through:
-                self.set("CMD", CMD_RESUME)
+                self.command(CMD_RESUME)
                 continue
             return st
 
     def outcome(self, st: int, rtypes) -> Outcome:
         if st == S_DONE:
-            vals = self.rd64_block(STACK, len(rtypes))
+            vals = self.rd64_block(self.STACK, len(rtypes))
             return Outcome("ok", tuple(v & (M32 if t == I32 else M64)
                                        for v, t in zip(vals, rtypes)))
         if st == S_TRAPPED:
@@ -314,11 +530,13 @@ class Device:
                            retired=self.retired)
         if st == S_HALTED:
             return Outcome("halted", pc=self.reg("PC"))
+        if st == S_PREEMPTED:
+            return Outcome("preempted", pc=self.reg("PC"))
         raise Mismatch(f"unexpected device state {st}")
 
     def call(self, entry: int, args, ptypes, rtypes, fuel: int | None = None,
-             budget: int = 1 << 32, step: bool = False) -> Outcome:
-        self.prepare(entry, args, ptypes, fuel, CTRL_STEP if step else 0)
+             budget: int = 1 << 32, step: bool = False, ctrl: int = 0) -> Outcome:
+        self.prepare(entry, args, ptypes, fuel, ctrl | (CTRL_STEP if step else 0))
         try:
             st = self.run(CMD_INVOKE, budget, step_through=step)
         except (ReplayEnd, HostAbort):
@@ -330,18 +548,17 @@ class Device:
         ret = self.retired
         logged = self.replay_log.get(ret) if self.replay_log is not None else None
         if self.reg("HC_KIND") == 1:                             # memory.grow
-            delta = self.rd(STACK + 8 * sp)
+            delta = self.rd(self.STACK + 8 * sp)
             mem = self.reg("MEM")
             pages = mem // PAGE
             if pages + delta <= self.mem_max_pages:              # the manager's policy
                 new = mem + delta * PAGE
-                self.fill_zero(mem, min(new, self.mem_high) - mem)
                 self.set("MEM", new)
-                self.mem_high = max(self.mem_high, new)
+                self.fill_zero(mem, new - mem)
                 r = pages
             else:
                 r = M32
-            self.wr64(STACK, sp, r)
+            self.wr64(self.STACK, sp, r)
             if logged is None:
                 self.log.append(HostEvent(ret, 1, 0, (delta,), (r,)))
             elif (logged.kind, logged.args, logged.results) != (1, (delta,), (r,)):
@@ -350,12 +567,12 @@ class Device:
             return
         idx = self.reg("HC_IDX")
         nargs, nres = self.reg("HC_NARGS"), self.reg("HC_NRES")
-        args = tuple(self.rd64_block(STACK + 8 * sp, nargs))
+        args = tuple(self.rd64_block(self.STACK + 8 * sp, nargs))
         if logged is not None:                   # re-execution: answer from the log
             if (logged.kind, logged.index, logged.args) != (0, idx, args):
                 raise Mismatch(f"re-execution made host call {idx}{args} at {ret}, "
                                f"the log has {logged.index}{logged.args}")
-            self.wr64_block(STACK + 8 * sp, logged.results)
+            self.wr64_block(self.STACK + 8 * sp, logged.results)
             return
         if idx not in self.imports:
             raise Mismatch(f"device made host call {idx}, which the manager did not grant")
@@ -364,7 +581,7 @@ class Device:
                for v, t in zip(self.imports[idx](list(args)), rtypes)]
         if len(res) != nres:
             raise HostAbort(f"host function {idx} returned {len(res)} values, expected {nres}")
-        self.wr64_block(STACK + 8 * sp, res)
+        self.wr64_block(self.STACK + 8 * sp, res)
         self.log.append(HostEvent(ret, 0, idx, args, tuple(res)))
 
     # ------------------------------------------------------------ checkpoints
@@ -373,10 +590,10 @@ class Device:
         if st in (S_RUNNING, S_HOSTCALL):
             raise RuntimeError("snapshot needs a stopped context (READY/DONE/TRAPPED/HALTED)")
         regs = {k: self.reg(k) for k in self.SNAP_REGS}
-        mem = self.t.read_block(MEM, regs["MEM"] // 4)
-        return Snapshot(regs, self.rd64_block(STACK, regs["SP"]),
-                        self.rd64_block(CSTACK, regs["CSP"]),
-                        self.rd64_block(GLOBALS, regs["N_GLOBALS"]), mem,
+        mem = self.t.read_block(self.MEM, regs["MEM"] // 4)
+        return Snapshot(regs, self.rd64_block(self.STACK, regs["SP"]),
+                        self.rd64_block(self.CSTACK, regs["CSP"]),
+                        self.rd64_block(self.GLOBALS, self.reg("N_GLOBALS")), mem,
                         regs["RET_LO"] | regs["RET_HI"] << 32, len(self.log))
 
     def restore(self, s: Snapshot) -> None:
@@ -385,11 +602,10 @@ class Device:
         self.set("STATE", S_READY)
         for k in self.SNAP_REGS[:-3]:                # TRAP/TRAP_PC are read-only
             self.set(k, s.regs[k])
-        self.wr64_block(STACK, s.stack)
-        self.wr64_block(CSTACK, s.cstack)
-        self.wr64_block(GLOBALS, s.globals)
-        self.t.write_block(MEM, s.mem)
-        self.mem_high = max(self.mem_high, s.regs["MEM"])
+        self.wr64_block(self.STACK, s.stack)
+        self.wr64_block(self.CSTACK, s.cstack)
+        self.wr64_block(self.GLOBALS, s.globals)
+        self.t.write_block(self.MEM, s.mem)
         if s.state == S_HALTED:
             self.set("STATE", S_HALTED)
 
@@ -401,7 +617,7 @@ class Session:
     Every stop is an instruction boundary, numbered by RETIRED. Checkpoints are full
     snapshots. Going back restores the nearest earlier checkpoint and re-executes up
     to the target with STOP; host calls on the way are answered from the log, so the
-    re-execution is exact (record/replay, D-019/D-020)."""
+    re-execution is exact (record/replay, D-019/D-020). Needs the debug capability."""
 
     def __init__(self, dev: Device, entry: int, args, ptypes, fuel: int | None = None,
                  checkpoint_every: int = 1000, budget: int = 1 << 40):
@@ -435,7 +651,7 @@ class Session:
             raise RuntimeError("the call has finished")
         if stop is not None:
             d.set64("STOP", stop)
-        fuel = d.reg("CTRL") & CTRL_FUEL
+        fuel = d.reg("CTRL") & (CTRL_FUEL | CTRL_YIELD)
         d.set("CTRL", ctrl | fuel | (CTRL_STOP if stop is not None else 0))
         d.replay_log = {e.retired: e for e in d.log}
         self.state = d.run(CMD_RESUME, self.budget)
@@ -450,7 +666,7 @@ class Session:
         return st
 
     def cont(self) -> int:
-        """Run until the call returns, traps, or hits BRK."""
+        """Run until the call returns, traps, or hits BRK or a break/watchpoint."""
         return self._go(0)
 
     def goto(self, n: int) -> int:
@@ -496,6 +712,8 @@ def model_outcome(ctx: Context, fn) -> Outcome:
         return Outcome("trap", trap=int(t.code), pc=t.pc & M32, retired=t.retired)
     except Halted as h:
         return Outcome("halted", pc=h.args[0])
+    except Preempted as p:
+        return Outcome("preempted", pc=p.args[0])
     except (ReplayEnd, RuntimeError):            # the host gave up (as Device.call does)
         return Outcome("aborted")
 
@@ -512,11 +730,20 @@ class ReplayStats:
     def skip(self, why):
         self.skipped[why] = self.skipped.get(why, 0) + 1
 
+    def add(self, o: ReplayStats) -> None:
+        self.jobs += o.jobs
+        self.calls += o.calls
+        self.retired += o.retired
+        self.cycles += o.cycles
+        self.clamped += o.clamped
+        for k, v in o.skipped.items():
+            self.skipped[k] = self.skipped.get(k, 0) + v
+
 
 def board_limits(rec, img: Image, caps: dict):
-    """The recorded configuration, clamped to the device. None + reason if the image
-    itself does not fit (code, table, globals, initial memory)."""
-    if len(img.code) > caps["CODE_MAX"]:
+    """The recorded configuration, clamped to a context's regions. None + reason if
+    the image itself does not fit (code, table, globals, initial memory)."""
+    if -(-len(img.code) // 4) * 4 > caps["CODE_MAX"]:
         return None, "code too large for the device"
     if (img.table_size or 0) > caps["TABLE_MAX"]:
         return None, "table too large"
@@ -530,11 +757,45 @@ def board_limits(rec, img: Image, caps: dict):
     return lim, None
 
 
-def replay(dev: Device, rec, stats: ReplayStats, check_memory: bool = True) -> None:
+def parse_trace(line: str):
+    """Normalise one commit-log line (model or RTL) to comparable values."""
+    t = line.split()
+    if t[0].startswith("@"):                     # RTL: context number first
+        t = t[1:]
+    out = [int(t[0]), int(t[1], 16), t[2], int(t[3][3:])]
+    tos = t[4][4:]
+    out.append(None if tos == "-" else int(tos, 16))
+    if len(t) > 5:
+        addr, rest = t[5][2:].split("]/")
+        size, val = rest.split("=")
+        out += [int(addr, 16), int(size), int(val, 16)]
+    return tuple(out)
+
+
+def compare_traces(model_lines: list[str], rtl_lines: list[str], what: str):
+    for i, (m, r) in enumerate(zip(model_lines, rtl_lines)):
+        if parse_trace(m) != parse_trace(r):
+            ctx = "\n".join(f"    model {a}" for a in model_lines[max(0, i - 4):i])
+            raise Mismatch(f"{what}: commit log differs at line {i}:\n{ctx}\n"
+                           f"  model: {m}\n  rtl:   {r}")
+    if len(model_lines) != len(rtl_lines):
+        n = min(len(model_lines), len(rtl_lines))
+        extra = (model_lines if len(model_lines) > n else rtl_lines)[n:n + 3]
+        raise Mismatch(f"{what}: commit log lengths differ: model {len(model_lines)}, "
+                       f"rtl {len(rtl_lines)}; next: {extra}")
+
+
+def replay(dev: Device, rec, stats: ReplayStats, check_memory: bool = True,
+           step: bool = False, hosts=None, trace=None) -> None:
     """Run one recorded context on the model and the device, call by call.
 
-    The configuration is the recorded one clamped to the device's capacities, on both
-    sides. Raises Mismatch on the first difference."""
+    The configuration is the recorded one clamped to the context's regions, on both
+    sides. `hosts()` returns a fresh import dict (default: the recorded host log).
+    With `trace` (a function returning the device's new commit-log lines for this
+    context, simulation only) every commit-log line is compared as well. Raises
+    Mismatch on the first difference."""
+    if hosts is None:
+        hosts = lambda: replay_hosts(rec, rec.import_keys)  # noqa: E731
     img = Image.from_bytes(rec.image)
     lim, why = board_limits(rec, img, dev.caps)
     if lim is None:
@@ -543,10 +804,11 @@ def replay(dev: Device, rec, stats: ReplayStats, check_memory: bool = True) -> N
     stack_slots, call_depth, max_pages = lim
     start = img.start
     img0 = dataclasses.replace(img, start=None)
+    lines: list[str] = []
     try:
-        ctx = Context(img0, imports=replay_hosts(rec, rec.import_keys),
-                      import_cap=rec.import_cap, stack_slots=stack_slots,
-                      call_depth=call_depth, max_pages=max_pages, sign=True)
+        ctx = Context(img0, imports=hosts(), import_cap=rec.import_cap,
+                      stack_slots=stack_slots, call_depth=call_depth, max_pages=max_pages,
+                      sign=True, trace=lines.append if trace else None)
     except (TrapError, ValueError):
         stats.skip("instantiation fails in the manager")
         return
@@ -554,7 +816,9 @@ def replay(dev: Device, rec, stats: ReplayStats, check_memory: bool = True) -> N
     if start is not None and (not calls or calls[0].wasm_index != start):
         stats.skip("start call missing from record")
         return
-    dev.load(ctx, rec.import_cap, replay_hosts(rec, rec.import_keys))
+    dev.load(ctx, rec.import_cap, hosts())
+    if trace:
+        trace()                                         # discard anything pending
     stats.jobs += 1
     stats.clamped += lim != (rec.stack_slots, rec.call_depth, rec.max_pages)
     for n, c in enumerate(calls):
@@ -563,15 +827,18 @@ def replay(dev: Device, rec, stats: ReplayStats, check_memory: bool = True) -> N
         ft = img.types[f.type_id]
         if len(c.args) != len(ft.params):
             continue                                    # the model rejected it (ValueError)
-        what = f"{rec.name} call {n} func {c.wasm_index}{tuple(c.args)}"
+        what = f"{rec.name} call {n} func {c.wasm_index}{tuple(c.args)} (ctx {dev.index})"
         before = ctx.retired
+        lines.clear()
         ctx.fuel = c.fuel
         ctx.signature = 0
         mo = model_outcome(ctx, lambda: ctx.call_index(c.wasm_index, c.args))
         budget = 400 * (ctx.retired - before + 10) + 4 * stack_slots
         cyc0 = dev.cycles
-        ro = dev.call(entry, c.args, ft.params, ft.results, c.fuel, budget)
+        ro = dev.call(entry, c.args, ft.params, ft.results, c.fuel, budget, step=step)
         stats.cycles += dev.cycles - cyc0
+        if trace:
+            compare_traces(lines, trace(), what)
         if str(mo) != str(ro):
             raise Mismatch(f"{what}: model {mo}, device {ro}")
         stats.calls += 1
@@ -586,7 +853,8 @@ def replay(dev: Device, rec, stats: ReplayStats, check_memory: bool = True) -> N
             raise Mismatch(f"{what}: retired model {ctx.retired}, device {dev.retired}")
         if dev.reg("MEM") != len(ctx.mem):
             raise Mismatch(f"{what}: memory size model {len(ctx.mem)}, device {dev.reg('MEM')}")
-        for i, (g, rg) in enumerate(zip(ctx.globals, dev.rd64_block(GLOBALS, len(ctx.globals)))):
+        for i, (g, rg) in enumerate(zip(ctx.globals,
+                                        dev.rd64_block(dev.GLOBALS, len(ctx.globals)))):
             if rg != g & M64:
                 raise Mismatch(f"{what}: global {i} model {g:#x}, device {rg:#x}")
         if mo.kind == "halted":
@@ -597,7 +865,7 @@ def replay(dev: Device, rec, stats: ReplayStats, check_memory: bool = True) -> N
 
 def compare_memory(dev: Device, ctx: Context, what: str) -> None:
     mem = bytes(ctx.mem)
-    words = dev.t.read_block(MEM, len(mem) // 4)
+    words = dev.t.read_block(dev.MEM, len(mem) // 4)
     for i, w in enumerate(words):
         m = int.from_bytes(mem[4 * i:4 * i + 4], "little")
         if w != m:
@@ -606,31 +874,40 @@ def compare_memory(dev: Device, ctx: Context, what: str) -> None:
 
 # ------------------------------------------------------------------------ convenience
 class Program:
-    """A Wasm module instantiated on the device (for scripts and notebooks).
+    """A Wasm module instantiated in a hardware context (for scripts and notebooks).
 
     `imports` maps "module.name" (or the import's function index) to a Python
-    function taking a list of ints and returning a list of ints. The manager
-    instantiates (data, element segments, globals) with the model's code, loads the
-    result, and runs the start function on the device."""
+    function taking a list of ints and returning a list of ints. Only the imports
+    given here are granted (the capability bitmap); calling any other traps
+    IMPORT_DENIED in hardware. The manager instantiates (data, element segments,
+    globals) with the model's code, allocates the context's regions to fit, loads
+    the result, and runs the start function on the device."""
 
-    def __init__(self, dev: Device, module, imports: dict | None = None,
-                 stack_slots: int | None = None, call_depth: int | None = None,
-                 max_pages: int | None = None):
+    def __init__(self, wpu: Wpu, module, imports: dict | None = None,
+                 stack_slots: int = 2048, call_depth: int = 128, max_pages: int = 1,
+                 ctx: int | None = None, debug: bool = True, name: str = ""):
         if isinstance(module, (bytes, bytearray)):
             from .convert import convert
             module = convert(bytes(module))
         img: Image = module
+        self.name = name
         by_name = {f"{im.module}.{im.name}": im.wasm_index for im in img.imports}
         self.host = {by_name.get(k, k): f for k, f in (imports or {}).items()}
-        caps = dev.caps
-        ctx = Context(dataclasses.replace(img, start=None), imports=self.host,
-                      stack_slots=min(stack_slots or caps["STACK_MAX"], caps["STACK_MAX"]),
-                      call_depth=min(call_depth or caps["CSTACK_MAX"], caps["CSTACK_MAX"]),
-                      max_pages=min(max_pages or 65536, caps["MEM_MAX"] // PAGE))
-        self.dev, self.image = dev, img
-        dev.load(ctx, ctx.import_cap, self.host)
+        dev = wpu.contexts[ctx] if ctx is not None else wpu.free_context()
+        pages = max(max_pages, img.memory[0] if img.memory else 0) if img.memory else 0
+        dev.allocate({"CODE_MAX": -(-len(img.code) // 4) * 4, "STACK_MAX": stack_slots,
+                      "CSTACK_MAX": call_depth, "GLOBALS_MAX": len(img.globals),
+                      "TABLE_MAX": img.table_size or 0, "MEM_MAX": pages * PAGE})
+        mctx = Context(dataclasses.replace(img, start=None), imports=self.host,
+                       stack_slots=stack_slots, call_depth=call_depth, max_pages=pages)
+        self.dev, self.wpu, self.image = dev, wpu, img
+        dev.load(mctx, mctx.import_cap, self.host, debug=debug)
         if img.start is not None:
             self.call_index(img.start, [])
+
+    def close(self) -> None:
+        """Free the context: memory zeroed, regions returned."""
+        self.dev.release()
 
     def _func(self, name_or_index):
         idx = (self.image.export(name_or_index).index if isinstance(name_or_index, str)
@@ -639,9 +916,33 @@ class Program:
         entry = f.stub_pc if isinstance(f, Import) else f.entry_pc
         return entry, self.image.types[f.type_id]
 
-    def call_index(self, idx, args, fuel: int | None = None) -> Outcome:
+    def call_index(self, idx, args, fuel: int | None = None, ctrl: int = 0) -> Outcome:
         entry, ft = self._func(idx)
-        return self.dev.call(entry, list(args), ft.params, ft.results, fuel)
+        return self.dev.call(entry, list(args), ft.params, ft.results, fuel, ctrl=ctrl)
+
+    def start(self, name: str, *args, fuel: int | None = None, ctrl: int = 0) -> None:
+        """Start a call without waiting (see `wait`); for running several at once."""
+        entry, ft = self._func(name)
+        self._rtypes = ft.results
+        self.dev.prepare(entry, list(args), ft.params, fuel, ctrl)
+        self.dev.command(CMD_INVOKE)
+
+    def wait(self, budget: int = 1 << 40) -> Outcome:
+        """Serve host calls until the call started with `start` stops."""
+        st = self._wait(budget)
+        return self.dev.outcome(st, self._rtypes)
+
+    def _wait(self, budget: int) -> int:
+        d = self.dev
+        timeout = max(2.0, 20 * d.wpu.nctx * budget / d.clock_hz)
+        while True:
+            if not d.t.wait_stop(d.index, timeout):
+                raise Mismatch(f"context {d.index} still running")
+            st = d.state
+            if st != S_HOSTCALL:
+                return st
+            d._hostcall()
+            d.command(CMD_RESUME)
 
     def invoke(self, name: str, *args, fuel: int | None = None) -> list[int]:
         """Call an export; returns its results or raises TrapError."""
@@ -660,6 +961,13 @@ class Program:
 
     def memory_read(self, addr: int, n: int) -> bytes:
         a0 = addr & ~3
-        words = self.dev.t.read_block(MEM + a0, (addr + n - a0 + 3) // 4)
+        words = self.dev.t.read_block(self.dev.MEM + a0, (addr + n - a0 + 3) // 4)
         raw = b"".join(w.to_bytes(4, "little") for w in words)
         return raw[addr - a0:addr - a0 + n]
+
+    def memory_write(self, addr: int, data: bytes) -> None:
+        """Write bytes into the program's linear memory (word-aligned addr)."""
+        assert addr % 4 == 0
+        data = bytes(data) + b"\0" * (-len(data) % 4)
+        self.dev.t.write_block(self.dev.MEM + addr, [int.from_bytes(data[i:i + 4], "little")
+                                                     for i in range(0, len(data), 4)])

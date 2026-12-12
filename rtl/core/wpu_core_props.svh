@@ -1,0 +1,109 @@
+// Formal properties of wpu_core (M4), included under `ifdef FORMAL (formal/wpu_core.sby).
+// The RAMs are replaced by formal/wpu_ram2_any.sv (any contents); the host port is
+// unconstrained (any sequence of reads and writes). Proved by k-induction, i.e. for
+// every reachable state, not only within a bounded number of cycles.
+//
+//  P1 memory isolation: every access the core makes to a RAM is inside the active
+//     context's region [base, base + limit) of that pool.
+//  P2 the active descriptor is sane: base + limit within the pool, for every pool.
+//  P3 the guest cannot change its own descriptor: while a context is in the core, the
+//     active descriptor and the context number never change.
+//  P4 descriptor protection: a context's descriptor in the bank changes only by a host
+//     write to that context, and only while the context is neither RUNNING nor in the
+//     core.
+//  P5 context separation: a context's architectural state and state code change only
+//     by the host (writes, commands) or while that context itself is in the core.
+
+    logic f_past = 1'b0;
+    always_ff @(posedge clk) f_past <= 1'b1;
+    always_comb if (!f_past) assume (!rst_n);              // start in reset
+
+    // ---- invariants the proofs rely on ----------------------------------------------
+    always_comb if (rst_n) begin
+        inv_cur: assert (32'(cur) < NCTX);
+        inv_idle: assert (loaded == (us != U_IDLE));     // the FSM runs only with a context
+        inv_host: assert (hs != 2'd3);
+    end
+
+    // ---- P1 + P2 -----------------------------------------------------------------
+    always_comb if (rst_n) begin
+        if (code_a_en) begin
+            p1_code: assert (34'(code_phys) >= 34'(d.code_base) &&
+                             34'(code_phys) < 34'(d.code_base) + 34'(d.code_len));
+        end
+        if (stk_a_en) begin
+            p1_stack: assert (34'(stk_phys) >= 34'(d.stack_base) &&
+                              34'(stk_phys) < 34'(d.stack_base) + 34'(d.stack_limit));
+        end
+        if (cs_a_en) begin
+            p1_cstack: assert (34'(cs_phys) >= 34'(d.cstack_base) &&
+                               34'(cs_phys) < 34'(d.cstack_base) + 34'(d.cstack_limit));
+        end
+        if (gl_a_en) begin
+            p1_globals: assert (34'(gl_phys) >= 34'(d.globals_base) &&
+                                34'(gl_phys) < 34'(d.globals_base) + 34'(d.n_globals));
+        end
+        if (tb_a_en) begin
+            p1_table: assert (34'(tb_phys) >= 34'(d.table_base) &&
+                              34'(tb_phys) < 34'(d.table_base) + 34'(d.table_len));
+        end
+        if (mm_a_en) begin
+            p1_mem: assert (34'(mm_phys) >= 34'(d.mem_base) &&
+                            34'(mm_phys) < 34'(d.mem_base) + 34'(d.mem_bytes));
+        end
+        // the core touches the RAMs only with a context loaded
+        p1_loaded: assert (loaded || !(code_a_en || stk_a_en || cs_a_en || gl_a_en ||
+                                       tb_a_en || mm_a_en));
+        if (loaded) begin
+            p2_code:    assert (34'(d.code_base) + 34'(d.code_len) <= 34'(1) << CODE_AW);
+            p2_stack:   assert (34'(d.stack_base) + 34'(d.stack_limit) <= 34'(1) << STACK_AW);
+            p2_cstack:  assert (34'(d.cstack_base) + 34'(d.cstack_limit) <= 34'(1) << CSTACK_AW);
+            p2_globals: assert (34'(d.globals_base) + 34'(d.n_globals) <= 34'(1) << GLOBALS_AW);
+            p2_table:   assert (34'(d.table_base) + 34'(d.table_len) <= 34'(1) << TABLE_AW);
+            p2_mem:     assert (34'(d.mem_base) + 34'(d.mem_bytes) <= 34'(1) << MEM_AW);
+        end
+    end
+
+    // ---- P3 ------------------------------------------------------------------------
+    // a context leaves the core only through U_SWITCH; while it stays, its descriptor
+    // and number are constant
+    always_ff @(posedge clk) if (f_past && rst_n && $past(rst_n)) begin
+        if ($past(loaded) && $past(us) != U_SWITCH) begin
+            p3_stays:      assert (loaded);
+            p3_cur:        assert (cur == $past(cur));
+            p3_descriptor: assert (d == $past(d));
+        end
+    end
+
+    // ---- P4 + P5 -------------------------------------------------------------------
+    for (genvar c = 0; c < NCTX; c++) begin : g_ctx
+        wire host_here = h_new && h_isctx && h_ctx_ok && hctx == CW'(c);
+        always_ff @(posedge clk) if (f_past && rst_n && $past(rst_n)) begin
+            if (dbank[c] != $past(dbank[c])) begin
+                p4_desc_by_host: assert ($past(host_here && h_we) &&
+                                         $past(st_b[c]) != S_RUNNING &&
+                                         !($past(loaded) && $past(cur) == CW'(c)));
+            end
+            if (abank[c] != $past(abank[c])) begin
+                p5_arch: assert ($past(host_here && h_we) ||
+                                 ($past(loaded) && $past(cur) == CW'(c)));
+            end
+            if (st_b[c] != $past(st_b[c])) begin
+                p5_state: assert ($past(host_here && h_we) ||
+                                  ($past(loaded) && $past(cur) == CW'(c)));
+            end
+            // a context running in the core is never written by the host
+            if ($past(loaded) && $past(cur) == CW'(c) && $past(us) != U_SWITCH &&
+                abank[c] != $past(abank[c])) begin
+                p5_no_host_write_while_in_core: assert (0);
+            end
+        end
+    end
+
+    // ---- reachability (cover task): the proofs are not vacuous ----------------------
+    always_ff @(posedge clk) if (rst_n) begin
+        c_store:  cover (mm_a_en && ma_we != 0);                    // a guest store
+        c_switch: cover (us == U_SWITCH && loaded && nxt_v && nxt != cur &&
+                         st_b[cur] == S_RUNNING);                   // preemption by quantum
+        c_two:    cover (st_b[0] == S_RUNNING && st_b[1] == S_RUNNING && loaded);
+    end
