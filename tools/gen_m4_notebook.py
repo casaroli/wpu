@@ -43,7 +43,7 @@ The scenario is `wpu/tenants.py`, the same one the simulation test and the board
 run. Tenant *i* is in context *i*, with a one-page (64 KiB) memory region. Each tenant
 is granted only the imports listed for it."""),
     ("code", """for i, t in enumerate(tenants.TENANTS):
-    print(f"ctx {i}  {t.name:<14} {t.export}{t.args!s:<10} grants {list(t.grant)!s:<14} "
+    print(f"ctx {i}  {t.name:<14} {t.export + str(t.args):<16} grants {list(t.grant)!s:<14} "
           f"{'must trap ' + t.expect if t.expect else ''}")
     print(f"       {t.what}")"""),
     ("code", """modules = {t.name: prog(f"{t.name}.O2" if t.name in ("fib", "crc32") else t.name)

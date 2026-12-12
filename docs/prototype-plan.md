@@ -232,7 +232,7 @@ isolation and density story holds up. Every Zynq-family board reuses
 | **M1** | Converter + reference model | **Done 2026-12-11** (`isa.md`; results in §5). Bit layouts and opcode map defined (D-013). Python converter parses, validates (cross-checked with `wasm-tools`) and emits images (full forms; PC → Wasm-offset map). The reference model executes images, emits the **commit log**, and matches **Wasmtime** (results + trap kinds) on the corpus and the selected spec tests |
 | **M2** | Core v0 in simulation | **Done 2026-12-11** (`core.md`; results in §5; context banking moved to M4, D-036). Single context (state banked for N), multi-cycle core; full-form decode; integer profile, calls, BRAM memory; all hardware safety checks and traps (D-009); halt/step/inspect; passes the M1 tests in Verilator + cocotb via `SimTransport`, with **lockstep commit-log comparison** against the model; random-image fuzzing shows no escapes |
 | **M3** | Core v0 on the board | **Done 2026-12-11** (`core.md` §6; status below). Runs on Ultra96 at ≥100 MHz from Jupyter; LUT/BRAM/Fmax recorded; same tests pass on hardware; basic checkpoint + host-call log + **reverse step** from Python |
-| **M4** | **Isolation + multi-tenancy (the demo)** | N=4–8 contexts, round-robin; descriptors, fuel/preemption, capability-checked host calls, typed `call_indirect`; hardware breakpoints/watchpoints + debug capability; isolation test suite (each `evil_*` traps, neighbours bit-exact); **SymbiYosys proofs** of the memory-bounds and descriptor-protection properties; **demo notebook** |
+| **M4** | **Isolation + multi-tenancy (the demo)** | **Done 2026-12-12** (`core.md`; status in §5). N=4–8 contexts, round-robin; descriptors, fuel/preemption, capability-checked host calls, typed `call_indirect`; hardware breakpoints/watchpoints + debug capability; isolation test suite (each `evil_*` traps, neighbours bit-exact); **SymbiYosys proofs** of the memory-bounds and descriptor-protection properties; **demo notebook** |
 | **M5** | Performance + DDR | Linear memory in DDR over AXI HP (+ per-core cache, dirty-page bits, XMPU/SMMU fence); compact encodings + expander; top-of-stack caching, pipelining; measured instruction fusion; benchmarks against Wasm3, WAMR and Wasmtime on the A53 (compute-only *and* end-to-end); GDB-remote stub, source-level and reverse debugging |
 | **M6** | Port to board #2 | New shell; same tests pass; scaled-up contexts/cores and measurements |
 
@@ -250,6 +250,52 @@ with `wasm-tools json-from-wast`; wabt's `wast2json` could not parse 29 of them,
 including `call_indirect.wast`); and on about 6,000 random
 integer-only modules from `wasm-tools smith` (all agree). Fuzzing found two converter bugs the
 hand-written tests had missed; both are fixed and have regression tests.
+
+**M4 status (2026-12-12):** eight hardware contexts on one core, on the Ultra96-v2
+(`core.md`; decisions D-043 to D-051):
+- **Resources** (xczu3eg, Vivado 2025.1): **16,131 LUTs (23 %), 11,015 flip-flops,
+  188 of 216 BRAM36, 10 DSPs**; **timing met at 100 MHz, WNS +2.22 ns**. Against
+  M3: +8.5 k LUTs and +8.8 k flip-flops for the eight state and descriptor banks,
+  the scheduler, the fence and the debug units; the pools are unchanged.
+- **Isolation demo on the board** (`wpu.tenants`, `notebooks/wpu_m4.ipynb`): three
+  well-behaved and five hostile tenants run **at once** (0.84 M cycles, 1,743 context
+  switches). Each hostile one is stopped by its own check (OOB_MEMORY when it walks
+  off its page towards a neighbour's, fuel → PREEMPTED → topped up twice → stopped by
+  the manager, IMPORT_DENIED, INDIRECT_TYPE, CALL_DEPTH); only granted imports reach
+  the host; **every tenant's outcome, commit signature and linear memory equal that
+  module run alone on the model**; the address fence never had to block an access.
+- **Same tests on hardware:** the M1 corpus on 2 contexts side by side (manager
+  threads): **1,310 contexts, 57,203 calls, 11,670,559 instructions, 0 differences**
+  (outcomes, signatures, globals, all of memory); known-answer programs; the reverse
+  debugging session (218 instructions, forward, backward, 8 jumps).
+- **Scheduling cost:** 8 × `fib_rec(27)` at once take 10.205–10.252 cycles per
+  instruction against 10.193 for one alone (**0.6 %**, QUANTUM 16): one switch cycle
+  per quantum. A tenant can be paused (HALT) and resumed while the others run.
+- **Debug capability:** a hardware breakpoint for one context stops only that
+  context; a tenant without the capability cannot be stepped or stopped, and its
+  `BRK` traps ILLEGAL_OP (simulation and board).
+- **Simulation** (Verilator, NCTX = 8, eight manager threads in lockstep, each
+  context's commit log against its own model): the whole corpus (1,316 contexts,
+  57,297 calls, 11,993,862 instructions, 238,806 context switches), 1,000 hostile
+  random images, single step (51,340 calls), halt/inspect, isolation, debug units,
+  scheduling; the shell tests run the board manager through AXI.
+- **Formal** (`make formal`, D-049): unbounded proofs (k-induction) that every core
+  access stays in the running context's region, descriptors fit their pools and are
+  written only by the host while their context is stopped, a context's state changes
+  only by the host or itself, and the fill engine never writes a running context;
+  covers show the proof is not vacuous.
+- **Bugs found on the way:** the 8-lane lockstep found linear-memory windows of the
+  upper contexts aliasing (host map v4, D-051) and a tenant's own background FILL
+  overwriting its first stores (INVOKE/RESUME now wait for fills); the new formal
+  property found fills of unaligned garbage lengths running past the region; and the
+  board found **FILL dead in hardware although every simulation passed**: Vivado
+  2025.1 mis-synthesized a member select on a function result
+  (`sanitize(hd).mem_bytes`). Fixed with a named signal; the core no longer uses that
+  construct.
+- **Speed for reference** (v0, no optimization yet; M5): about 10 cycles per
+  instruction, ~9.8 M Wasm instructions/s per WPU at 100 MHz. On `fib_rec(27)`,
+  Wasmtime 51 (JIT) on one A53 takes 9.3 ms, the WPU 818 ms; the Python model
+  manages 38 k instructions/s.
 
 **M3 status (2026-12-11):** core v0 runs on the Ultra96-v2 behind an AXI4-Lite shell
 (`make wpu`, `make board-test`, `make board-notebook`):
@@ -309,9 +355,10 @@ simulation runs at about 0.3 M cycles/s; v0 averages about 11 cycles per instruc
   images; nothing may escape the context's regions.
 - **Record/replay:** replaying a recorded run must give identical traces on the
   model, in simulation and on the board.
-- **Formal (M4):** SymbiYosys properties for "no access outside
-  `[mem_base, mem_base+mem_bytes)`", "guest cannot write the descriptor table",
-  and "fetch never leaves `[code_base, code_base+code_len)`".
+- **Formal (M4, done):** SymbiYosys proofs that no core access leaves the running
+  context's regions (memory, code fetch, stacks, globals, table), that guests cannot
+  write descriptors, and that the fill engine never touches a running context
+  (`formal/`, `core.md` §5).
 
 ## 6. Decisions and open items
 All decisions are logged in **`decisions.md`**. Still open:

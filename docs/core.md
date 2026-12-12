@@ -274,6 +274,11 @@ cocotb's `bridge`/`resume`, so the board driver is tested before it reaches hard
 
 Results: see `prototype-plan.md` §5.
 
+**RTL rule (found in M4):** no member select on a function's result
+(`f(x).field`). Vivado 2025.1 synthesized `sanitize(hd).mem_bytes` wrongly: FILL never
+started on the board while Verilator, the shell simulation and the formal proof all
+passed. Assign the function's result to a signal first.
+
 ## 7. Known limits
 
 - Speed: about 11 cycles per instruction; one pop or push per cycle pair; byte-serial memory (M5).

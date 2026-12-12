@@ -58,8 +58,12 @@ cores run Linux/PYNQ as the trusted host and loader. The WPU cores live in the P
       M1 corpus (12 M instructions) matches the model on hardware, checked per instruction
       through a commit signature; reverse stepping from Python and Jupyter
       (`make wpu`, `make board-test`, `make board-notebook`)
-- [ ] Protected memory descriptors, fuel, traps, host-call mailbox
-- [ ] Multiple hardware contexts (barrel scheduling), isolation tests
+- [x] M4: eight hardware contexts on the Ultra96 at 100 MHz (WNS +2.22 ns; 16.1 k LUTs,
+      188 BRAM36): eight tenants at once, the five hostile ones each stopped by its own
+      check, every tenant bit-exact with its module alone on the model; 12 M corpus
+      instructions on parallel contexts with 0 differences; per-tenant breakpoints and
+      debug capability; SymbiYosys proofs of memory isolation and descriptor protection
+      (`make formal`); demo notebook `notebooks/wpu_m4.ipynb`
 - [ ] Benchmarks vs Wasm3 / WAMR / Wasmtime on the Ultra96's own A53 cores
 
 ## Toolchain
