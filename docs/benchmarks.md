@@ -44,7 +44,39 @@ The demo programs in `tests/programs` (C, `clang --target=wasm32 -mcpu=mvp`, one
 
 Every runtime must return the same result as the native build, or the run fails.
 
-## Results (2026-12-12, BUILD 0a3d1400, WPU 100 MHz, A53 1200 MHz)
+## Results after fewer cycles per instruction (2026-12-12, BUILD 092b71a0)
+
+Same board, clock and runtimes; the core has the M5 step 3 changes (D-054: decode
+overlaps execute, one-word loads and stores from X, cheaper calls and returns).
+Raw data: `build/ultra96v2/wpu/bench-results.json`, log `build/bench-run.log`. All 10
+benchmarks: every runtime returns the same result.
+
+**Compute only, -O2** (×: how many times faster than the WPU; below 1, the WPU is
+faster):
+
+| Benchmark | WPU cycles/instr | WPU | Wasmtime | WAMR classic | WAMR fast | Wasm3 | native |
+|---|---|---|---|---|---|---|---|
+| fib_rec(25) | 1.228 | 37.6 ms | 3.53 ms (11×) | 53.7 ms (0.70×) | 31.8 ms (1.2×) | 25.8 ms (1.5×) | 1.38 ms (27×) |
+| crc32 4 KiB | 1.237 | 0.96 ms | 0.39 ms (2.5×) | 1.24 ms (0.78×) | 0.44 ms (2.2×) | 0.40 ms (2.4×) | 0.03 ms (31×) |
+| sha256 4 KiB | 1.110 | 6.11 ms | 0.51 ms (12×) | 7.07 ms (0.87×) | 2.96 ms (2.1×) | 3.07 ms (2.0×) | 0.11 ms (58×) |
+| sort 2048 | 1.233 | 9.15 ms | 0.76 ms (12×) | 10.4 ms (0.88×) | 3.77 ms (2.4×) | 4.05 ms (2.3×) | 0.23 ms (40×) |
+
+**-O0:**
+
+| Benchmark | WPU cycles/instr | WPU | Wasmtime | WAMR classic | WAMR fast | Wasm3 | native |
+|---|---|---|---|---|---|---|---|
+| fib_rec(25) | 1.455 | 116.5 ms | 8.40 ms (14×) | 160.7 ms (0.73×) | 70.6 ms (1.7×) | 61.0 ms (1.9×) | 1.38 ms (84×) |
+| crc32 4 KiB | 1.371 | 3.48 ms | 0.42 ms (8.3×) | 3.95 ms (0.88×) | 1.21 ms (2.9×) | 1.20 ms (2.9×) | 0.03 ms (110×) |
+| sha256 4 KiB | 1.425 | 22.8 ms | 0.71 ms (32×) | 22.0 ms (1.0×) | 8.97 ms (2.5×) | 9.77 ms (2.3×) | 0.11 ms (210×) |
+| sort 2048 | 1.640 | 23.7 ms | 1.27 ms (19×) | 22.7 ms (1.0×) | 9.96 ms (2.4×) | 10.2 ms (2.3×) | 0.23 ms (100×) |
+
+(fib_iter is a few µs everywhere: 4.5 µs on the WPU at -O2.) At 100 MHz the WPU is
+now **faster than WAMR classic** at -O2 (1.1–1.4×) and level at -O0, within
+**1.2–2.4× of Wasm3 and WAMR fast**, and 11–12× behind Wasmtime on the -O2 programs.
+It needs **1.1–1.25 cycles per instruction** at -O2, against 6–21 for the
+interpreters at their clock.
+
+## Results before step 3 (2026-12-12, BUILD 0a3d1400, WPU 100 MHz, A53 1200 MHz)
 
 Raw data: `build/ultra96v2/wpu/bench-results.json`, log `build/board-bench.log`.
 All 10 benchmarks: every runtime returns the same result.
@@ -85,8 +117,10 @@ from Python costs the WPU ~0.17 ms ("wpu (host)").
      and ALU → stack-write paths).
   2. **Cores**: contexts in parallel, not interleaved (D-005). Isolation already
      holds per pool region, so N cores give up to N× throughput for N tenants.
-  3. **CPI**: overlapping D and X (1 cycle per simple instruction), fusion of
-     the common pairs (`local.get` + `i32.const` + `i32.add` …), cheaper calls.
+  3. **CPI** (done first, D-053): overlapping D and X, one-word
+     memory from X and cheaper calls took 2.1–2.6 to 1.1–1.25 cycles per
+     instruction at -O2 (above). What is left: loads and stores (3 cycles), taken
+     branches (2), 64-bit memory (two words), fusion.
   4. **Host path**: the manager in Python is ~45 ms of setup per module. A C
      manager and a converter that runs once per module (cache the image) would bring
      end-to-end close to the core's time.

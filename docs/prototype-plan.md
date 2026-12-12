@@ -294,6 +294,12 @@ hand-written tests had missed; both are fixed and have regression tests.
   overall (from 2.66), 1.08–1.25 on the -O2 programs; lockstep corpus,
   random images, formal proof and cover pass; **mutation check 45/45** (a new
   directed test, `hazards`, catches the three pairs random images missed).
+  **Board** (BUILD 092b71a0; Vivado: **WNS +0.106 ns at 100 MHz**, 19,557 LUTs, 11,290
+  flip-flops, 188 BRAM36): board test PASS, corpus at **1.59 cycles per instruction**
+  (2.81 before), `fib_rec(25)` -O2 1.23 (80.9 M instructions/s). Benchmarks: the WPU is
+  now faster than WAMR classic at -O2 and within 1.2–2.4× of Wasm3 and WAMR fast
+  (`benchmarks.md`). The timing margin is nearly gone: the critical path is the
+  stack read → ALU → stack write enable (20 levels), the job of step 5.
 
 **M4 status (2026-12-12):** eight hardware contexts on one core, on the Ultra96-v2
 (`core.md`; decisions D-043 to D-051):
