@@ -254,11 +254,16 @@ switching, sharing the pools and the host port under load:
 7. **Scheduling**: quantum, switch counts, PREEMPTED and HALT on running contexts.
    **Perf** (not in the default run's pass criteria): cycles per instruction of the
    demo programs, written to `build/sim/core/perf.json`.
-8. **Mutation check** (`make mutate`, `tools/mutate_core.py`): each of 32 safety
+8. **Mutation check** (`make mutate`, `tools/mutate_core.py`): each of 33 safety
    checks is removed in turn and must be caught by the check named for it: the
-   random-image test (18 instruction checks, overflow in both paths, and 3 fast-path
-   guards: fetch-ahead and operand-read bounds, tos reload), the formal proof (fence, clamping,
-   host gating, fills) or the debug-unit test (generation, debug capability, breakpoint after a fetch-ahead).
+   random-image test (instruction checks, the fast-path overflow, and the fast-path
+   guards: fetch-ahead and operand-read bounds, tos reload), the formal proof (the
+   fences, clamping, host gating, fills), the debug-unit test (generation, debug
+   capability, breakpoint after a fetch-ahead) or **host-edited state** (a directed
+   test: an SP past the limit and a CODE_LEN that cuts an instruction, states only the
+   host can create). The memory fence alone is a survivor by design: P1 holds without
+   it (the bounds check already keeps every access in region), so its mutant also
+   removes the bounds check and the proof must fail.
 9. **Formal** (`make formal`, D-049). SymbiYosys with yosys-slang; RAMs replaced by
    free read data, the host port unconstrained. The k-induction proof (NCTX = 3,
    small pools) shows, for every reachable state: every core access is inside the

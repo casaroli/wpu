@@ -319,6 +319,12 @@ async def debug_units(dut):
     st = next(x for x in lines if len(x) > 5)           # the first store
     st_addr, st_ret = int(st[5][2:].split("]")[0], 16), int(st[0])
     BRK = 0x2C2                                         # BRK, 64-bit form (word 0)
+    # a pc reached straight from a simple instruction: fetched ahead in its X stage
+    simple = {"LOCAL_GET", "LOCAL_SET", "LOCAL_TEE", "I32_CONST", "I32_ADD", "I32_SUB"}
+    k = next(i for i in range(1, len(lines)) if lines[i - 1][2] in simple
+             and int(lines[i][1], 16) == int(lines[i - 1][1], 16) + 8)
+    pc_pf = int(lines[k][1], 16)
+    first_pf = next(int(x[0]) for x in lines if int(x[1], 16) == pc_pf) - 1
 
     def body():
         wpu = Wpu(t)
@@ -336,6 +342,15 @@ async def debug_units(dut):
         assert b.wait().kind == "ok"
         a.dev.command(CMD_RESUME)                           # steps over the breakpoint ...
         assert a.wait().kind == "halted"                    # ... and stops at it next time
+        wpu.set_breakpoint(0, None)
+        a.dev.command(CMD_RESUME)
+        assert a.wait().kind == "ok"
+        # the same after a fetch-ahead (the decode stage checks the breakpoint)
+        wpu.set_breakpoint(0, 1, pc_pf)
+        before = a.dev.retired
+        a.start("run", 6)
+        assert a.wait().kind == "halted"
+        assert a.dev.reg("PC") == pc_pf and a.dev.retired == before + first_pf
         wpu.set_breakpoint(0, None)
         a.dev.command(CMD_RESUME)
         assert a.wait().kind == "ok"
@@ -414,6 +429,46 @@ async def scheduling(dut):
         return done, sw
     done, sw = (await run_jobs([body]))[0]
     dut._log.info(f"scheduling: spinners at {done} when fib finished; {sw} switches")
+
+
+@cocotb.test()
+async def host_edited_state(dut):
+    """Host-written state the converter never produces (debugger, checkpoint restore):
+    an SP past the stack limit makes the slow path's push (mul) trap STACK_OVERFLOW; a
+    CODE_LEN that cuts an instruction in half traps CODE_OOB at that instruction. The
+    fence never fires."""
+    import wasmtime
+    from tests.common.simcore import run_jobs
+    from wpu.convert import convert
+    from wpu.device import CMD_RESUME, CTRL_STEP, S_HALTED, Program, Wpu
+    from wpu.isa import Trap
+    t, _ = await _setup(dut)
+    img = convert(wasmtime.wat2wasm("""
+      (module (func (export "f") (result i32) (i32.mul (i32.const 3) (i32.const 5))))"""))
+
+    def body():
+        wpu = Wpu(t)
+        p = Program(wpu, img, ctx=4)
+        p.start("f", ctrl=CTRL_STEP)              # halts at the entry, nothing retired
+        assert t.wait_stop(4, 1.0) and p.dev.state == S_HALTED
+        pc = p.dev.reg("PC")
+        p.dev.set("PC", pc + 16)                  # skip the two constants: at i32.mul
+        p.dev.set("SP", p.dev.reg("STACK_LIM") + 2)
+        p.dev.set("CTRL", 0)
+        p.dev.command(CMD_RESUME)
+        o = p.wait()
+        assert o.kind == "trap" and o.trap == Trap.STACK_OVERFLOW, o
+        assert o.pc == pc + 16, o
+        # CODE_LEN ends between the two words of the first instruction
+        p.start("f", ctrl=CTRL_STEP)
+        assert t.wait_stop(4, 1.0) and p.dev.state == S_HALTED
+        p.dev.set("CODE_LEN", pc + 4)
+        p.dev.set("CTRL", 0)
+        p.dev.command(CMD_RESUME)
+        o = p.wait()
+        assert o.kind == "trap" and o.trap == Trap.CODE_OOB and o.pc == pc, o
+        _fence_clear(wpu)
+    await run_jobs([body])
 
 
 @cocotb.test()

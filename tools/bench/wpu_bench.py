@@ -126,7 +126,11 @@ def main() -> int:
     ip = ol.ip_dict["wpu_0"]
     wpu = Wpu(MMIOTransport(MMIO(ip["phys_addr"], ip["addr_range"])))
     mhz = wpu.contexts[0].clock_hz / 1e6
-    print(f"WPU at {mhz:.0f} MHz, BUILD {wpu.info()['BUILD']:#010x}")
+    try:
+        a53 = int(Path("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq").read_text()) / 1e3
+    except OSError:
+        a53 = 0.0
+    print(f"WPU at {mhz:.0f} MHz, BUILD {wpu.info()['BUILD']:#010x}; A53 at {a53:.0f} MHz")
 
     rows, bad = [], 0
     for opt in OPTS:
@@ -155,7 +159,7 @@ def main() -> int:
             for k, v in r.items():
                 print(f"  {k:<13}{v['compute_us']:>12.1f}{v['compute_us'] / base:>9.2f}"
                       f"{v['e2e_us']:>15.1f}" + ("" if v["result"] == want else f"  result {v['result']}"))
-    Path(args.json).write_text(json.dumps(dict(mhz=mhz, rows=rows), indent=1))
+    Path(args.json).write_text(json.dumps(dict(mhz=mhz, a53_mhz=a53, rows=rows), indent=1))
     print(f"\nwrote {args.json}; {bad} benchmarks with differing results")
     return 1 if bad else 0
 

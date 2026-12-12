@@ -251,6 +251,37 @@ including `call_indirect.wast`); and on about 6,000 random
 integer-only modules from `wasm-tools smith` (all agree). Fuzzing found two converter bugs the
 hand-written tests had missed; both are fixed and have regression tests.
 
+**M5 status (in progress, 2026-12-12)** (decisions D-052, D-053 proposed):
+- **Step 1, core speed (done in simulation, built, partly on the board).** Fast path
+  (`core.md` §2): F/D/X stages, write-through top-of-stack register, operand read in
+  D, simple instructions execute + retire + fetch the next one in X, a 64-bit code
+  port (two banks), word-wide linear memory, commit signature folded one cycle late.
+  **2.66 cycles per instruction** over the demo programs in simulation (M4: ~10.8;
+  sha256 -O2 2.15 vs 10.82). Board: `fib_rec(27)` at **2.558 cycles per instruction,
+  39 M instructions/s** (M4: 10.19); eight contexts at once at quantum 16 cost 9.3 %
+  (a switch now costs ~5 cycles against 2.5-cycle instructions; ~2.5 % at the default
+  quantum 64).
+- Checks: the whole lockstep suite (corpus 12.0 M instructions, 1,000 random images,
+  single step, ...) 8/8; shell register, debug-session and corpus-slice tests; formal
+  prove and cover pass unchanged except for the two code banks. Vivado: **WNS
+  +1.06 ns at 100 MHz**, 17,893 LUTs (+1.8 k), 11,245 flip-flops, 188 BRAM36.
+  **On the board everything passes**: identity, known-answer programs, the isolation
+  demo, reverse debugging, and the **M1 corpus: 1,310 contexts, 57,203 calls,
+  11,670,559 instructions, 0 failures, 2.81 cycles per instruction** (M4: 11.27).
+- **Mutation check: 33/33 caught** (5 new for the fast path, and a directed test of
+  host-edited state for the two checks only a host can reach). The memory fence turned
+  out redundant under the proof (P1 holds without it); its mutant now also removes
+  the bounds check.
+- The board powered off once during the first corpus run (JTAG chain unpowered; a
+  power cycle brought it back). The rerun, with rail currents and temperature logged
+  every 2 s (`~/powerlog.sh` on the board), passed with low currents and the die at
+  about 33 °C; the cause is unknown. After the power cycles the USB gadget link did
+  not come up (UDC "not attached"); the UART still works.
+- Step 2, benchmarks: harness ready (`tools/bench`, `make board-bench`): WPU (core
+  cycles and with the host manager), Wasmtime 51 (Python), WAMR 2.4.6 classic and
+  fast interpreter, Wasm3 0.9.0, native gcc -O2; compute-only and end-to-end. Not
+  run on the board yet.
+
 **M4 status (2026-12-12):** eight hardware contexts on one core, on the Ultra96-v2
 (`core.md`; decisions D-043 to D-051):
 - **Resources** (xczu3eg, Vivado 2025.1): **16,131 LUTs (23 %), 11,015 flip-flops,

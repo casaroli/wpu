@@ -22,7 +22,7 @@ RAND = ("cocotb", "random_images")
 # name: (how it is caught, (old, new), ...)
 M = {
  # ---- instruction checks (the model's traps): lockstep or the fence's ESCAPE
- "push overflow":    (RAND, ("if (a.sp >= d.stack_limit) trap(TRAP_STACK_OVERFLOW);", "if (1'b0) trap(TRAP_STACK_OVERFLOW);")),
+ "push overflow (slow path)": (("cocotb", "host_edited_state"), ("if (a.sp >= d.stack_limit) trap(TRAP_STACK_OVERFLOW);", "if (1'b0) trap(TRAP_STACK_OVERFLOW);")),
  "push overflow (fast)": (RAND, ("wire x_ovf = x_grow && a.sp >= d.stack_limit;", "wire x_ovf = 1'b0;")),
  "pop underflow":    (RAND, ("wire x_uf  = x_pops != 0 && need_fail(a.sp, frame_base, 34'(x_pops));", "wire x_uf  = 1'b0;")),
  "local index":      (RAND, ("if ({1'b0, b} >= 33'(a.nloc)) trap(TRAP_LOCAL_OOB);", "if (1'b0) trap(TRAP_LOCAL_OOB);")),
@@ -38,7 +38,9 @@ M = {
  "fuel":             (RAND, ("if (fuel_en && a.fuel == 0) begin", "if (1'b0) begin")),
  "import capability": (RAND, ("if (b >= 32'd64 || !d.import_cap[b[5:0]])", "if (b >= 32'd64)")),
  "null entry":       (RAND, ("if (tb_rdata[31:0] == NULL_PC) trap(TRAP_INDIRECT_NULL);", "if (tb_rdata[31:0] == NULL_PC && 1'b0) trap(TRAP_INDIRECT_NULL);")),
- "code bounds":      (RAND, ("else if (a.pc[1:0] != 0 || {1'b0, a.pc} + 33'd4 > {1'b0, d.code_len})", "else if (a.pc[1:0] != 0)")),
+ "code bounds":      (RAND, ("else if (a.pc[1:0] != 0 || {1'b0, a.pc} + 33'd4 > {1'b0, d.code_len})", "else if (a.pc[1:0] != 0)"),
+                            ("else if ({1'b0, a.pc} + (w[1:0] == LEN_128 ? 33'd16 : 33'd8)\n                             > {1'b0, d.code_len})", "else if (1'b0)")),
+ "code bounds (decode)": (("cocotb", "host_edited_state"), ("else if ({1'b0, a.pc} + (w[1:0] == LEN_128 ? 33'd16 : 33'd8)\n                             > {1'b0, d.code_len})", "else if (1'b0)")),
  "br_table bounds":  (RAND, ("if (ent + 36'd8 > 36'(d.code_len)) trap(TRAP_CODE_OOB);", "if (1'b0) trap(TRAP_CODE_OOB);")),
  # ---- M5: the fast path (fetch ahead, speculative operand reads, tos cache)
  "fetch-ahead bounds": (RAND, ("wire x_pf  = x_simple && x_npc[1:0] == 0 && {1'b0, x_npc} + 33'd4 <= {1'b0, d.code_len};",
@@ -48,7 +50,8 @@ M = {
  "tos reload":       (RAND, ("                    tos <= stk_rdata;\n                    if (tr_ret)", "                    if (tr_ret)")),
  "breakpoint after fetch-ahead": (("cocotb", "debug_units"), ("if (from_pf && bp_hit && d.debug_en)", "if (1'b0)")),
  # ---- M4: contexts, descriptors, debug capability
- "fence: memory":    (("formal",), ("wire             mm_a_en   = ma_req && ma_ok;", "wire             mm_a_en   = ma_req;")),
+ "fence: memory":    (("formal",), ("wire             mm_a_en   = ma_req && ma_ok;", "wire             mm_a_en   = ma_req;"),
+                                   ("if ({1'b0, e} + 34'(sz) > {1'b0, d.mem_bytes})", "if (1'b0)")),
  "fence: stack":     (("formal",), ("wire             stk_a_en  = sa_req && sa_ok;", "wire             stk_a_en  = sa_req;")),
  "sanitize at load": (("formal",), ("        y.mem_bytes    = (x.mem_bytes > lim(32'hFFFF_FFFF, MEM_AW, 32'(y.mem_base)))\n"
                                     "                         ? lim(32'hFFFF_FFFF, MEM_AW, 32'(y.mem_base)) : x.mem_bytes;\n", "")),
