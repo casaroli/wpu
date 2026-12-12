@@ -472,6 +472,62 @@ async def host_edited_state(dut):
 
 
 @cocotb.test()
+async def hazards(dut):
+    """Pairs the pipeline and the one-word memory path must keep apart, each checked
+    against the model: global.set of one global then global.get of another (one
+    globals port), a store whose successor uses the value below it (tos reload: the
+    stack RAM is right either way, only the tos register would be stale), sub-word stores
+    (byte enables), local.set then local.get of the same local (forwarding), and
+    loads of each width at each offset, including words that cross (slow path)."""
+    import wasmtime
+    from tests.common.simcore import run_jobs
+    from wpu.convert import convert
+    from wpu.device import Program, Wpu
+    from wpu.model import Context
+    t, _ = await _setup(dut)
+    img = convert(wasmtime.wat2wasm("""
+      (module (memory 1)
+        (global $a (mut i32) (i32.const 0)) (global $b (mut i32) (i32.const 11))
+        (func (export "gsg") (result i32)
+          i32.const 5 global.set $a global.get $b global.get $a i32.const 1000 i32.mul i32.add)
+        (func (export "below") (param $v i32) (result i32)
+          local.get $v i32.const 8 local.get $v i32.const 3 i32.add i32.store
+          i32.popcnt i32.const 8 i32.load i32.const 16 i32.shl i32.xor)
+        (func (export "bytes") (param $o i32) (result i64)
+          (i64.store (i32.const 64) (i64.const -1))
+          (i32.store8 (i32.add (i32.const 64) (local.get $o)) (i32.const 0x12))
+          (i32.store16 (i32.add (i32.const 66) (local.get $o)) (i32.const 0x3456))
+          (i64.store32 (i32.add (i32.const 68) (local.get $o)) (i64.const 0x789abcde))
+          (i64.xor (i64.load (i32.const 64)) (i64.rotl (i64.load (i32.const 72)) (i64.const 1))))
+        (func (export "fwd") (param $x i32) (result i32)
+          local.get $x i32.const 1 i32.add local.set $x local.get $x
+          local.get $x i32.mul)
+        (func (export "loads") (param $o i32) (result i64)
+          (local $s i64)
+          (i64.store (i32.const 128) (i64.const 0x8877665544332211))
+          (i64.store (i32.const 136) (i64.const 0xffeeddccbbaa9988))
+          (local.set $s (i64.load8_s (i32.add (i32.const 128) (local.get $o))))
+          (local.set $s (i64.add (local.get $s) (i64.load16_u (i32.add (i32.const 128) (local.get $o)))))
+          (local.set $s (i64.add (local.get $s) (i64.load32_s (i32.add (i32.const 128) (local.get $o)))))
+          (local.set $s (i64.add (local.get $s) (i64.extend_i32_u
+                           (i32.load16_s (i32.add (i32.const 129) (local.get $o))))))
+          (i64.add (local.get $s) (i64.load (i32.add (i32.const 128) (local.get $o))))))"""))
+    calls = ([("gsg",)] + [("below", v) for v in (1, 0x7fffffff)] +
+             [("bytes", o) for o in range(4)] + [("fwd", 6)] + [("loads", o) for o in range(8)])
+
+    def body():
+        wpu = Wpu(t)
+        p = Program(wpu, img)
+        ctx = Context(img)
+        for fn, *args in calls:
+            got, want = p.invoke(fn, *args), ctx.invoke(fn, list(args))
+            assert got == want, (fn, args, got, want)
+        assert p.dev.retired == ctx.retired
+        _fence_clear(wpu)
+    await run_jobs([body])
+
+
+@cocotb.test()
 async def perf(dut):
     """Cycles per instruction of the demo programs on one context (the board's
     benchmark with smaller inputs; the core's timing does not depend on the host).

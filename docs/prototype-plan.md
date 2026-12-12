@@ -284,6 +284,15 @@ hand-written tests had missed; both are fixed and have regression tests.
   classic, ~4× slower than Wasm3/WAMR fast and ~22× slower than Wasmtime in time; end
   to end it pays ~45 ms of Python converter/manager per module. Next levers: clock
   (pipelining), cores in parallel, D/X overlap and fusion, a native manager.
+- **Order from here (D-053, agreed):** fewer cycles per instruction, then cores in
+  parallel, then clock speed; DDR linear memory, compact encodings and the GDB stub
+  after.
+- **Step 3, fewer cycles per instruction (in progress):** X decodes the next
+  instruction and fetches the one after (D-054): simple instructions take 1 cycle.
+  Loads and stores within one word start in X and take 3. Simulation: **1.52 cycles
+  per instruction** overall (from 2.66), 1.10–1.25 on the -O2 loops; lockstep corpus,
+  random images, formal proof and cover pass; **mutation check 42/42** (a new
+  directed test, `hazards`, catches the three pairs random images missed).
 
 **M4 status (2026-12-12):** eight hardware contexts on one core, on the Ultra96-v2
 (`core.md`; decisions D-043 to D-051):

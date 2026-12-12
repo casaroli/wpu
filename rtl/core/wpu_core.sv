@@ -194,7 +194,7 @@ module wpu_core
     // retires in X and fetches the next one there, so it takes two cycles (D, X).
     typedef enum logic [5:0] {
         U_IDLE, U_F, U_D, U_F2, U_D2, U_X,
-        U_MR, U_MW, U_MUL, U_DIV, U_SEL, U_TR, U_TRW,
+        U_MR, U_MW, U_LW, U_SW, U_MUL, U_DIV, U_SEL, U_TR, U_TRW,
         U_BT1, U_BT2, U_MVR, U_MVW, U_MVDONE, U_RETPOP, U_RETW,
         U_CI, U_CIW, U_CF0, U_CF1, U_CZ, U_CPUSH, U_HCR,
         U_SWITCH
@@ -218,6 +218,7 @@ module wpu_core
     logic        from_pf;           // U_D: fetched by the previous instruction's U_X
     logic        nf_v;              // U_X: code_rdata holds the next sequential instruction
     logic        dl_v;              // U_D: decode dl_w, not code_rdata
+    logic        dl_ok;             // U_LW/U_SW: dl_w holds the next instruction
     logic [63:0] dl_w;
     logic        fw_v;              // U_X: the operand is fw_d (written while it was read)
     logic [63:0] fw_d;
@@ -863,6 +864,13 @@ module wpu_core
     // the next instruction can be fetched now: aligned and inside the code region
     wire x_pf  = x_simple && x_npc[1:0] == 0 && {1'b0, x_npc} + 33'd4 <= {1'b0, d.code_len};
     wire x_go  = us == U_X && !x_uf && x_simple && !x_ovf;     // completes in U_X
+    // loads and stores within one 32-bit word go to memory straight from U_X
+    wire [32:0] xm_e   = {1'b0, (icls == CLS_LOAD) ? tos[31:0] : nos[31:0]} + {1'b0, ib};
+    wire [3:0]  xm_sz  = 4'd1 << iop[1:0];
+    wire        xm_in  = {1'b0, xm_e} + 34'(xm_sz) <= {1'b0, d.mem_bytes};
+    wire        xm_one = 4'(xm_e[1:0]) + xm_sz <= 4'd4;
+    wire        x_mem1 = us == U_X && (icls == CLS_LOAD || icls == CLS_STORE) && !x_uf &&
+                         xm_in && xm_one;
 
     // ---- the pipeline: while U_X executes instruction i, it decodes i+1 (in code_rdata,
     // fetched by the previous cycle) and fetches i+2. Only when i completes in U_X,
@@ -922,6 +930,7 @@ module wpu_core
         mask = dv_w64 ? 64'hFFFF_FFFF_FFFF_FFFF : 64'hFFFF_FFFF;
         case (us)
             U_MR:  begin pv_go = mi == mw_n; pv = iop[3] ? r : (r & 64'hFFFF_FFFF); end
+            U_LW:  begin pv_go = 1; pv = iop[3] ? r : (r & 64'hFFFF_FFFF); end
             U_MUL: begin pv_go = mul_cnt == 0; pv = iop[5] ? mul_s2 : {32'd0, mul_s2[31:0]}; end
             U_DIV: begin
                 pv_go = dv_cnt == 0;
@@ -979,12 +988,23 @@ module wpu_core
                         if (n_rd) begin sr_req = 1; sr_off = n_roff; end
                         if (n_op == OPC_GLOBAL_GET) begin ga_req = 1; ga_off = n_b; end
                     end
+                    // one-word load or store; a store also reloads tos = stack[sp - 3]
+                    if (x_mem1) begin
+                        ma_req = 1; ma_off = {xm_e[32:2], 2'b00};
+                        if (icls == CLS_STORE) begin
+                            ma_we    = 4'((16'd1 << xm_sz) - 16'd1) << xm_e[1:0];
+                            ma_wdata = tos[31:0] << {xm_e[1:0], 3'b000};
+                            if (a.sp >= SW'(3) && a.sp - SW'(3) < d.stack_limit) begin
+                                sr_req = 1; sr_off = a.sp - SW'(3);
+                            end
+                        end
+                    end
                     // SELECT: the third operand
                     if (!x_uf && icls == CLS_CTRL && opc == OPC_SELECT) begin
                         sa_req = 1; sa_off = a.sp - SW'(3);
                     end
                 end
-                U_MR, U_MUL, U_DIV, U_SEL: begin
+                U_MR, U_LW, U_MUL, U_DIV, U_SEL: begin
                     if (us == U_MR && mi < mw_n) begin ma_req = 1; ma_off = ea_w; end
                     if (pv_go && a.sp < d.stack_limit) begin
                         sa_req = 1; sa_we = 1; sa_off = a.sp; sa_wdata = pv;
@@ -1142,12 +1162,12 @@ module wpu_core
     endtask
 
     // push pv (slow paths: load, mul, div, select) and retire; the RAM write is above
-    task automatic push_retire(input logic [63:0] v);
+    task automatic push_retire(input logic [63:0] v, input logic [1:0] how);
         if (a.sp >= d.stack_limit) trap(TRAP_STACK_OVERFLOW);
         else begin
             a.sp <= a.sp + 1'b1;
             tos  <= v;
-            retire(next_pc, a.sp + 1'b1, {{(34-SW){1'b0}}, a.sp + 1'b1} > frame_base, v, RT_F);
+            retire(next_pc, a.sp + 1'b1, {{(34-SW){1'b0}}, a.sp + 1'b1} > frame_base, v, how);
         end
     endtask
 
@@ -1490,7 +1510,14 @@ module wpu_core
                                 wp_idx  <= wm[3:0];
                                 if ({1'b0, e} + 34'(sz) > {1'b0, d.mem_bytes})
                                     trap(TRAP_OOB_MEMORY);
-                                else
+                                else if (xm_one) begin
+                                    // one word: done in the next cycle, then the next
+                                    // instruction (kept in dl_w) goes through U_D
+                                    dl_w  <= code_rdata;
+                                    dl_ok <= nf_v;
+                                    if (icls == CLS_STORE) st_valid <= 1;
+                                    us <= (icls == CLS_LOAD) ? U_LW : U_SW;
+                                end else
                                     us <= (icls == CLS_LOAD) ? U_MR : U_MW;
                             end
                             default: begin   // CLS_CTRL
@@ -1540,10 +1567,10 @@ module wpu_core
                 end
 
                 // ---------------------------------------- slow paths that push and retire
-                U_SEL: push_retire(pv);
+                U_SEL: push_retire(pv, RT_F);
                 U_MUL: begin
                     if (mul_cnt != 0) mul_cnt <= mul_cnt - 1'b1;
-                    else push_retire(pv);
+                    else push_retire(pv, RT_F);
                 end
                 U_DIV: begin
                     if (dv_cnt != 0) begin
@@ -1557,15 +1584,21 @@ module wpu_core
                             dv_q <= {dv_q[62:0], 1'b0};
                         end
                         dv_cnt <= dv_cnt - 1'b1;
-                    end else push_retire(pv);
+                    end else push_retire(pv, RT_F);
                 end
 
                 // ---------------------------------------- memory (word-wide)
                 // word mi is requested while word mi - 1 arrives
                 U_MR: begin
                     if (mi != 0) mbuf[{mi - 2'd1, 5'b00000} +: 32] <= mm_rdata;
-                    if (pv_go) push_retire(pv);
+                    if (pv_go) push_retire(pv, RT_F);
                     else mi <= mi + 1'b1;
+                end
+                U_LW: push_retire(pv, dl_ok ? RT_DL : RT_F);
+                U_SW: begin
+                    tos <= stk_rdata;
+                    retire(next_pc, a.sp, {{(34-SW){1'b0}}, a.sp} > frame_base, stk_rdata,
+                           dl_ok ? RT_DL : RT_F);
                 end
                 U_MW: begin
                     if (mi + 1'b1 == mw_n) begin

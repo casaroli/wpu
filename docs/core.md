@@ -115,8 +115,9 @@ stops at it.
 
 | | States after D | Cycles, with D |
 |---|---|---|
-| load (one word) | X, MR ×(words+1), F | 5 |
-| store (one word) | X, MW ×words, TR, TRW, F | 6 |
+| load or store within one 32-bit word | X, LW or SW, D | 3 |
+| load (2–3 words) | X, MR ×(words+1), F | 6–7 |
+| store (2–3 words) | X, MW ×words, TR, TRW, F | 7–8 |
 | mul | X, MUL ×5, F | 8 |
 | div/rem | X, DIV ×65, F | 68 |
 | select | X, SEL, F | 4 |
@@ -125,7 +126,11 @@ stops at it.
 | br with keep/drop, br_table | X, (BT1, BT2,) MV…, TR, TRW, F | 8+ |
 
 Memory is accessed by 32-bit words: an access needs 1–3 words (3 only for an
-unaligned 8-byte access), and the store byte enables come from the address.
+unaligned 8-byte access), and the store byte enables come from the address. An
+access within one word (any aligned access up to 4 bytes) starts in X: the load's
+value or the store's write and its tos reload (`stack[sp-3]`, on the other stack
+port) complete in LW/SW, and the next instruction, already fetched, goes to D.
+A store starts in X only when X cannot trap.
 
 **Commit record.** Retire captures the commit (pc, opcode, sp, tos, store) and
 folds it into the signature, and writes it to the trace log, one cycle later. A
@@ -135,7 +140,9 @@ The checks happen in the model's order. A failed pop leaves sp where the model's
 one-value-at-a-time pops leave it (the frame base). Measured (`perf` test, one
 context): **2.66 cycles per instruction** over the demo programs, from 2.05
 (fib_iter -O2) to 3.42 (fib_iter -O0) without the pipeline; **1.86 with it**, from
-1.10 (fib_iter -O2) and 1.21 (sha256 -O2) to 2.81 (fib_iter -O0). M4 needed about 10.8.
+1.10 (fib_iter -O2) and 1.21 (sha256 -O2) to 2.81 (fib_iter -O0); **1.52 with the
+one-word loads and stores**, from 1.10 (fib_iter -O2) to 2.52 (fib_iter -O0). M4
+needed about 10.8.
 
 ## 3. Host port and register map (VERSION 4)
 
@@ -274,7 +281,7 @@ switching, sharing the pools and the host port under load:
 7. **Scheduling**: quantum, switch counts, PREEMPTED and HALT on running contexts.
    **Perf** (not in the default run's pass criteria): cycles per instruction of the
    demo programs, written to `build/sim/core/perf.json`.
-8. **Mutation check** (`make mutate`, `tools/mutate_core.py`): each of 33 safety
+8. **Mutation check** (`make mutate`, `tools/mutate_core.py`): each of 42 safety
    checks is removed in turn and must be caught by the check named for it: the
    random-image test (instruction checks, the fast-path overflow, and the fast-path
    guards: fetch-ahead and operand-read bounds, tos reload), the formal proof (the
@@ -283,7 +290,11 @@ switching, sharing the pools and the host port under load:
    test: an SP past the limit and a CODE_LEN that cuts an instruction, states only the
    host can create). The memory fence alone is a survivor by design: P1 holds without
    it (the bounds check already keeps every access in region), so its mutant also
-   removes the bounds check and the proof must fail.
+   removes the bounds check and the proof must fail. The pipeline and the one-word
+   memory path add 9 (forwarding, the next instruction's checks, the one globals
+   port, the second stack read's fence, the store's tos reload and byte enables);
+   **hazards**, a directed test, runs the pairs random images rarely produce
+   against the model.
 9. **Formal** (`make formal`, D-049). SymbiYosys with yosys-slang; RAMs replaced by
    free read data, the host port unconstrained. The k-induction proof (NCTX = 3,
    small pools) shows, for every reachable state: every core access is inside the
@@ -340,8 +351,8 @@ passed. Assign the function's result to a signal first.
 
 ## 7. Known limits
 
-- Speed: about 2.7 cycles per instruction; stages do not overlap except the fetch-ahead;
-  slow paths (loads, stores, calls, returns) still take 5–10 cycles.
+- Speed: about 1.5 cycles per instruction; simple instructions take 1 cycle in the
+  pipeline, loads and stores 3, taken branches 2; calls and returns still take 7–10.
 - One core: contexts interleave, they do not run in parallel (more cores: D-005).
 - The instruction checks are complete for the converter's code and for the
   manager's register values; with arbitrary code words *and* arbitrary host-written
