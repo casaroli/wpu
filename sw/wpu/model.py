@@ -19,7 +19,8 @@ from dataclasses import dataclass, field
 from typing import Callable
 
 from . import isa
-from .image import I32, I64, NULL_PC, Func, Image, Import
+from . import flt
+from .image import FLOAT_IMPORT, FLOAT_MODULE, NULL_PC, Image, Import, vmask
 from .isa import Trap
 
 M32 = 0xFFFF_FFFF
@@ -103,6 +104,10 @@ class Context:
         img = self.image
         self.code = img.code
         self._decoded: dict[int, isa.Insn | Trap] = {}
+        if any(im.module == FLOAT_MODULE for im in img.imports):
+            self.imports = {**self.imports, FLOAT_IMPORT: flt.host}   # the manager's own
+            if self.import_cap is not None:
+                self.import_cap |= 1 << FLOAT_IMPORT
         if self.import_cap is None:
             self.import_cap = sum(1 << i for i in self.imports if i < 64)
         self.stack = [0] * self.stack_slots
@@ -152,7 +157,7 @@ class Context:
         self.sp = self.fp = self.nloc = 0
         self.cstack = []
         for v, t in zip(args, ftype.params):
-            self.stack[self.sp] = v & (M32 if t == I32 else M64)
+            self.stack[self.sp] = v & vmask(t)
             self.sp += 1
         self.pc = -1
         self._results = ftype.results
@@ -163,7 +168,7 @@ class Context:
         """Continue the current call (after Preempted, or Halted once the BRK is gone)."""
         self._run()
         n = len(self._results)
-        return [self.stack[i] & (M32 if t == I32 else M64)
+        return [self.stack[i] & vmask(t)
                 for i, t in zip(range(n), self._results)]
 
     def memory_read(self, addr: int, n: int) -> bytes:
@@ -447,8 +452,11 @@ class Context:
             args = self.stack[self.sp - i.a:self.sp]
             self.sp -= i.a
             rtypes = self._import_results.get(i.b, ())
-            results = [v & (M32 if t == I32 else M64)
-                       for v, t in zip(self.imports[i.b](list(args)), rtypes)]
+            try:
+                out = self.imports[i.b](list(args))
+            except flt.FloatTrap as e:
+                self._trap(FLOAT_TRAPS[e.kind])
+            results = [v & vmask(t) for v, t in zip(out, rtypes)]
             if len(results) != i.k:
                 raise RuntimeError(f"host function {i.b} returned {len(results)} values, "
                                    f"expected {i.k}")
@@ -487,3 +495,4 @@ class Context:
 
 
 ALU_NAMES = isa.ALU_OPS
+FLOAT_TRAPS = {"nan": Trap.BAD_CONVERSION, "overflow": Trap.INT_OVERFLOW}

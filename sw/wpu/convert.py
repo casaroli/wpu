@@ -15,8 +15,10 @@ import struct
 from dataclasses import dataclass, field
 
 from . import isa
-from .image import (I32, I64, NULL_PC, NULL_TYPE, DataSegment, ElemSegment, Export, Func,
-                    FuncType, Global, Image, Import)
+from . import flt
+from .image import (F32, F64, FLOAT_IMPORT, FLOAT_MODULE, FLOAT_NAME, I32, I64, NULL_PC,
+                    NULL_TYPE, DataSegment, ElemSegment, Export, Func, FuncType, Global, Image,
+                    Import)
 
 PAGE = 65536
 MAX_PAGES = 65536
@@ -36,9 +38,9 @@ class Unsupported(ConvertError):
     """Valid WebAssembly that is outside feature profile v0 (D-012)."""
 
 
-VALTYPES = {0x7F: I32, 0x7E: I64}
-F32, F64 = 0x7D, 0x7C       # only in permissive (test) mode, as opaque values
-OTHER_VALTYPES = {0x7D: "f32", 0x7C: "f64", 0x7B: "v128 (SIMD)", 0x70: "funcref",
+VALTYPES = {0x7F: I32, 0x7E: I64, 0x7D: F32, 0x7C: F64}
+MAX_RESULTS = 15              # K field of ENTER/RETURN/BR (keep)
+OTHER_VALTYPES = {0x7B: "v128 (SIMD)", 0x70: "funcref",
                   0x6F: "externref", 0x63: "(ref null ...) (function references/GC)",
                   0x64: "(ref ...) (function references/GC)"}
 OTHER_VALTYPES.update({b: "reference type (GC/exceptions)" for b in range(0x69, 0x6F)})
@@ -123,7 +125,7 @@ class Reader:
         b = self.byte()
         if b in VALTYPES:
             return VALTYPES[b]
-        if self.permissive and b in (F32, F64, 0x70, 0x6F):
+        if self.permissive and b in (0x70, 0x6F):
             return b
         if b in OTHER_VALTYPES:
             raise Unsupported(f"value type {OTHER_VALTYPES[b]} is not in profile v0 "
@@ -228,9 +230,8 @@ def parse(data: bytes, permissive: bool = False) -> Module:
                     raise InvalidModule(f"bad function type form {form:#x}")
                 params = tuple(s.valtype() for _ in range(s.u32()))
                 results = tuple(s.valtype() for _ in range(s.u32()))
-                if len(results) > 1 and not permissive:
-                    raise Unsupported("functions with more than one result (multi-value) "
-                                      "are not in profile v0")
+                if len(results) > MAX_RESULTS:
+                    raise Unsupported(f"functions with more than {MAX_RESULTS} results")
                 m.types.append(FuncType(params, results))
         elif sid == 2:
             for _ in range(s.u32()):
@@ -433,11 +434,9 @@ def _const_expr(s: Reader, vt: int, m: Module) -> int:
         if not s.permissive:
             raise Unsupported("reference constants (reference types) are not in profile v0")
         v, t = 0, vt                           # opaque in permissive (test) mode
-    elif op in (0x43, 0x44) and s.permissive:
+    elif op in (0x43, 0x44):
         n = 4 if op == 0x43 else 8
         v, t = int.from_bytes(s.bytes(n), "little"), (F32 if op == 0x43 else F64)
-    elif op in (0x43, 0x44):
-        raise Unsupported("float constants are not in profile v0")
     else:
         raise InvalidModule(f"bad constant expression opcode {op:#x}")
     nxt = s.byte()
@@ -465,10 +464,11 @@ class Ctrl:
     targeted: bool = False    # a live branch targets this frame's end
     if_live: bool = False
     then_end_live: bool = False
+    params: tuple[int, ...] = ()
 
     @property
     def label_types(self) -> tuple[int, ...]:
-        return () if self.kind == "loop" else self.results
+        return self.params if self.kind == "loop" else self.results
 
 
 class Emitter:
@@ -495,17 +495,44 @@ UNSUPPORTED_OPS = {
     0x06: "try (exception handling)", 0x07: "catch", 0x08: "throw", 0x09: "rethrow",
     0x0A: "throw_ref", 0x12: "return_call (tail calls)", 0x13: "return_call_indirect (tail calls)",
     0x14: "call_ref (function references)", 0x15: "return_call_ref", 0x18: "delegate",
-    0x19: "catch_all", 0x1C: "typed select (reference types)", 0x1F: "try_table",
+    0x19: "catch_all", 0x1F: "try_table",
     0x25: "table.get (reference types)", 0x26: "table.set (reference types)",
     0xD0: "ref.null (reference types)", 0xD1: "ref.is_null (reference types)",
     0xD2: "ref.func (reference types)", 0xD3: "ref.eq", 0xD4: "ref.as_non_null",
     0xD5: "br_on_null", 0xD6: "br_on_non_null",
-    0xFB: "GC instructions", 0xFC: "0xFC-prefixed instructions (bulk memory, saturating "
-    "float conversions, table ops)", 0xFD: "SIMD", 0xFE: "threads/atomics",
+    0xFB: "GC instructions", 0xFD: "SIMD", 0xFE: "threads/atomics",
 }
-FLOAT_OPS = set(range(0x2A, 0x2C)) | set(range(0x38, 0x3A)) | {0x43, 0x44} | \
-    set(range(0x5B, 0x67)) | set(range(0x8B, 0xA7)) | set(range(0xA8, 0xAC)) | \
-    set(range(0xAE, 0xC0))
+FC_UNSUPPORTED = {8: "memory.init (passive data, bulk memory)", 9: "data.drop",
+                  12: "table.init", 13: "elem.drop", 14: "table.copy", 15: "table.grow",
+                  16: "table.size", 17: "table.fill"}
+
+# Float operations (profile v1): host-emulated (wpu.flt), typed here.
+# key: opcode (0x100 + n for 0xFC n) -> (operand types, result type)
+_FT: dict[int, tuple[tuple[int, ...], int]] = {}
+for _i in range(6):
+    _FT[0x5B + _i] = ((F32, F32), I32)
+    _FT[0x61 + _i] = ((F64, F64), I32)
+for _i in range(7):
+    _FT[0x8B + _i] = ((F32,), F32)
+    _FT[0x92 + _i] = ((F32, F32), F32)
+    _FT[0x99 + _i] = ((F64,), F64)
+    _FT[0xA0 + _i] = ((F64, F64), F64)
+for _op_, _ft in ((0xA8, (F32, I32)), (0xA9, (F32, I32)), (0xAA, (F64, I32)), (0xAB, (F64, I32)),
+                  (0xAE, (F32, I64)), (0xAF, (F32, I64)), (0xB0, (F64, I64)), (0xB1, (F64, I64)),
+                  (0xB2, (I32, F32)), (0xB3, (I32, F32)), (0xB4, (I64, F32)), (0xB5, (I64, F32)),
+                  (0xB6, (F64, F32)), (0xB7, (I32, F64)), (0xB8, (I32, F64)), (0xB9, (I64, F64)),
+                  (0xBA, (I64, F64)), (0xBB, (F32, F64))):
+    _FT[_op_] = ((_ft[0],), _ft[1])
+for _i, _ft in enumerate(((F32, I32), (F32, I32), (F64, I32), (F64, I32),
+                          (F32, I64), (F32, I64), (F64, I64), (F64, I64))):
+    _FT[0x100 + _i] = ((_ft[0],), _ft[1])
+assert set(_FT) == set(flt.OPS)
+del _i, _op_, _ft
+# reinterpretations: no code, only the type changes
+_REINTERPRET = {0xBC: (F32, I32), 0xBD: (F64, I64), 0xBE: (I32, F32), 0xBF: (I64, F64)}
+# abs and neg are bit operations: done natively
+_SIGN_BIT = {0x8B: ("I32_AND", 0x7FFF_FFFF), 0x8C: ("I32_XOR", 0x8000_0000),
+             0x99: ("I64_AND", 0x7FFF_FFFF_FFFF_FFFF), 0x9A: ("I64_XOR", 1 << 63)}
 
 # Typing of the simple (no-immediate, fixed-type) operators: wasm opcode -> (pops, push)
 _T = {}
@@ -534,7 +561,10 @@ _MEM = {0x28: (I32, 2), 0x29: (I64, 3), 0x2C: (I32, 0), 0x2D: (I32, 0), 0x2E: (I
         0x2F: (I32, 1), 0x30: (I64, 0), 0x31: (I64, 0), 0x32: (I64, 1), 0x33: (I64, 1),
         0x34: (I64, 2), 0x35: (I64, 2),
         0x36: (I32, 2), 0x37: (I64, 3), 0x3A: (I32, 0), 0x3B: (I32, 1), 0x3C: (I64, 0),
-        0x3D: (I64, 1), 0x3E: (I64, 2)}
+        0x3D: (I64, 1), 0x3E: (I64, 2),
+        0x2A: (F32, 2), 0x2B: (F64, 3), 0x38: (F32, 2), 0x39: (F64, 3)}
+# float loads/stores move bits: the integer instruction of the same size
+_MEM_NAME = {0x2A: "I32_LOAD", 0x2B: "I64_LOAD", 0x38: "I32_STORE", 0x39: "I64_STORE"}
 
 UNKNOWN = None   # bottom type on a polymorphic stack
 
@@ -551,6 +581,7 @@ class FuncConverter:
         self.vals: list[int | None] = []
         self.ctrls: list[Ctrl] = []
         self.max_stack = 0
+        self.n_hidden = 0            # scratch locals after the declared ones (bulk memory)
 
     # -- validation helpers (spec appendix algorithm) ---------------------------
     def err(self, msg: str, off: int) -> InvalidModule:
@@ -623,9 +654,6 @@ class FuncConverter:
     # -- main loop ---------------------------------------------------------------
     def run(self) -> Func:
         m, e = self.m, self.e
-        if len(self.type.results) > 1:
-            raise Unsupported("functions with more than one result (multi-value) are not "
-                              "in profile v0")
         n_params, n_locals = len(self.type.params), len(self.body.locals)
         entry = e.emit("ENTER", self.body.offset, a=n_params, b=n_locals,
                        k=len(self.type.results))
@@ -645,11 +673,14 @@ class FuncConverter:
                     break
                 continue
             if op in (0x02, 0x03, 0x04):                      # block loop if
-                bt = self.blocktype(r)
+                bparams, bt = self.blocktype(r)
                 if op == 0x04:
                     self.pop(I32, off)
+                self.pop_vals(bparams, off)
                 live = self.live()
-                frame = Ctrl({2: "block", 3: "loop", 4: "if"}[op], bt, len(self.vals), not live)
+                frame = Ctrl({2: "block", 3: "loop", 4: "if"}[op], bt, len(self.vals), not live,
+                             params=bparams)
+                self.vals.extend(bparams)
                 if op == 0x03:
                     frame.loop_pc = e.pc
                 if op == 0x04:
@@ -674,6 +705,7 @@ class FuncConverter:
                     top.else_fixup = None
                 top.kind = "else"
                 top.unreachable = False
+                self.vals.extend(top.params)
                 top.dead_entry = not top.if_live
                 continue
 
@@ -732,8 +764,6 @@ class FuncConverter:
                 if f >= m.n_funcs:
                     raise self.err(f"unknown function {f}", off)
                 t = m.func_type(f)
-                if len(t.results) > 1:
-                    raise Unsupported("calls to multi-value functions are not in profile v0")
                 self.pop_vals(t.params, off)
                 if self.live():
                     if f < m.n_imported_funcs:
@@ -752,8 +782,6 @@ class FuncConverter:
                     raise self.err(f"unknown type {ti}", off)
                 self.pop(I32, off)
                 t = m.types[ti]
-                if len(t.results) > 1:
-                    raise Unsupported("calls to multi-value functions are not in profile v0")
                 self.pop_vals(t.params, off)
                 self.emit("CALL_INDIRECT", off, b=self.c.canon_type(t), a=0)
                 for t_ in t.results:
@@ -761,10 +789,17 @@ class FuncConverter:
             elif op == 0x1A:                                  # drop
                 self.pop(UNKNOWN, off)
                 self.emit("DROP", off)
-            elif op == 0x1B:                                  # select
+            elif op in (0x1B, 0x1C):                          # select, typed select
+                want = UNKNOWN
+                if op == 0x1C:
+                    n = r.u32()
+                    ts = [r.valtype() for _ in range(n)]
+                    if n != 1:
+                        raise self.err("typed select needs one type", off)
+                    want = ts[0]
                 self.pop(I32, off)
-                t1 = self.pop(UNKNOWN, off)
-                t2 = self.pop(UNKNOWN, off)
+                t1 = self.pop(want, off)
+                t2 = self.pop(want, off)
                 if t1 is not UNKNOWN and t2 is not UNKNOWN and t1 != t2:
                     raise self.err("type mismatch in select", off)
                 self.push(t1 if t1 is not UNKNOWN else t2)
@@ -802,7 +837,7 @@ class FuncConverter:
                     raise self.err("memory instruction without a memory", off)
                 if align > natural:
                     raise self.err("alignment must not be larger than natural", off)
-                info = isa.BY_WASM[op]
+                info = isa.OPS[_MEM_NAME[op]] if op in _MEM_NAME else isa.BY_WASM[op]
                 if info.cls == isa.Cls.LOAD:
                     self.pop(I32, off)
                     self.push(vt)
@@ -832,9 +867,47 @@ class FuncConverter:
                 self.pop_vals(pops, off)
                 self.push(push)
                 self.emit(isa.BY_WASM[op].name, off)
-            elif op in FLOAT_OPS:
-                raise Unsupported(f"function {self.fidx}, offset {off:#x}: floating-point "
-                                  f"instruction {op:#04x} is not in profile v0")
+            elif op == 0x43:
+                self.push(F32)
+                self.emit("I32_CONST", off, b=int.from_bytes(r.bytes(4), "little"))
+            elif op == 0x44:
+                self.push(F64)
+                self.emit("I64_CONST", off, imm64=int.from_bytes(r.bytes(8), "little"))
+            elif op in _REINTERPRET:
+                src, dst = _REINTERPRET[op]
+                self.pop(src, off)
+                self.push(dst)
+            elif op in _SIGN_BIT:
+                pops, push = _FT[op]
+                self.pop_vals(pops, off)
+                self.push(push)
+                name, k = _SIGN_BIT[op]
+                if name.startswith("I32"):
+                    self.emit("I32_CONST", off, b=k)
+                else:
+                    self.emit("I64_CONST", off, imm64=k)
+                self.emit(name, off)
+            elif op in _FT:
+                self.float_op(op, off)
+            elif op == 0xFC:
+                sub = r.u32()
+                if 0x100 + sub in _FT:
+                    self.float_op(0x100 + sub, off)
+                elif sub in (10, 11):                         # memory.copy / memory.fill
+                    if sub == 10:
+                        if r.byte() != 0 or r.byte() != 0:
+                            raise Unsupported("memory index other than 0 (multi-memory)")
+                    elif r.byte() != 0:
+                        raise Unsupported("memory index other than 0 (multi-memory)")
+                    if m.memory is None:
+                        raise self.err("memory instruction without a memory", off)
+                    self.pop_vals((I32, I32, I32), off)
+                    self.bulk(sub, off)
+                elif sub in FC_UNSUPPORTED:
+                    raise Unsupported(f"function {self.fidx}, offset {off:#x}: "
+                                      f"{FC_UNSUPPORTED[sub]} is not in profile v1")
+                else:
+                    raise self.err(f"unknown opcode 0xfc {sub}", off)
             elif op in UNSUPPORTED_OPS:
                 raise Unsupported(f"function {self.fidx}, offset {off:#x}: "
                                   f"{UNSUPPORTED_OPS[op]} is not in profile v0")
@@ -843,24 +916,144 @@ class FuncConverter:
 
         if r.pos != self.body.end:
             raise self.err("function body has bytes after its final 'end'", r.pos)
+        if self.n_hidden:
+            n_locals += self.n_hidden
+            if n_params + n_locals > MAX_LOCALS:
+                raise Unsupported(f"function {self.fidx} has more than {MAX_LOCALS} locals")
+            e.patch_b(entry, n_locals)
         return Func(self.fidx, entry, self.c.canon_type(self.type), n_params, n_locals,
                     len(self.type.results), self.max_stack)
 
-    def blocktype(self, r: Reader) -> tuple[int, ...]:
+    # -- profile v1 lowering ------------------------------------------------------
+    def float_op(self, op: int, off: int) -> None:
+        """A float operation: a call of the manager's float import (D-057)."""
+        pops, push = _FT[op]
+        self.pop_vals(pops, off)
+        self.push(push)
+        self.max_stack = max(self.max_stack, len(self.vals) + len(pops))
+        self.c.uses_float = True
+        self.emit("I32_CONST", off, b=op)
+        self.emit("HOSTCALL", off, b=FLOAT_IMPORT, a=len(pops) + 1, k=1)
+
+    def bulk(self, sub: int, off: int) -> None:
+        """memory.copy (10) / memory.fill (11) as a loop of core instructions, 8 bytes
+        per iteration, then bytes. The whole range is checked first (Wasm 2.0)."""
+        if not self.live():
+            return
+        e = self.e
+        self.n_hidden = max(self.n_hidden, 3)
+        self.max_stack = max(self.max_stack, len(self.vals) + 6)
+        base = len(self.locals)
+        D, S, N = base, base + 1, base + 2           # fill: S holds the value
+
+        def em(name, **f):
+            return e.emit(name, off, **f)
+
+        def jump(name):                              # forward branch; patch later
+            return em(name, b=0)
+
+        def oob(a):                                  # trap unless a + N <= memory bytes
+            em("LOCAL_GET", b=a)
+            em("I64_EXTEND_I32_U")
+            em("LOCAL_GET", b=N)
+            em("I64_EXTEND_I32_U")
+            em("I64_ADD")
+            em("MEMORY_SIZE")
+            em("I64_EXTEND_I32_U")
+            em("I64_CONST", imm64=16)
+            em("I64_SHL")
+            em("I64_GT_U")
+            ok = jump("BR_UNLESS")
+            em("I32_CONST", b=0)
+            em("I32_LOAD", a=0, b=0xFFFF_FFFF)       # always out of bounds: OOB_MEMORY
+            em("DROP")
+            e.patch_b(ok, e.pc)
+
+        def step(loc, delta):                        # loc += delta (delta may be negative)
+            em("LOCAL_GET", b=loc)
+            em("I32_CONST", b=delta & 0xFFFF_FFFF)
+            em("I32_ADD")
+            em("LOCAL_SET", b=loc)
+
+        def loop(width, backward):
+            """while N >= width: move one unit; returns nothing."""
+            top = e.pc
+            em("LOCAL_GET", b=N)
+            em("I32_CONST", b=width)
+            em("I32_LT_U")
+            out = jump("BR_IF")
+            if backward:
+                step(D, -width)
+                if sub == 10:
+                    step(S, -width)
+            em("LOCAL_GET", b=D)
+            if sub == 10:
+                em("LOCAL_GET", b=S)
+                em("I64_LOAD" if width == 8 else "I32_LOAD8_U", a=0, b=0)
+            else:
+                em("LOCAL_GET", b=S)
+            em("I64_STORE" if width == 8 else "I32_STORE8", a=0, b=0)
+            if not backward:
+                step(D, width)
+                if sub == 10:
+                    step(S, width)
+            step(N, -width)
+            em("BR", b=top)
+            e.patch_b(out, e.pc)
+
+        em("LOCAL_SET", b=N)
+        em("LOCAL_SET", b=S)
+        em("LOCAL_SET", b=D)
+        oob(D)
+        if sub == 10:
+            oob(S)
+            em("LOCAL_GET", b=D)
+            em("LOCAL_GET", b=S)
+            em("I32_GT_U")
+            bwd = jump("BR_IF")
+            loop(8, False)
+            loop(1, False)
+            done = jump("BR")
+            e.patch_b(bwd, e.pc)
+            em("LOCAL_GET", b=D)                     # D += N, S += N
+            em("LOCAL_GET", b=N)
+            em("I32_ADD")
+            em("LOCAL_SET", b=D)
+            em("LOCAL_GET", b=S)
+            em("LOCAL_GET", b=N)
+            em("I32_ADD")
+            em("LOCAL_SET", b=S)
+            loop(8, True)
+            loop(1, True)
+            e.patch_b(done, e.pc)
+        else:
+            em("LOCAL_GET", b=S)                     # S = (value & 0xFF) * 0x0101...01
+            em("I32_CONST", b=0xFF)
+            em("I32_AND")
+            em("I64_EXTEND_I32_U")
+            em("I64_CONST", imm64=0x0101_0101_0101_0101)
+            em("I64_MUL")
+            em("LOCAL_SET", b=S)
+            loop(8, False)
+            loop(1, False)
+
+    def blocktype(self, r: Reader) -> tuple[tuple[int, ...], tuple[int, ...]]:
+        """(params, results) of a block."""
         b = r.data[r.pos] if r.pos < r.end else None
         if b == 0x40:
             r.pos += 1
-            return ()
+            return (), ()
         if b in VALTYPES:
             r.pos += 1
-            return (VALTYPES[b],)
+            return (), (VALTYPES[b],)
         if b in OTHER_VALTYPES:
             r.pos += 1
             raise Unsupported(f"block type {OTHER_VALTYPES[b]} is not in profile v0")
         idx = r.s33()
         if idx < 0 or idx >= len(self.m.types):
             raise InvalidModule(f"bad block type at offset {r.pos:#x}")
-        raise Unsupported("block types given by a type index (multi-value) are not in profile v0")
+        t = self.m.types[idx]
+        return t.params, t.results
 
     def end(self, off: int) -> bool:
         """Handle 'end'. Returns True at the end of the function."""
@@ -870,7 +1063,7 @@ class FuncConverter:
         if len(self.vals) != top.height:
             raise self.err("type mismatch: values remaining at end of block", off)
         live_at_end = self.live()
-        if top.kind == "if" and top.results:
+        if top.kind == "if" and top.results != top.params:
             raise self.err("type mismatch: 'if' without 'else' must not produce values", off)
 
         if top.kind == "func":
@@ -911,6 +1104,7 @@ class Converter:
         self.type_ids: dict[tuple, int] = {}
         self.types: list[FuncType] = []
         self.call_fixups: list[tuple[int, int]] = []
+        self.uses_float = False
 
     def canon_type(self, t: FuncType) -> int:
         key = (t.params, t.results)
@@ -960,6 +1154,13 @@ class Converter:
                 stub_pcs.add(e.emit("UNREACHABLE", body.offset))
                 img.funcs.append(Func(fidx, pc, self.canon_type(t), len(t.params), 0,
                                       len(t.results), 0))
+
+        if self.uses_float:
+            if m.n_imported_funcs > FLOAT_IMPORT:
+                raise Unsupported(f"a module with floats may import at most {FLOAT_IMPORT} "
+                                  "functions")
+            img.imports.append(Import(FLOAT_IMPORT, self.canon_type(FuncType((), (I64,))),
+                                      FLOAT_MODULE, FLOAT_NAME))
 
         entry = {f.wasm_index: f.entry_pc for f in img.funcs}
         for pc, f in self.call_fixups:

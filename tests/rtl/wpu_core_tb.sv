@@ -19,7 +19,24 @@ module wpu_core_tb #(
     initial clk = 1'b0;
     always #5 clk = ~clk;
 
+    // linear memory in (simulated) DDR
+    logic [31:0]  m_axi_araddr, m_axi_awaddr;
+    logic         m_axi_arvalid, m_axi_arready, m_axi_rlast, m_axi_rvalid, m_axi_rready;
+    logic         m_axi_awvalid, m_axi_awready, m_axi_wvalid, m_axi_wready;
+    logic         m_axi_bvalid, m_axi_bready;
+    logic [127:0] m_axi_rdata, m_axi_wdata;
+    logic [15:0]  m_axi_wstrb;
+    logic [1:0]   m_axi_rresp, m_axi_bresp;
+
     wpu_core #(.NCTX(NCTX), .CODE_AW(CODE_AW), .STACK_AW(STACK_AW), .CSTACK_AW(CSTACK_AW),
                .GLOBALS_AW(GLOBALS_AW), .TABLE_AW(TABLE_AW), .MEM_AW(MEM_AW)) u_core (.*);
+
+    wpu_ddr_sim #(.AW(MEM_AW)) u_ddr (.clk, .rst_n,
+        .araddr(m_axi_araddr), .arvalid(m_axi_arvalid), .arready(m_axi_arready),
+        .rdata(m_axi_rdata), .rresp(m_axi_rresp), .rlast(m_axi_rlast), .rvalid(m_axi_rvalid),
+        .rready(m_axi_rready), .awaddr(m_axi_awaddr), .awvalid(m_axi_awvalid),
+        .awready(m_axi_awready), .wdata(m_axi_wdata), .wstrb(m_axi_wstrb),
+        .wvalid(m_axi_wvalid), .wready(m_axi_wready), .bresp(m_axi_bresp),
+        .bvalid(m_axi_bvalid), .bready(m_axi_bready));
 endmodule
 `default_nettype wire

@@ -1,12 +1,14 @@
 // wpu_top: Verilog-2001 wrapper so Vivado IP Integrator can instantiate the
-// SystemVerilog axil_wpu (M4 core, 8 contexts, + AXI4-Lite shell) as a module reference.
-// The attributes make the AXI4-Lite port, clock and reset proper BD interfaces.
+// SystemVerilog axil_wpu (core, 8 contexts, + AXI4-Lite shell) as a module reference.
+// The attributes make the AXI4-Lite slave, the AXI4 memory master (linear memory in
+// DDR through S_AXI_HP0_FPD), clock and reset proper BD interfaces. The master issues
+// 4-beat INCR reads of a 64-byte line and single-beat writes, 16 bytes per beat.
 
 module wpu_top #(
     parameter [31:0] BUILD_ID = 32'h0000_0000
 ) (
     (* X_INTERFACE_INFO = "xilinx.com:signal:clock:1.0 clk CLK" *)
-    (* X_INTERFACE_PARAMETER = "ASSOCIATED_BUSIF s_axil, ASSOCIATED_RESET rst_n" *)
+    (* X_INTERFACE_PARAMETER = "ASSOCIATED_BUSIF s_axil:m_axi, ASSOCIATED_RESET rst_n" *)
     input  wire        clk,
     (* X_INTERFACE_INFO = "xilinx.com:signal:reset:1.0 rst_n RST" *)
     (* X_INTERFACE_PARAMETER = "POLARITY ACTIVE_LOW" *)
@@ -52,21 +54,86 @@ module wpu_top #(
     (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 s_axil RREADY" *)
     input  wire        s_axil_rready,
 
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 m_axi ARADDR" *)
+    (* X_INTERFACE_PARAMETER = "PROTOCOL AXI4, DATA_WIDTH 128, ADDR_WIDTH 32, ID_WIDTH 0, MAX_BURST_LENGTH 4, NUM_READ_OUTSTANDING 1, NUM_WRITE_OUTSTANDING 8" *)
+    output wire [31:0]   m_axi_araddr,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 m_axi ARLEN" *)
+    output wire [7:0]    m_axi_arlen,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 m_axi ARSIZE" *)
+    output wire [2:0]    m_axi_arsize,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 m_axi ARBURST" *)
+    output wire [1:0]    m_axi_arburst,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 m_axi ARCACHE" *)
+    output wire [3:0]    m_axi_arcache,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 m_axi ARPROT" *)
+    output wire [2:0]    m_axi_arprot,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 m_axi ARVALID" *)
+    output wire          m_axi_arvalid,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 m_axi ARREADY" *)
+    input  wire          m_axi_arready,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 m_axi RDATA" *)
+    input  wire [127:0]  m_axi_rdata,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 m_axi RRESP" *)
+    input  wire [1:0]    m_axi_rresp,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 m_axi RLAST" *)
+    input  wire          m_axi_rlast,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 m_axi RVALID" *)
+    input  wire          m_axi_rvalid,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 m_axi RREADY" *)
+    output wire          m_axi_rready,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 m_axi AWADDR" *)
+    output wire [31:0]   m_axi_awaddr,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 m_axi AWLEN" *)
+    output wire [7:0]    m_axi_awlen,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 m_axi AWSIZE" *)
+    output wire [2:0]    m_axi_awsize,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 m_axi AWBURST" *)
+    output wire [1:0]    m_axi_awburst,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 m_axi AWCACHE" *)
+    output wire [3:0]    m_axi_awcache,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 m_axi AWPROT" *)
+    output wire [2:0]    m_axi_awprot,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 m_axi AWVALID" *)
+    output wire          m_axi_awvalid,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 m_axi AWREADY" *)
+    input  wire          m_axi_awready,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 m_axi WDATA" *)
+    output wire [127:0]  m_axi_wdata,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 m_axi WSTRB" *)
+    output wire [15:0]   m_axi_wstrb,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 m_axi WLAST" *)
+    output wire          m_axi_wlast,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 m_axi WVALID" *)
+    output wire          m_axi_wvalid,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 m_axi WREADY" *)
+    input  wire          m_axi_wready,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 m_axi BRESP" *)
+    input  wire [1:0]    m_axi_bresp,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 m_axi BVALID" *)
+    input  wire          m_axi_bvalid,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 m_axi BREADY" *)
+    output wire          m_axi_bready,
+
     output wire        running,        // some context is in the core
     output wire [7:0]  run             // context c is RUNNING (LEDs / ILA)
 );
-    // Board pools (Ultra96-v2, 216 BRAM36), shared by 8 contexts: 64 KiB code,
-    // 16 K stack slots, 1 K frames, 1 K globals, 4 K table entries, 512 KiB linear
-    // memory (one 64 KiB page per context when carved equally).
+    // Board pools (Ultra96-v2, 216 BRAM36), shared by 8 contexts: 512 KiB code (the BRAM linear memory freed),
+    // 16 K stack slots, 1 K frames, 1 K globals, 4 K table entries. Linear memory: a
+    // 64 MiB window in DDR (the manager sets its base), behind a 64 KiB cache.
+    assign m_axi_arlen = 8'd3;    assign m_axi_arsize = 3'd4;  assign m_axi_arburst = 2'b01;
+    assign m_axi_arcache = 4'b0011; assign m_axi_arprot = 3'b000;
+    assign m_axi_awlen = 8'd0;    assign m_axi_awsize = 3'd4;  assign m_axi_awburst = 2'b01;
+    assign m_axi_awcache = 4'b0011; assign m_axi_awprot = 3'b000;
+    assign m_axi_wlast = 1'b1;
     axil_wpu #(
         .ADDR_W     (28),
         .NCTX       (8),
-        .CODE_AW    (16),
+        .CODE_AW    (19),
         .STACK_AW   (14),
         .CSTACK_AW  (10),
         .GLOBALS_AW (10),
         .TABLE_AW   (12),
-        .MEM_AW     (19),
+        .MEM_AW     (26),
         .BUILD_ID   (BUILD_ID)
     ) u_wpu (
         .clk            (clk),
@@ -88,6 +155,24 @@ module wpu_top #(
         .s_axil_rresp   (s_axil_rresp),
         .s_axil_rvalid  (s_axil_rvalid),
         .s_axil_rready  (s_axil_rready),
+        .m_axi_araddr   (m_axi_araddr),
+        .m_axi_arvalid  (m_axi_arvalid),
+        .m_axi_arready  (m_axi_arready),
+        .m_axi_rdata    (m_axi_rdata),
+        .m_axi_rresp    (m_axi_rresp),
+        .m_axi_rlast    (m_axi_rlast),
+        .m_axi_rvalid   (m_axi_rvalid),
+        .m_axi_rready   (m_axi_rready),
+        .m_axi_awaddr   (m_axi_awaddr),
+        .m_axi_awvalid  (m_axi_awvalid),
+        .m_axi_awready  (m_axi_awready),
+        .m_axi_wdata    (m_axi_wdata),
+        .m_axi_wstrb    (m_axi_wstrb),
+        .m_axi_wvalid   (m_axi_wvalid),
+        .m_axi_wready   (m_axi_wready),
+        .m_axi_bresp    (m_axi_bresp),
+        .m_axi_bvalid   (m_axi_bvalid),
+        .m_axi_bready   (m_axi_bready),
         .o_running      (running),
         .o_run          (run)
     );

@@ -26,6 +26,7 @@
         inv_cur: assert (32'(cur) < NCTX);
         inv_idle: assert (loaded == (us != U_IDLE));     // the FSM runs only with a context
         inv_host: assert (hs != 2'd3);
+        inv_us:   assert (us <= U_SWITCH);              // a valid state encoding
     end
 
     // ---- P1 + P2 -----------------------------------------------------------------

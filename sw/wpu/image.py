@@ -23,8 +23,18 @@ FLAG_DEBUG = 1 << 1       # debug build: full forms only, no fusion (D-022)
 NULL_PC = 0xFFFF_FFFF
 NULL_TYPE = 0xFFFF
 
-I32, I64 = 0x7F, 0x7E
-VALTYPE_NAME = {I32: "i32", I64: "i64"}
+I32, I64, F32, F64 = 0x7F, 0x7E, 0x7D, 0x7C
+VALTYPE_NAME = {I32: "i32", I64: "i64", F32: "f32", F64: "f64"}
+
+# Floats are emulated by the host (profile v1, D-057): the converter turns every float
+# operation into a call of this internal import, which the manager binds itself.
+FLOAT_MODULE, FLOAT_NAME = "wpu:internal", "float"
+FLOAT_IMPORT = 63              # its host-call index (the last capability bit)
+
+
+def vmask(t: int) -> int:
+    """Bit mask of a value of type t in a 64-bit stack slot."""
+    return 0xFFFF_FFFF if t in (I32, F32) else 0xFFFF_FFFF_FFFF_FFFF
 
 (S_CODE, S_TYPES, S_FUNCS, S_IMPORTS, S_TABLE, S_MEMORY, S_GLOBALS, S_DATA,
  S_EXPORTS, S_START, S_PCMAP, S_CUSTOM, S_ELEMS) = range(1, 14)
@@ -111,7 +121,7 @@ class Image:
     # -- lookups used by the manager --------------------------------------------
     def func_by_wasm_index(self, idx: int) -> Func | Import:
         for f in self.imports:
-            if f.wasm_index == idx:
+            if f.wasm_index == idx and f.module != FLOAT_MODULE:
                 return f
         for f in self.funcs:
             if f.wasm_index == idx:

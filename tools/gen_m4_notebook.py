@@ -26,15 +26,15 @@ programs to `/home/xilinx/wpu/m4`."""),
     ("code", """import sys, time
 M4 = "/home/xilinx/wpu/m4"
 sys.path.insert(0, M4)
-from pynq import Overlay, MMIO
-from wpu.device import Wpu, MMIOTransport, Program, STATE_NAMES, CMD_HALT, CMD_RESUME
+from pynq import Overlay
+from wpu.device import Wpu, pynq_transport, Program, STATE_NAMES, CMD_HALT, CMD_RESUME
 from wpu.model import Context, TrapError
 from wpu.convert import convert
 from wpu import tenants
 
 ol = Overlay(f"{M4}/wpu.bit")
 ip = ol.ip_dict["wpu_0"]
-wpu = Wpu(MMIOTransport(MMIO(ip["phys_addr"], ip["addr_range"])))
+wpu = Wpu(pynq_transport(ip["phys_addr"], ip["addr_range"]))
 prog = lambda name: open(f"{M4}/programs/{name}.wasm", "rb").read()
 {k: (hex(v) if k in ("ID", "BUILD") else v) for k, v in wpu.info().items()}"""),
     ("md", """## Eight tenants at once

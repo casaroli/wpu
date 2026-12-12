@@ -1,0 +1,55 @@
+;; A wasip1 command written by hand (the C/Rust ones come from wasi-sdk/cargo):
+;; prints its arguments and environment, echoes stdin, uses the clock and random
+;; bytes, then exits with status 7.
+(module
+  (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_read" (func $fd_read (param i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "args_sizes_get" (func $args_sizes_get (param i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "args_get" (func $args_get (param i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "environ_sizes_get" (func $env_sizes (param i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "environ_get" (func $env_get (param i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "clock_time_get" (func $clock (param i32 i64 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "random_get" (func $random (param i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 16) "hello from the WPU\n")
+  ;; write len bytes at ptr to stdout (iov at 0)
+  (func $out (param $ptr i32) (param $len i32)
+    (i32.store (i32.const 0) (local.get $ptr))
+    (i32.store (i32.const 4) (local.get $len))
+    (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8))))
+  ;; print the NUL-separated strings of a buffer, one per line
+  (func $lines (param $p i32) (param $end i32)
+    (local $q i32)
+    (block $done (loop $l
+      (br_if $done (i32.ge_u (local.get $p) (local.get $end)))
+      (local.set $q (local.get $p))
+      (block $z (loop $s
+        (br_if $z (i32.eqz (i32.load8_u (local.get $q))))
+        (local.set $q (i32.add (local.get $q) (i32.const 1))) (br $s)))
+      (i32.store8 (local.get $q) (i32.const 10))
+      (call $out (local.get $p) (i32.sub (i32.add (local.get $q) (i32.const 1)) (local.get $p)))
+      (local.set $p (i32.add (local.get $q) (i32.const 1)))
+      (br $l))))
+  (func (export "_start")
+    (local $n i32) (local $t i64)
+    (call $out (i32.const 16) (i32.const 19))
+    ;; args: count at 64, size at 68, pointers at 1024, strings at 2048
+    (drop (call $args_sizes_get (i32.const 64) (i32.const 68)))
+    (drop (call $args_get (i32.const 1024) (i32.const 2048)))
+    (call $lines (i32.const 2048) (i32.add (i32.const 2048) (i32.load (i32.const 68))))
+    (drop (call $env_sizes (i32.const 64) (i32.const 68)))
+    (drop (call $env_get (i32.const 1024) (i32.const 3072)))
+    (call $lines (i32.const 3072) (i32.add (i32.const 3072) (i32.load (i32.const 68))))
+    ;; echo stdin (up to 256 bytes) through iov at 32
+    (i32.store (i32.const 32) (i32.const 4096))
+    (i32.store (i32.const 36) (i32.const 256))
+    (drop (call $fd_read (i32.const 0) (i32.const 32) (i32.const 1) (i32.const 40)))
+    (call $out (i32.const 4096) (i32.load (i32.const 40)))
+    ;; the clock must be after 2020; random bytes must not all be zero
+    (drop (call $clock (i32.const 0) (i64.const 1000) (i32.const 48)))
+    (drop (call $random (i32.const 56) (i32.const 8)))
+    (if (i64.lt_u (i64.load (i32.const 48)) (i64.const 1577836800000000000)) (then unreachable))
+    (if (i64.eqz (i64.load (i32.const 56))) (then unreachable))
+    (call $exit (i32.const 7))
+    unreachable))

@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from wpu.convert import ConvertError, InvalidModule, Unsupported, convert
-from wpu.image import Image
+from wpu.image import FLOAT_MODULE, Image
 from wpu.isa import Trap
 from wpu.model import Context, TrapError
 
@@ -28,14 +28,25 @@ TRAP_TEXT = {
     "uninitialized element": {"INDIRECT_NULL"},
     "indirect call type mismatch": {"INDIRECT_TYPE"},
     "call stack exhausted": {"STACK_OVERFLOW", "CALL_DEPTH"},
+    "invalid conversion to integer": {"BAD_CONVERSION"},
 }
-INT_TYPES = {"i32", "i64"}
+INT_TYPES = {"i32", "i64", "f32", "f64"}       # the value types of profile v1
 
 
 def _bits(v: dict) -> int:
     """A spec value as its unsigned bit pattern (wasm-tools writes signed decimals,
     wast2json unsigned ones)."""
-    return int(v["value"]) & ((1 << 32) - 1 if v["type"] == "i32" else (1 << 64) - 1)
+    return int(v["value"]) & ((1 << 32) - 1 if v["type"] in ("i32", "f32") else (1 << 64) - 1)
+
+
+def _matches(got: int, e: dict) -> bool:
+    """`got` against an expected value; NaN patterns accept any NaN of the type
+    (canonical NaNs are a subset; the manager's float import makes canonical ones)."""
+    if str(e.get("value", "")).startswith("nan:"):
+        if e["type"] == "f32":
+            return (got >> 23 & 0xFF) == 0xFF and got & 0x7F_FFFF != 0
+        return (got >> 52 & 0x7FF) == 0x7FF and got & 0xF_FFFF_FFFF_FFFF != 0
+    return got == _bits(e)
 
 
 @dataclass
@@ -59,6 +70,8 @@ def _spectest_hosts(img: Image) -> dict[int, object] | None:
     """spectest.print* are the only imports the suite uses that we can satisfy."""
     hosts = {}
     for im in img.imports:
+        if im.module == FLOAT_MODULE:
+            continue                    # the model binds the float import itself
         if im.module == "spectest" and im.name.startswith("print"):
             hosts[im.wasm_index] = lambda args: []
         else:
@@ -210,8 +223,9 @@ def run_file(json_path: Path) -> Result:
             res.fail(line, f"export {act['field']!r} not found")
             continue
         if t == "assert_return":
-            want = [_bits(e) for e in expected]
-            if got == want:
+            want = [e.get("value") if str(e.get("value", "")).startswith("nan:") else _bits(e)
+                    for e in expected]
+            if len(got) == len(expected) and all(_matches(g, e) for g, e in zip(got, expected)):
                 res.passed += 1
             else:
                 res.fail(line, f"{act['field']}{tuple(a['value'] for a in args)}: got {got}, want {want}")

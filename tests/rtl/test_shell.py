@@ -33,8 +33,8 @@ from wpu.device import Transport  # noqa: E402
 BUILD = ROOT / "build" / "sim" / "shell"
 CORPUS = Path(os.environ.get("WPU_CORPUS", ROOT / "build" / "corpus" / "m1.pkl"))
 BUILD_ID = 0x5157_0001
-BOARD = {"NCTX": 8, "CODE_AW": 16, "STACK_AW": 14, "CSTACK_AW": 10, "GLOBALS_AW": 10,
-         "TABLE_AW": 12, "MEM_AW": 19}
+BOARD = {"NCTX": 8, "CODE_AW": 19, "STACK_AW": 14, "CSTACK_AW": 10, "GLOBALS_AW": 10,
+         "TABLE_AW": 12, "MEM_AW": 26}
 
 
 class AxiSim(Transport):
@@ -46,6 +46,9 @@ class AxiSim(Transport):
         self.clk = dut.clk
         self.lock = Lock()
         self.ops = 0
+
+    def ddr_window(self, win: int) -> tuple[int, int]:
+        return 0, win                         # tests/rtl/wpu_ddr_sim.sv at address 0
 
     async def _read(self, addr: int) -> int:
         d = self.dut
@@ -275,7 +278,8 @@ def test_shell_verilator():
     runner = get_runner("verilator")
     runner.build(
         sources=[ROOT / "rtl/core/wpu_isa_pkg.sv", ROOT / "rtl/core/wpu_ram2.sv",
-                 ROOT / "rtl/core/wpu_core.sv", ROOT / "rtl/shell/axi/axil_wpu.sv",
+                 ROOT / "rtl/core/wpu_mcache.sv", ROOT / "rtl/core/wpu_core.sv",
+                 ROOT / "rtl/shell/axi/axil_wpu.sv", ROOT / "tests/rtl/wpu_ddr_sim.sv",
                  ROOT / "tests/rtl/wpu_shell_tb.sv"],
         hdl_toplevel="wpu_shell_tb",
         parameters=dict(BOARD, BUILD_ID=BUILD_ID),

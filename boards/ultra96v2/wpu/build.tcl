@@ -25,6 +25,7 @@ set_property board_part $board [current_project]
 add_files -norecurse [list \
     $root/rtl/core/wpu_isa_pkg.sv \
     $root/rtl/core/wpu_ram2.sv \
+    $root/rtl/core/wpu_mcache.sv \
     $root/rtl/core/wpu_core.sv \
     $root/rtl/shell/axi/axil_wpu.sv \
     $root/boards/ultra96v2/wpu/wpu_top.v]
@@ -39,6 +40,8 @@ set_property -dict [list \
     CONFIG.PSU__USE__M_AXI_GP0 1 \
     CONFIG.PSU__USE__M_AXI_GP1 0 \
     CONFIG.PSU__USE__M_AXI_GP2 0 \
+    CONFIG.PSU__USE__S_AXI_GP2 1 \
+    CONFIG.PSU__SAXIGP2__DATA_WIDTH 128 \
     CONFIG.PSU__FPGA_PL0_ENABLE 1 \
     CONFIG.PSU__CRL_APB__PL0_REF_CTRL__FREQMHZ $mhz \
 ] $ps
@@ -55,6 +58,17 @@ apply_bd_automation -rule xilinx.com:bd_rule:axi4 -config [list \
 # The PS master's own clock input comes from pl_clk0 as well.
 if {[llength [get_bd_nets -of_objects [get_bd_pins zynq_ps/maxihpm0_fpd_aclk]]] == 0} {
     connect_bd_net [get_bd_pins zynq_ps/pl_clk0] [get_bd_pins zynq_ps/maxihpm0_fpd_aclk]
+}
+
+# The memory master into DDR through S_AXI_HP0_FPD (non-coherent, 128-bit).
+apply_bd_automation -rule xilinx.com:bd_rule:axi4 -config [list \
+    Clk_master "/zynq_ps/pl_clk0 ($mhz MHz)" \
+    Clk_slave  "/zynq_ps/pl_clk0 ($mhz MHz)" Clk_xbar {Auto} \
+    Master {/wpu_0/m_axi} Slave {/zynq_ps/S_AXI_HP0_FPD} \
+    ddr_seg {Auto} intc_ip {New AXI SmartConnect} master_apm {0}] \
+    [get_bd_intf_pins zynq_ps/S_AXI_HP0_FPD]
+if {[llength [get_bd_nets -of_objects [get_bd_pins zynq_ps/saxihp0_fpd_aclk]]] == 0} {
+    connect_bd_net [get_bd_pins zynq_ps/pl_clk0] [get_bd_pins zynq_ps/saxihp0_fpd_aclk]
 }
 
 assign_bd_address

@@ -17,8 +17,8 @@ cover: depth 40
 smtbmc yices
 
 [script]
-prove: read_slang -DFORMAL --top wpu_core -G NCTX=3 -G CODE_AW=8 -G STACK_AW=5 -G CSTACK_AW=3 -G GLOBALS_AW=3 -G TABLE_AW=3 -G MEM_AW=8 -G NBP=1 -G NWP=1 wpu_isa_pkg.sv wpu_ram2_any.sv wpu_core.sv
-cover: read_slang -DFORMAL --top wpu_core -G NCTX=3 -G CODE_AW=8 -G STACK_AW=5 -G CSTACK_AW=3 -G GLOBALS_AW=3 -G TABLE_AW=3 -G MEM_AW=8 -G NBP=1 -G NWP=1 wpu_isa_pkg.sv wpu_ram2_any.sv wpu_core.sv
+prove: read_slang -DFORMAL --top wpu_core -G NCTX=3 -G CODE_AW=8 -G STACK_AW=5 -G CSTACK_AW=3 -G GLOBALS_AW=3 -G TABLE_AW=3 -G MEM_AW=8 -G CACHE_AW=1 -G NBP=1 -G NWP=1 wpu_isa_pkg.sv wpu_ram2_any.sv wpu_mcache.sv wpu_core.sv
+cover: read_slang -DFORMAL --top wpu_core -G NCTX=3 -G CODE_AW=8 -G STACK_AW=5 -G CSTACK_AW=3 -G GLOBALS_AW=3 -G TABLE_AW=3 -G MEM_AW=8 -G CACHE_AW=1 -G NBP=1 -G NWP=1 wpu_isa_pkg.sv wpu_ram2_any.sv wpu_mcache.sv wpu_core.sv
 prep -top wpu_core
 memory_map
 opt -fast
@@ -26,5 +26,6 @@ opt -fast
 [files]
 ../rtl/core/wpu_isa_pkg.sv
 wpu_ram2_any.sv
+../rtl/core/wpu_mcache.sv
 ../rtl/core/wpu_core.sv
 ../rtl/core/wpu_core_props.svh

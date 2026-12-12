@@ -1,0 +1,75 @@
+# WASI preview 1 on the WPU (R1)
+
+Unmodified programs built for `wasm32-wasip1` run on the WPU: an ordinary C program
+built with wasi-sdk at default flags, and an ordinary Rust program built with cargo.
+The same path works on the reference model, on the simulated core and on the board.
+
+## How a WASI call runs
+
+1. The converter turns each import into a `HOSTCALL` with its index. Only the
+   imports the manager grants are in the context's capability bitmap (D-010). A call
+   to any other import traps `IMPORT_DENIED` in hardware.
+2. At the `HOSTCALL` the context stops in state `HOSTCALL`, and the other contexts
+   keep running. The manager's thread for that context reads the arguments from the
+   operand stack.
+3. `sw/wpu/wasi.py` runs the function against the context's linear memory, which is
+   reached through the host port (`DeviceMemory`; on the model, `ModelMemory`). It
+   writes the result and resumes the context.
+4. `proc_exit` ends the run: the manager sets the stopped context back to READY. A
+   function can also end its call with a trap (`Device.host_trap`: TRAP, then
+   STATE = TRAPPED).
+
+## Functions
+
+| Group | Functions | Notes |
+|---|---|---|
+| args, environment | `args_*`, `environ_*` | given per instance |
+| stdio | `fd_write`, `fd_read`, `fd_fdstat_get`, `fd_filestat_get`, `fd_close`, `fd_seek`, `fd_tell`, `fd_sync`, `fd_fdstat_set_flags` | fds 0–2 only; others answer BADF |
+| file system | `fd_prestat_*`, `path_*`, `fd_readdir` | no preopened directories yet: BADF / NOTCAPABLE |
+| time, random | `clock_time_get`, `clock_res_get`, `random_get` | can be replaced by deterministic sources (tests) |
+| scheduling, exit | `sched_yield`, `poll_oneoff` (clock subscriptions only), `proc_exit`, `proc_raise` (NOSYS) | |
+
+## Floats
+
+Profile v1 accepts f32/f64 (D-063). Loads, stores, constants, reinterpretations, abs
+and neg are native bit operations. Arithmetic, comparisons and conversions become
+calls of the internal import `wpu:internal.float` (host-call index 63), and the
+manager computes them with `sw/wpu/flt.py`. That code passes every float case in the
+spec suite, with canonical NaNs. `textstats` makes about 200 such calls and `primes`
+about 30. A float unit in the core is a later decision (`roadmap.md` §5.1).
+
+## Running
+
+```
+make wasi-progs                                   # build tests/wasi/* into build/board/wasi
+.venv/bin/python tools/wasi_run.py --env USER=me build/board/wasi/primes.wasm 20000
+.venv/bin/python tools/wasi_run.py --stdin - build/board/wasi/textstats.wasm < file.txt
+sudo python3 wasi_run.py --board wasi/primes.wasm     # on the board
+sudo python3 wasi_demo.py                             # on the board: the R1 demo
+```
+
+`tools/board/wasi_demo.py` runs seven tenants at once, one per hardware context:
+- the C program twice, with different input;
+- the Rust program twice;
+- the hand-written `hello.wat`;
+- two hostile tenants:
+  - `snoop` walks out of its memory and must trap `OOB_MEMORY`;
+  - `spin` never stops and must end on `FUEL`.
+
+Each well-behaved tenant must print exactly what it prints when it runs alone. The
+fence and DDR-window counters must stay at 0. Tenants running the same program share
+one code region: the core never writes code, and each descriptor bounds its own
+fetches.
+
+Tests: `tests/sw/test_flt.py` (floats against the spec) and the core test `wasi`.
+The core test compares the hand-written, C and Rust programs on the core against the
+model.
+
+## Limits (to do)
+
+- No file system: preopens and `path_*` come next, backed by a directory per tenant.
+- The bytes WASI writes into linear memory are not in the host-call log, so replay
+  of a WASI program is not exact yet (D-019).
+- Memory access goes through the host port, one 32-bit word per transaction. Direct
+  DDR access from the manager is the R1 follow-up (`roadmap.md` §4).
+- The manager is Python. The native manager is the last R1 item.

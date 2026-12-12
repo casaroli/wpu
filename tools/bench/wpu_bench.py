@@ -120,11 +120,11 @@ def main() -> int:
     ap.add_argument("--json", default=str(HERE / "bench-results.json"))
     args = ap.parse_args()
 
-    from pynq import MMIO, Overlay
-    from wpu.device import MMIOTransport, Wpu
+    from pynq import Overlay
+    from wpu.device import Wpu, pynq_transport
     ol = Overlay(args.bit)
     ip = ol.ip_dict["wpu_0"]
-    wpu = Wpu(MMIOTransport(MMIO(ip["phys_addr"], ip["addr_range"])))
+    wpu = Wpu(pynq_transport(ip["phys_addr"], ip["addr_range"]))
     mhz = wpu.contexts[0].clock_hz / 1e6
     try:
         a53 = int(Path("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq").read_text()) / 1e3

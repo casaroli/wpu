@@ -117,6 +117,22 @@ Design in `prototype-plan.md` §2.8 (D-014 to D-016). The plan:
 - **Measure:** hit rate, miss cost, and the benchmarks again. Lift the corpus limits
   ("initial memory too large").
 
+**Status (2026-12-12).** Built: `wpu_mcache` (D-062), write-through with a merging
+write buffer, 64 KiB direct-mapped; the PL-side window `DDR_BASE`/`DDR_SIZE` as the
+second barrier (formal: no AXI address outside it); host and FILL go through the
+cache, so the host port stays the manager's path for now. Freed BRAM: the code pool
+grows to 512 KiB (wasip1 programs convert to 130–360 KB). Not yet: the arbiter for
+several masters (one master today), dirty-page bits, direct host access to DDR,
+XMPU/SMMU, the measurements on the board.
+
+**Status of §5.1/§5.2 (2026-12-12).** Profile v1 in the converter (D-063): floats via
+the manager, multi-value, typed select, saturating conversions, bulk copy/fill;
+spec suite 26,421 assertions pass. WASI preview 1 in the Python manager
+(`sw/wpu/wasi.py`): stdio, args, environ, clocks, random, poll on clocks, exit; no
+file system yet. An unmodified C program (wasi-sdk 35, `-O2`, libc, malloc, qsort,
+printf of floats) and a Rust program (1.100, `wasm32-wasip1`, std, HashMap, f64) give
+Wasmtime's output.
+
 ## 5. R1 to R3: core features
 
 ### 5.1 Profile v1: what toolchains emit by default (D-057)

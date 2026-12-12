@@ -236,10 +236,12 @@ def test_unreachable_and_start():
 
 
 @pytest.mark.parametrize("src,msg", [
-    ('(module (func (param f32)))', "f32"),
-    ('(module (func (result i32 i32) i32.const 1 i32.const 2))', "multi-value"),
-    ('(module (memory 1) (func i32.const 0 i32.const 0 i32.const 0 memory.fill))', "0xFC"),
-    ('(module (func (result i32) i32.const 1 f32.convert_i32_s i32.trunc_f32_s))', "floating"),
+    ('(module (func (param v128)))', "v128"),
+    ('(module (func (result i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)'
+     ' unreachable))', "more than 15 results"),
+    ('(module (memory 1) (data "x") (func i32.const 0 i32.const 0 i32.const 0 '
+     'memory.init 0))', "passive data"),
+    ('(module (table 1 funcref) (func (result i32) table.size 0))', "table.size"),
     ('(module (import "a" "b" (memory 1)))', "memory imports"),
 ])
 def test_unsupported_features_are_rejected_clearly(src, msg):

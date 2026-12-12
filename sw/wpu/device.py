@@ -25,13 +25,15 @@ Also here:
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import threading
 import time
 from dataclasses import dataclass, field
 
-from .image import I32, Image, Import
+from . import flt
+from .image import FLOAT_IMPORT, FLOAT_MODULE, Image, Import, vmask
 from .isa import Trap
-from .model import PAGE, Context, Halted, Preempted, TrapError
+from .model import FLOAT_TRAPS, PAGE, Context, Halted, Preempted, TrapError
 
 M32, M64 = (1 << 32) - 1, (1 << 64) - 1
 
@@ -42,7 +44,8 @@ REG, CODE, STACK, CSTACK, GLOBALS, TABLE, MEM = (0x0 << 24, 0x1 << 24, 0x2 << 24
 G = dict(ID=0x000, VERSION=0x004, NCTX=0x008, BUILD=0x00C, CODE_MAX=0x010, STACK_MAX=0x014,
          CSTACK_MAX=0x018, GLOBALS_MAX=0x01C, TABLE_MAX=0x020, MEM_MAX=0x024, CYC_LO=0x028,
          CYC_HI=0x02C, QUANTUM=0x030, CUR=0x034, STATES0=0x038, STATES1=0x03C,
-         FENCE=0x040, SWITCHES=0x044, FILL_BUSY=0x048, NDBG=0x04C)
+         FENCE=0x040, SWITCHES=0x044, FILL_BUSY=0x048, NDBG=0x04C, DDR_BASE=0x050,
+         DDR_SIZE=0x054, MCACHE=0x058, MEM_WIN=0x05C)
 BP, WP = 0x100, 0x180           # + 16*i: breakpoint / watchpoint registers
 # per-context registers: 0x1000 + 0x100*c + offset
 CTX_REGS = 0x1000
@@ -61,7 +64,7 @@ CTRL_STEP, CTRL_FUEL, CTRL_STOP, CTRL_YIELD = 1, 2, 4, 8
 DBG_NAMES = {1: "BRK", 2: "STEP", 3: "STOP", 4: "HALT", 5: "BREAKPOINT", 6: "WATCHPOINT",
              7: "ENTRY"}
 CORE_ID = 0x57505531
-VERSION = 4
+VERSION = 5
 CAPS = ("CODE_MAX", "STACK_MAX", "CSTACK_MAX", "GLOBALS_MAX", "TABLE_MAX", "MEM_MAX")
 # pool -> (region address, bytes per unit, base register, limit register)
 POOLS = {"CODE_MAX": (CODE, 1, "CODE_BASE", "CODE_LEN"),
@@ -117,6 +120,12 @@ class Transport:
         for i, w in enumerate(words):
             self.write(addr + 4 * i, w)
 
+    def ddr_window(self, win: int) -> tuple[int, int]:
+        """(physical base, bytes) of DDR the WPU may use for linear memory, at most
+        `win` bytes (the core's window). There is no default: physical address 0 is
+        the Linux kernel on the board."""
+        raise NotImplementedError("this transport has no DDR window for linear memory")
+
     def wait_stop(self, ctx: int, timeout_s: float) -> bool:
         """Wait until context `ctx` is not RUNNING; False on timeout."""
         end = time.monotonic() + timeout_s
@@ -132,8 +141,14 @@ class MMIOTransport(Transport):
     with a uint32 numpy `array` over the window). Element-wise accesses only: bulk
     numpy copies may use wide or unaligned loads, which fault on device memory."""
 
-    def __init__(self, mmio):
+    def __init__(self, mmio, ddr=None):
         self.a = mmio.array
+        self.ddr = ddr          # a PYNQ buffer (pynq.allocate) for linear memory
+
+    def ddr_window(self, win: int) -> tuple[int, int]:
+        if self.ddr is None:
+            raise RuntimeError("MMIOTransport needs a DDR buffer (pynq.allocate) for memory")
+        return int(self.ddr.physical_address), min(win, self.ddr.nbytes) & ~63
 
     def read(self, addr: int) -> int:
         return int(self.a[addr >> 2])
@@ -149,6 +164,16 @@ class MMIOTransport(Transport):
         a, b = self.a, addr >> 2
         for i, w in enumerate(words):
             a[b + i] = w
+
+
+def pynq_transport(phys_addr: int, addr_range: int, mem_bytes: int = 64 << 20):
+    """The board's transport: the AXI-Lite window of the WPU, plus a contiguous DDR
+    buffer (PYNQ CMA) that becomes the linear-memory window (R1). Keep the returned
+    transport alive while the WPU runs: it owns the buffer."""
+    import numpy as np
+    from pynq import MMIO, allocate
+    ddr = allocate(shape=(mem_bytes,), dtype=np.uint8)
+    return MMIOTransport(MMIO(phys_addr, addr_range), ddr=ddr)
 
 
 # ------------------------------------------------------------------------ chip
@@ -187,12 +212,19 @@ class Wpu:
     def __init__(self, t: Transport, clock_hz: float = 100e6):
         self.t = t
         self.clock_hz = clock_hz
+        if self.g("DDR_SIZE") == 0:          # linear memory: set the DDR window once
+            base, size = t.ddr_window(self.g("MEM_WIN"))
+            self.gset("DDR_BASE", base)
+            self.gset("DDR_SIZE", size)
         self.caps = {k: self.g(k) for k in CAPS}
         self.nctx = self.g("NCTX")
         nd = self.g("NDBG")
         self.nbp, self.nwp = nd & 0xFFFF, nd >> 16
         self.pools = {k: Pool(v, 4 if k in ("CODE_MAX", "MEM_MAX") else 1)
                       for k, v in self.caps.items()}
+        # code regions shared by contexts running the same code: key -> [base, users,
+        # written]
+        self.shared_code: dict[bytes, list] = {}
         self.contexts = [Device(self, c) for c in range(self.nctx)]
 
     def g(self, name: str) -> int:
@@ -313,6 +345,7 @@ class Device:
         self.clock_hz = wpu.clock_hz
         self.rbase = REG | CTX_REGS | index << 8
         self.allocated = False
+        self.code_key: bytes | None = None
         self.bases: dict[str, int] = {}
         self.caps = {k: 0 for k in CAPS}
         self.CODE, self.STACK, self.CSTACK = CODE, STACK, CSTACK
@@ -326,17 +359,30 @@ class Device:
         self.replay_log: dict[int, HostEvent] | None = None   # answers when re-executing
 
     # ------------------------------------------------------------ regions
-    def allocate(self, sizes: dict) -> None:
-        """Give this context a region of each pool (sizes keyed like CAPS)."""
+    def allocate(self, sizes: dict, code_key: bytes | None = None) -> None:
+        """Give this context a region of each pool (sizes keyed like CAPS). With
+        `code_key` (a hash of the image's code) contexts running the same code share
+        one code region: the core never writes code, and each context's descriptor
+        still bounds its own fetches."""
         self.release()
         got = {}
+        shared = self.wpu.shared_code.get(code_key) if code_key is not None else None
         for k in CAPS:
+            if k == "CODE_MAX" and shared is not None:
+                got[k] = shared[0]
+                continue
             b = self.wpu.pools[k].alloc(sizes.get(k, 0))
             if b is None:
                 for kk, bb in got.items():
-                    self.wpu.pools[kk].free(bb)
+                    if not (kk == "CODE_MAX" and shared is not None):
+                        self.wpu.pools[kk].free(bb)
                 raise MemoryError(f"context {self.index}: no room for {sizes[k]} in {k}")
             got[k] = b
+        if code_key is not None:
+            if shared is None:
+                shared = self.wpu.shared_code[code_key] = [got["CODE_MAX"], 0, False]
+            shared[1] += 1
+        self.code_key = code_key
         self.bases, self.caps, self.allocated = got, {k: sizes.get(k, 0) for k in CAPS}, True
         if self.state == S_RUNNING:
             self.set("CMD", CMD_HALT)
@@ -359,6 +405,13 @@ class Device:
         self.fill_zero(0, self.caps["MEM_MAX"])
         for k, (_, _, breg, _) in POOLS.items():
             self.set(breg, self.bases[k])       # limits back to 0
+            if k == "CODE_MAX" and self.code_key is not None:
+                sh = self.wpu.shared_code[self.code_key]
+                sh[1] -= 1
+                if sh[1] == 0:                  # its last user: the region goes back
+                    del self.wpu.shared_code[self.code_key]
+                    self.wpu.pools[k].free(self.bases[k])
+                continue
             self.wpu.pools[k].free(self.bases[k])
         self.set64("CAP", 0)
         self.set("DEBUG", 0)
@@ -446,8 +499,12 @@ class Device:
             self.set("CMD", CMD_HALT)
             self.t.wait_stop(self.index, 1.0)
         self.set("STATE", S_READY)
-        self.t.write_block(self.CODE, [int.from_bytes(code[i:i + 4], "little")
-                                       for i in range(0, len(code), 4)])
+        sh = self.wpu.shared_code.get(self.code_key) if self.code_key is not None else None
+        if sh is None or not sh[2]:             # shared code is written once
+            self.t.write_block(self.CODE, [int.from_bytes(code[i:i + 4], "little")
+                                           for i in range(0, len(code), 4)])
+            if sh is not None:
+                sh[2] = True
         self.set("CODE_LEN", len(img.code))
         self.wr64_block(self.GLOBALS, [g & M64 for g in ctx.globals])
         self.set("N_GLOBALS", len(ctx.globals))
@@ -464,6 +521,9 @@ class Device:
         self.mem_max_pages = min(ctx.mem_max_pages, self.caps["MEM_MAX"] // PAGE)
         self.set("STACK_LIM", ctx.stack_slots)
         self.set("CSTACK_LIM", ctx.call_depth)
+        if any(im.module == FLOAT_MODULE for im in img.imports):
+            imports = {**imports, FLOAT_IMPORT: flt.host}       # floats: the manager's own
+            import_cap |= 1 << FLOAT_IMPORT
         cap = import_cap & sum(1 << k for k in imports if k < 64)
         self.set64("CAP", cap)
         self.set("DEBUG", int(debug))
@@ -478,7 +538,7 @@ class Device:
     # ------------------------------------------------------------ calls
     def prepare(self, entry: int, args, ptypes, fuel: int | None, ctrl: int = 0) -> None:
         """Set up an INVOKE: arguments in stack slots 0.., an empty frame, SIG = 0."""
-        self.wr64_block(self.STACK, [a & (M32 if t == I32 else M64)
+        self.wr64_block(self.STACK, [a & vmask(t)
                                      for a, t in zip(args, ptypes)])
         self.set("SP", len(args))
         self.set("FP", 0)
@@ -512,9 +572,10 @@ class Device:
                                f"(pc {self.reg('PC'):#x}, retired {self.retired})")
             st = self.state
             if st == S_HOSTCALL:
-                self._hostcall()
-                self.command(CMD_RESUME)
-                continue
+                if self._hostcall():
+                    self.command(CMD_RESUME)
+                    continue
+                return self.state                # answered with a trap
             if st == S_HALTED and step_through:
                 self.command(CMD_RESUME)
                 continue
@@ -523,7 +584,7 @@ class Device:
     def outcome(self, st: int, rtypes) -> Outcome:
         if st == S_DONE:
             vals = self.rd64_block(self.STACK, len(rtypes))
-            return Outcome("ok", tuple(v & (M32 if t == I32 else M64)
+            return Outcome("ok", tuple(v & vmask(t)
                                        for v, t in zip(vals, rtypes)))
         if st == S_TRAPPED:
             return Outcome("trap", trap=self.reg("TRAP"), pc=self.reg("TRAP_PC"),
@@ -543,7 +604,8 @@ class Device:
             return Outcome("aborted")
         return self.outcome(st, rtypes)
 
-    def _hostcall(self) -> None:
+    def _hostcall(self) -> bool:
+        """Serve the host call. False: the manager answered it with a trap."""
         sp = self.reg("SP")
         ret = self.retired
         logged = self.replay_log.get(ret) if self.replay_log is not None else None
@@ -564,7 +626,7 @@ class Device:
             elif (logged.kind, logged.args, logged.results) != (1, (delta,), (r,)):
                 raise Mismatch(f"re-execution: memory.grow({delta}) = {r} at {ret}, "
                                f"the log has {logged}")
-            return
+            return True
         idx = self.reg("HC_IDX")
         nargs, nres = self.reg("HC_NARGS"), self.reg("HC_NRES")
         args = tuple(self.rd64_block(self.STACK + 8 * sp, nargs))
@@ -573,16 +635,26 @@ class Device:
                 raise Mismatch(f"re-execution made host call {idx}{args} at {ret}, "
                                f"the log has {logged.index}{logged.args}")
             self.wr64_block(self.STACK + 8 * sp, logged.results)
-            return
+            return True
         if idx not in self.imports:
             raise Mismatch(f"device made host call {idx}, which the manager did not grant")
         rtypes = self.result_types.get(idx, ())
-        res = [v & (M32 if t == I32 else M64)
-               for v, t in zip(self.imports[idx](list(args)), rtypes)]
+        try:
+            out = self.imports[idx](list(args))
+        except flt.FloatTrap as e:
+            self.host_trap(FLOAT_TRAPS[e.kind])
+            return False
+        res = [v & vmask(t) for v, t in zip(out, rtypes)]
         if len(res) != nres:
             raise HostAbort(f"host function {idx} returned {len(res)} values, expected {nres}")
         self.wr64_block(self.STACK + 8 * sp, res)
         self.log.append(HostEvent(ret, 0, idx, args, tuple(res)))
+        return True
+
+    def host_trap(self, code: int) -> None:
+        """End the stopped context with a trap the manager decided (TRAP_PC = PC)."""
+        self.set("TRAP", int(code))
+        self.set("STATE", S_TRAPPED)
 
     # ------------------------------------------------------------ checkpoints
     def snapshot(self) -> Snapshot:
@@ -885,7 +957,8 @@ class Program:
 
     def __init__(self, wpu: Wpu, module, imports: dict | None = None,
                  stack_slots: int = 2048, call_depth: int = 128, max_pages: int = 1,
-                 ctx: int | None = None, debug: bool = True, name: str = ""):
+                 ctx: int | None = None, debug: bool = True, name: str = "",
+                 share_code: bool = True):
         if isinstance(module, (bytes, bytearray)):
             from .convert import convert
             module = convert(bytes(module))
@@ -897,7 +970,8 @@ class Program:
         pages = max(max_pages, img.memory[0] if img.memory else 0) if img.memory else 0
         dev.allocate({"CODE_MAX": -(-len(img.code) // 4) * 4, "STACK_MAX": stack_slots,
                       "CSTACK_MAX": call_depth, "GLOBALS_MAX": len(img.globals),
-                      "TABLE_MAX": img.table_size or 0, "MEM_MAX": pages * PAGE})
+                      "TABLE_MAX": img.table_size or 0, "MEM_MAX": pages * PAGE},
+                     code_key=hashlib.sha256(bytes(img.code)).digest() if share_code else None)
         mctx = Context(dataclasses.replace(img, start=None), imports=self.host,
                        stack_slots=stack_slots, call_depth=call_depth, max_pages=pages)
         self.dev, self.wpu, self.image = dev, wpu, img

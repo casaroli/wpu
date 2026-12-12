@@ -30,6 +30,9 @@ class PortSim(Transport):
         self.lock = Lock()
         self.ops = 0
 
+    def ddr_window(self, win: int) -> tuple[int, int]:
+        return 0, win                         # tests/rtl/wpu_ddr_sim.sv at address 0
+
     async def _xfer(self, we: bool, addr: int, data: int = 0) -> int:
         d = self.dut
         async with self.lock:

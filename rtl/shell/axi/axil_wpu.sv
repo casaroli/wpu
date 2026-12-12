@@ -2,7 +2,7 @@
 //
 // Bridges AXI4-Lite to the core's request/acknowledge host port. The AXI byte address
 // is the host-port address: the 256 MiB window holds the core's regions at
-// 0x0000000 (registers), 0x1000000 (code pool) ... 0x8000000 (linear-memory pool); see
+// 0x0000000 (registers), 0x1000000 (code pool) ... 0x8000000 (linear memory, in DDR); see
 // rtl/core/wpu_core.sv and docs/core.md.
 //
 // 32-bit accesses only: a write whose WSTRB is not 4'hF is acknowledged and dropped
@@ -20,7 +20,7 @@ module axil_wpu #(
     parameter int CSTACK_AW  = 10,
     parameter int GLOBALS_AW = 10,
     parameter int TABLE_AW   = 12,
-    parameter int MEM_AW     = 19,
+    parameter int MEM_AW     = 26,     // linear-memory window in DDR
     parameter logic [31:0] BUILD_ID = 32'h0
 ) (
     input  wire               clk,
@@ -45,6 +45,26 @@ module axil_wpu #(
     output logic              s_axil_rvalid,
     input  wire               s_axil_rready,
 
+    // linear memory in DDR (AXI4 master, 128-bit; see rtl/core/wpu_mcache.sv)
+    output logic [31:0]       m_axi_araddr,
+    output logic              m_axi_arvalid,
+    input  wire               m_axi_arready,
+    input  wire  [127:0]      m_axi_rdata,
+    input  wire  [1:0]        m_axi_rresp,
+    input  wire               m_axi_rlast,
+    input  wire               m_axi_rvalid,
+    output logic              m_axi_rready,
+    output logic [31:0]       m_axi_awaddr,
+    output logic              m_axi_awvalid,
+    input  wire               m_axi_awready,
+    output logic [127:0]      m_axi_wdata,
+    output logic [15:0]       m_axi_wstrb,
+    output logic              m_axi_wvalid,
+    input  wire               m_axi_wready,
+    input  wire  [1:0]        m_axi_bresp,
+    input  wire               m_axi_bvalid,
+    output logic              m_axi_bready,
+
     output logic              o_running,
     output logic [NCTX-1:0]   o_run
 );
@@ -55,7 +75,11 @@ module axil_wpu #(
     wpu_core #(.NCTX(NCTX), .CODE_AW(CODE_AW), .STACK_AW(STACK_AW), .CSTACK_AW(CSTACK_AW),
                .GLOBALS_AW(GLOBALS_AW), .TABLE_AW(TABLE_AW), .MEM_AW(MEM_AW),
                .BUILD_ID(BUILD_ID)) u_core (
-        .clk, .rst_n, .h_valid, .h_we, .h_addr, .h_wdata, .h_ready, .h_rdata, .o_running, .o_run);
+        .clk, .rst_n, .h_valid, .h_we, .h_addr, .h_wdata, .h_ready, .h_rdata, .o_running, .o_run,
+        .m_axi_araddr, .m_axi_arvalid, .m_axi_arready, .m_axi_rdata, .m_axi_rresp, .m_axi_rlast,
+        .m_axi_rvalid, .m_axi_rready, .m_axi_awaddr, .m_axi_awvalid, .m_axi_awready,
+        .m_axi_wdata, .m_axi_wstrb, .m_axi_wvalid, .m_axi_wready, .m_axi_bresp, .m_axi_bvalid,
+        .m_axi_bready);
 
     // ---------------------------------------------------------------- AXI side
     logic              aw_have, w_have, ar_have;

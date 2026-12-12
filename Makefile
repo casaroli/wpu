@@ -11,6 +11,8 @@
 #   make wpu           M4: build the 8-context overlay for the Ultra96-v2 (Vivado, batch)
 #   make board-test    M4: copy the overlay and tests to the board and run them there
 #   make board-notebook M4: install the demo notebook in the board's Jupyter and execute it
+#   make wasi-progs    R1: build the WASI demo programs (wasi-sdk, cargo)
+#   make board-wasi    R1: run unmodified WASI programs, several tenants at once, on the board
 #   make clean         remove build/
 
 SHELL      := /bin/bash
@@ -28,12 +30,12 @@ BUILD_ID   := $(if $(GIT_DIRTY),D,0)$(GIT_HASH)
 HELLO_OUT  := build/ultra96v2/hello
 WPU_OUT    := build/ultra96v2/wpu
 PL_MHZ     ?= 100
-WPU_RTL    := rtl/core/wpu_isa_pkg.sv rtl/core/wpu_ram2.sv rtl/core/wpu_core.sv \
+WPU_RTL    := rtl/core/wpu_isa_pkg.sv rtl/core/wpu_ram2.sv rtl/core/wpu_mcache.sv rtl/core/wpu_core.sv \
               rtl/shell/axi/axil_wpu.sv boards/ultra96v2/wpu/wpu_top.v boards/ultra96v2/wpu/build.tcl
 
 FUZZ_COUNT ?= 2000
 
-.PHONY: test-rtl test-sw spec fuzz corpus mutate formal isa-doc hello hello-board wpu board-files board-test board-notebook board-bench clean
+.PHONY: test-rtl test-sw spec fuzz corpus mutate formal isa-doc hello hello-board wpu board-files board-test board-notebook board-bench board-wasi clean
 
 test-rtl:
 	.venv/bin/pytest -q tests/rtl
@@ -108,6 +110,28 @@ $(BOARD_DIR)/%_demo.wasm: tests/programs/%_demo.wat
 	@mkdir -p $(@D)
 	wasm-tools parse $< -o $@
 
+# R1: unmodified WASI preview 1 programs (wasi-sdk for C, cargo for Rust), default flags
+WASI_SDK   ?= /opt/wasi-sdk
+CARGO      ?= $(HOME)/.cargo/bin/cargo
+WASI_PROGS := $(foreach p,hello snoop spin textstats primes,$(BOARD_DIR)/wasi/$(p).wasm)
+
+$(BOARD_DIR)/wasi/%.wasm: tests/wasi/%.wat
+	@mkdir -p $(@D)
+	wasm-tools parse $< -o $@
+
+$(BOARD_DIR)/wasi/%.wasm: tests/wasi/%.c
+	@mkdir -p $(@D)
+	$(WASI_SDK)/bin/clang --target=wasm32-wasip1 -O2 -o $@ $< -lm
+
+$(BOARD_DIR)/wasi/primes.wasm: tests/wasi/primes/Cargo.toml tests/wasi/primes/src/main.rs
+	@mkdir -p $(@D)
+	$(CARGO) build -q --release --target wasm32-wasip1 --manifest-path $< \
+	      --target-dir build/wasi-cargo
+	cp build/wasi-cargo/wasm32-wasip1/release/primes.wasm $@
+
+wasi-progs: $(WASI_PROGS)
+.PHONY: wasi-progs
+
 # Copy the overlay, the manager (sw/wpu), the corpus and the programs to the board
 board-files: $(WPU_OUT)/wpu.bit $(PROGS) $(TENANTS) $(BOARD_DIR)/debug_demo.wasm $(BOARD_DIR)/poke_demo.wasm
 	test -f build/corpus/m1.pkl || $(MAKE) corpus
@@ -123,6 +147,15 @@ board-test: board-files
 	ssh $(BOARD) "cd wpu/m4 && sudo bash -c 'source /etc/profile.d/pynq_venv.sh && source /etc/profile.d/xrt_setup.sh && python3 wpu_board.py wpu.bit $$(cat $(WPU_OUT)/build_id) --every $(EVERY) $(BOARD_ARGS)'" \
 	  | tee $(WPU_OUT)/board-test.log
 	scp -q $(BOARD):wpu/m4/board-results.json $(WPU_OUT)/
+
+# R1 demo on the board: unmodified WASI programs, several tenants at once (docs/wasi.md)
+board-wasi: $(WPU_OUT)/wpu.bit $(WASI_PROGS)
+	ssh $(BOARD) 'mkdir -p wpu/r1'
+	rsync -a --exclude __pycache__ sw/wpu/ $(BOARD):wpu/r1/wpu/
+	rsync -a $(WPU_OUT)/wpu.bit $(WPU_OUT)/wpu.hwh tools/board/wasi_demo.py tools/wasi_run.py \
+	      $(BOARD_DIR)/wasi $(BOARD):wpu/r1/
+	ssh $(BOARD) "cd wpu/r1 && sudo bash -c 'source /etc/profile.d/pynq_venv.sh && source /etc/profile.d/xrt_setup.sh && python3 wasi_demo.py'" \
+	  | tee $(WPU_OUT)/board-wasi.log
 
 # Install the demo notebook in the board's Jupyter (http://192.168.3.1:9090) and execute it
 board-notebook: board-files

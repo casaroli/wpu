@@ -538,6 +538,115 @@ async def hazards(dut):
 
 
 @cocotb.test()
+async def profile_v1(dut):
+    """Profile v1 on the core, against the model: floats (the manager's float import,
+    including a conversion it answers with a trap), multi-value results and block
+    parameters (keep > 1), typed select, and memory.copy / memory.fill (inline loops,
+    overlapping both ways, and the up-front bounds check)."""
+    import wasmtime
+    from tests.common.simcore import run_jobs
+    from wpu.convert import convert
+    from wpu.device import Program, Wpu
+    from wpu.model import Context, TrapError
+    t, _ = await _setup(dut)
+    img = convert(wasmtime.wat2wasm("""
+      (module (memory 1)
+        (func (export "fl") (param $x i32) (result i64)
+          (local $f f64)
+          (local.set $f (f64.div (f64.convert_i32_s (local.get $x)) (f64.const 3)))
+          (i64.add (i64.trunc_f64_s (f64.mul (local.get $f) (f64.const 1e6)))
+                   (i64.extend_i32_u (i32.trunc_sat_f32_u (f32.neg (f32.sqrt
+                      (f32.abs (f32.convert_i32_s (local.get $x)))))))))
+        (func (export "ftrap") (param $x i32) (result i32)
+          (i32.trunc_f32_s (f32.mul (f32.convert_i32_s (local.get $x)) (f32.const 1e30))))
+        (func $swap (param i32 i64) (result i64 i32) local.get 1 local.get 0)
+        (func (export "mv") (param $x i32) (result i64)
+          (local.get $x) (i64.const 7) (call $swap)
+          (block (param i64 i32) (result i64 i32)
+            (br_if 0 (i32.const 1)))
+          (i64.extend_i32_u) (i64.mul))
+        (func (export "sel") (param $c i32) (result f32)
+          (select (result f32) (f32.const 1.5) (f32.const -2.5) (local.get $c)))
+        (func (export "bulk") (param $d i32) (param $s i32) (param $n i32) (result i64)
+          (local $i i32)
+          (loop $l (i32.store8 (local.get $i) (i32.add (local.get $i) (i32.const 1)))
+            (br_if $l (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1)))
+                                (i32.const 64))))
+          (memory.fill (i32.const 48) (i32.const 0xA5) (i32.const 11))
+          (memory.copy (local.get $d) (local.get $s) (local.get $n))
+          (i64.xor (i64.xor (i64.load (i32.const 0)) (i64.load (i32.const 8)))
+                   (i64.xor (i64.load (i32.const 16)) (i64.rotl (i64.load (i32.const 40))
+                                                                 (i64.const 7))))))"""))
+    calls = ([("fl", x) for x in (1, -7, 1000)] + [("ftrap", x) for x in (0, 1, -1)] +
+             [("mv", 5), ("sel", 0), ("sel", 1)] +
+             [("bulk", d, s_, n) for d, s_, n in ((0, 3, 20), (3, 0, 20), (16, 16, 9),
+                                                (1, 30, 0), (65530, 0, 7), (0, 65536, 0))])
+
+    def body():
+        wpu = Wpu(t)
+        p = Program(wpu, img)
+        ctx = Context(img)
+        for fn, *args in calls:
+            try:
+                want = ctx.invoke(fn, list(args))
+            except TrapError as e:
+                want = ("trap", e.code)
+            try:
+                got = p.invoke(fn, *args)
+            except TrapError as e:
+                got = ("trap", e.code)
+            assert got == want, (fn, args, got, want)
+        _fence_clear(wpu)
+    await run_jobs([body])
+
+
+@cocotb.test()
+async def wasi(dut):
+    """WASI preview 1 through the manager on the core: the hand-written wasip1 command
+    tests/wasi/hello.wat (args, environ, stdin, stdout, clock, random, proc_exit)
+    gives the same output and exit status as on the model."""
+    import wasmtime
+    from tests.common.simcore import run_jobs
+    from wpu.device import Wpu
+    from wpu.wasi import Wasi, run_device, run_model
+    t, _ = await _setup(dut)
+    mod = wasmtime.wat2wasm((ROOT / "tests/wasi/hello.wat").read_text())
+
+    def make(buf):
+        return Wasi(args=["hello", "a1", "second arg"], env={"USER": "wpu"},
+                    stdin=b"echo me\n", stdout=buf.append)
+
+    def body():
+        want: list = []
+        code_m = run_model(mod, make(want), max_pages=4)
+        got: list = []
+        code_d, _ = run_device(Wpu(t), mod, make(got), max_pages=4)
+        assert (code_d, b"".join(got)) == (code_m, b"".join(want)) == (7, b"".join(want))
+        assert b"hello from the WPU" in b"".join(got)
+        # unmodified C (wasi-sdk) and Rust (wasm32-wasip1) programs, if built
+        # (make wasi-progs): same output and status as the model
+        for prog, args in (("textstats", ["textstats", "to", "be", "or", "not", "to", "be"]),
+                           ("primes", ["primes", "300"])):
+            path = ROOT / f"build/board/wasi/{prog}.wasm"
+            if not path.exists():
+                dut._log.warning(f"{path} not built: skipped (make wasi-progs)")
+                continue
+            outs = []
+            for run in (run_model, run_device):
+                buf: list = []
+                w = Wasi(args=args, env={"USER": "wpu"}, stdout=buf.append,
+                         clock=lambda: 1_800_000_000 * 10**9, random=lambda n: bytes(n))
+                if run is run_model:
+                    r = run_model(path.read_bytes(), w, max_pages=32)
+                else:
+                    r, _ = run_device(Wpu(t), path.read_bytes(), w, max_pages=32)
+                outs.append((r, b"".join(buf)))
+            assert outs[0] == outs[1], (prog, outs)
+            dut._log.info(f"{prog}: exit {outs[1][0]}\n{outs[1][1].decode()}")
+    await run_jobs([body])
+
+
+@cocotb.test()
 async def perf(dut):
     """Cycles per instruction of the demo programs on one context (the board's
     benchmark with smaller inputs; the core's timing does not depend on the host).
@@ -601,7 +710,8 @@ def test_core_verilator():
     runner = get_runner("verilator")
     runner.build(
         sources=[ROOT / "rtl/core/wpu_isa_pkg.sv", ROOT / "rtl/core/wpu_ram2.sv",
-                 ROOT / "rtl/core/wpu_core.sv", ROOT / "tests/rtl/wpu_core_tb.sv"],
+                 ROOT / "rtl/core/wpu_mcache.sv", ROOT / "rtl/core/wpu_core.sv",
+                 ROOT / "tests/rtl/wpu_ddr_sim.sv", ROOT / "tests/rtl/wpu_core_tb.sv"],
         hdl_toplevel="wpu_core_tb",
         parameters=PARAMS,
         build_args=["-Wall", "-Wno-DECLFILENAME", "-DWPU_TRACE", "--assert", "-O3", "--timing",

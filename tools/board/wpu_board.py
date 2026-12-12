@@ -35,7 +35,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE)]
 
-from wpu.device import (CORE_ID, VERSION, MMIOTransport, Mismatch, Program,  # noqa: E402
+from wpu.device import (CORE_ID, VERSION, Mismatch, Program, pynq_transport,  # noqa: E402
                         ReplayStats, S_DONE, Wpu, replay, run_parallel)
 from wpu.model import Context  # noqa: E402
 
@@ -51,14 +51,14 @@ def check(ok: bool, what: str) -> bool:
 
 
 def open_device(bit: str) -> Wpu:
-    from pynq import MMIO, Overlay
+    from pynq import Overlay
     t0 = time.monotonic()
     ol = Overlay(bit)
     ip = ol.ip_dict["wpu_0"]
     base, size = ip["phys_addr"], ip["addr_range"]
     print(f"overlay loaded in {time.monotonic() - t0:.2f} s; wpu_0 at {base:#x}, "
           f"{size >> 20} MiB window")
-    return Wpu(MMIOTransport(MMIO(base, size)))
+    return Wpu(pynq_transport(base, size))
 
 
 def identity(wpu: Wpu, build_id: int) -> None:

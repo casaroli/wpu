@@ -37,7 +37,7 @@ instruction. Still to come in M5: compact forms, fusion and DDR.
 | call stack `{nloc, fp, return pc}` | 64 | 2^`CSTACK_AW` entries | `cstack_base` .. | `cstack_limit` |
 | globals | 64 | 2^`GLOBALS_AW` | `globals_base` .. | `n_globals` |
 | indirect-call table `{type id, entry pc}` | 64 | 2^`TABLE_AW` | `table_base` .. | `table_len` |
-| linear memory | 32 | 2^`MEM_AW` bytes | `mem_base` .. | `mem_bytes` |
+| linear memory (**in DDR**, §1.1) | 32 | 2^`MEM_AW`-byte window | `mem_base` .. | `mem_bytes` |
 
 **Contexts.** Each context has an *architectural-state bank* (`pc, sp, fp, nloc,
 csp, retired, fuel`, trap, host-call mailbox, signature, ...) and a *descriptor
@@ -62,6 +62,37 @@ checks (the model's traps) come first, so the fence never blocks anything in a
 correct core; it is the second, independent layer, and the property the formal
 proof covers (§5). The FENCE counter counts blocked accesses; in simulation a
 block is an `$error` (`ESCAPE ...`).
+
+### 1.1 Linear memory in DDR (R1, D-061)
+
+Linear memory is a window of DDR (`DDR_BASE`, `DDR_SIZE`, set once by the manager;
+2^`MEM_AW` bytes at most) behind a cache in block RAM, `wpu_mcache.sv`:
+
+- **Cache:** direct-mapped, 2^`CACHE_AW` lines of 64 bytes (board: 1024 lines,
+  64 KiB), physically tagged by the offset in the window, four 32-bit data banks.
+  **Write-through** with no allocation on a write miss; a merging write buffer of
+  four 16-byte beats. DDR is therefore current as soon as the buffer drains
+  (`MCACHE.idle`).
+- **Timing:** the core's port is unchanged: a word the cycle after the request. A
+  hit keeps that. A read miss waits for the write buffer to drain, then reads the
+  line (one 4-beat INCR burst). A request the cache cannot take this cycle (a fill
+  or the host has it, the write buffer is full) waits too. Meanwhile `a_stall`
+  **freezes the core's state machine** and **disables the core's other RAM ports**,
+  so their outputs keep what the frozen state uses (U_X executes from `code_rdata`
+  while it fetches the next words; found by the corpus replay, where fetching again
+  replaced the next instruction). The cycle repeats, requests included, when the
+  cache lets go.
+- **Host and fill engine** go through the same cache, on a second port with lower
+  priority (FILL: one word per two cycles), so every access is coherent. The host
+  map is unchanged: linear memory at `0x800_0000`.
+- **Window = second barrier inside the PL:** the AXI master (`m_axi`, to
+  S_AXI_HP0_FPD on the board) addresses only `[DDR_BASE, DDR_BASE + DDR_SIZE)`. A
+  request outside it reads zero, drops the write and counts in `MCACHE.err`.
+  `DDR_SIZE` resets to 0, so nothing reaches DDR before the manager sets the window.
+  The formal proof covers it (`p_axi_ar`, `p_axi_w`). XMPU/SMMU would be a third
+  barrier outside the PL (D-016, open).
+- **Cost:** about 1 % more cycles on the perf programs (1.259 against 1.257 cycles
+  per instruction), with 4–24-cycle DDR latency in simulation.
 
 ## 2. Execution (M5 fast path and pipeline)
 
@@ -157,7 +188,7 @@ one-word loads and stores**, from 1.10 (fib_iter -O2) to 2.52 (fib_iter -O0). M4
 needed about 10.8. Fast calls and returns: **1.41**, fib_rec -O2 1.23 (from 1.66). Loads and stores
 continuing in the pipeline: **1.26**, sha256 -O2 1.06, sha256 -O0 1.22.
 
-## 3. Host port and register map (VERSION 4)
+## 3. Host port and register map (VERSION 5)
 
 A 32-bit request/acknowledge bus. The host holds `h_valid` until `h_ready`; on the
 board the AXI-Lite shell wraps it (M3). Address bits [27:24] select the region:
@@ -170,7 +201,7 @@ board the AXI-Lite shell wraps it (M3). Address bits [27:24] select the region:
 | `0x300_0000` | call-stack pool |
 | `0x400_0000` | globals pool |
 | `0x500_0000` | table pool (`{16'b0, type_id[15:0], entry_pc[31:0]}`; null = pc `0xFFFFFFFF`) |
-| `0x800_0000`–`0xFFF_FFFF` | linear-memory pool (128 MiB window; bytes; 32-bit little-endian words) |
+| `0x800_0000`–`0xFFF_FFFF` | linear memory (the DDR window through the cache; bytes; 32-bit little-endian words) |
 
 Pool addresses are **physical**: the manager adds the context's base
 (`Device.CODE` ... `Device.MEM` point at its regions). The core's port A and the
@@ -183,12 +214,14 @@ accesses wait while a FILL is in progress.
 | Offset | Register | | Offset | Register |
 |---|---|---|---|---|
 | 0x000 | ID `0x57505531` ("WPU1") | | 0x030 | QUANTUM (instructions per slice, rw) |
-| 0x004 | VERSION (4 = M4) | | 0x034 | CUR (context in the core) |
+| 0x004 | VERSION (5 = R1: memory in DDR) | | 0x034 | CUR (context in the core) |
 | 0x008 | NCTX | | 0x038/03C | STATES0/1: 4 bits per context |
 | 0x00C | BUILD (git hash of the bitstream) | | 0x040 | FENCE (accesses the fence blocked; must stay 0) |
 | 0x010–0x024 | CODE/STACK/CSTACK/GLOBALS/TABLE/MEM_MAX (pool sizes) | | 0x044 | SWITCHES |
 | 0x028/02C | CYCLES lo/hi | | 0x048 | FILL_BUSY (bytes left) |
 | | | | 0x04C | NDBG: breakpoints [15:0], watchpoints [31:16] |
+| 0x050 | DDR_BASE (physical, 64-byte aligned, rw) | | 0x054 | DDR_SIZE (bytes, rw; 0 = no DDR) |
+| 0x058 | MCACHE: read [0] idle, [31:16] AXI errors; write 1 = invalidate | | 0x05C | MEM_WIN (2^`MEM_AW`) |
 | 0x100 + 16·i | breakpoint i: CTRL (bit 0 enable, [11:8] context), +4 PC | | 0x180 + 16·i | watchpoint i: CTRL (bit 0 loads, bit 1 stores, [11:8] context), +4 LO, +8 HI (inclusive bytes) |
 
 **Context registers** at `0x1000 + 0x100·c`:
@@ -335,13 +368,13 @@ Board pools (Ultra96-v2, 216 BRAM36, no URAM), NCTX = 8:
 
 | Pool | Parameter | Size | Per context, carved 8 ways | BRAM36 |
 |---|---|---|---|---|
-| code | `CODE_AW` 16 | 64 KiB | 8 KiB | 16 |
+| code | `CODE_AW` 19 | 512 KiB (R1: a C or Rust wasip1 program converts to 130–360 KB) | 64 KiB | 128 |
 | operand stack | `STACK_AW` 14 | 16 K slots (128 KiB) | 2 K slots | 32 |
 | call stack | `CSTACK_AW` 10 | 1 K frames | 128 | 2 |
 | globals | `GLOBALS_AW` 10 | 1 K | 128 | 2 |
 | table | `TABLE_AW` 12 | 4 K entries | 512 | 8 |
-| linear memory | `MEM_AW` 19 | 512 KiB (8 Wasm pages) | one page | 128 |
-| **total** | | | | **188** |
+| linear memory | `MEM_AW` 26 | 64 MiB window in DDR (PYNQ CMA buffer) | any | 16 (64 KiB cache) + tags |
+| **total** | | | | **~189** |
 
 The demo programs are linked for one page (`-Wl,-z,stack-size=8192
 -Wl,--initial-memory=65536 -Wl,--max-memory=65536`), so eight fit side by side.
