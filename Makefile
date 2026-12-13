@@ -114,7 +114,7 @@ $(BOARD_DIR)/%_demo.wasm: tests/programs/%_demo.wat
 # R1: unmodified WASI preview 1 programs (wasi-sdk for C, cargo for Rust), default flags
 WASI_SDK   ?= /opt/wasi-sdk
 CARGO      ?= $(HOME)/.cargo/bin/cargo
-WASI_PROGS := $(foreach p,hello snoop spin textstats primes files,$(BOARD_DIR)/wasi/$(p).wasm)
+WASI_PROGS := $(foreach p,hello snoop spin textstats primes files segments,$(BOARD_DIR)/wasi/$(p).wasm)
 
 $(BOARD_DIR)/wasi/%.wasm: tests/wasi/%.wat
 	@mkdir -p $(@D)

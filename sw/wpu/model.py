@@ -19,8 +19,8 @@ from dataclasses import dataclass, field
 from typing import Callable
 
 from . import isa
-from . import flt
-from .image import FLOAT_IMPORT, FLOAT_MODULE, NULL_PC, Image, Import, vmask
+from . import bulk, flt
+from .image import BULK_IMPORT, BULK_NAME, FLOAT_IMPORT, FLOAT_NAME, NULL_PC, Image, Import, uses_internal, vmask
 from .isa import Trap
 
 M32 = 0xFFFF_FFFF
@@ -50,6 +50,19 @@ class Preempted(Exception):
 
 HostFn = Callable[[list[int]], list[int]]
 
+
+
+class _MemView:
+    """Linear memory of a model context, for the manager's internal imports."""
+
+    def __init__(self, ctx):
+        self.ctx = ctx
+
+    def size(self) -> int:
+        return len(self.ctx.mem)
+
+    def write(self, addr: int, data: bytes) -> None:
+        self.ctx.mem[addr:addr + len(data)] = data
 
 @dataclass
 class HostEvent:
@@ -104,10 +117,14 @@ class Context:
         img = self.image
         self.code = img.code
         self._decoded: dict[int, isa.Insn | Trap] = {}
-        if any(im.module == FLOAT_MODULE for im in img.imports):
+        if uses_internal(img, FLOAT_NAME):
             self.imports = {**self.imports, FLOAT_IMPORT: flt.host}   # the manager's own
             if self.import_cap is not None:
                 self.import_cap |= 1 << FLOAT_IMPORT
+        if uses_internal(img, BULK_NAME):                              # memory.init (D-068)
+            self.imports = {**self.imports, BULK_IMPORT: bulk.Bulk(img.segs, _MemView(self))}
+            if self.import_cap is not None:
+                self.import_cap |= 1 << BULK_IMPORT
         if self.import_cap is None:
             self.import_cap = sum(1 << i for i in self.imports if i < 64)
         self.stack = [0] * self.stack_slots
@@ -467,11 +484,14 @@ class Context:
                 out = self.imports[i.b](list(args))
             except flt.FloatTrap as e:
                 self._trap(FLOAT_TRAPS[e.kind])
+            except bulk.BulkTrap as e:
+                self._trap(Trap[e.kind])
             results = [v & vmask(t) for v, t in zip(out, rtypes)]
             if len(results) != i.k:
                 raise RuntimeError(f"host function {i.b} returned {len(results)} values, "
                                    f"expected {i.k}")
-            self.host_log.append(HostEvent(self.retired, "call", i.b, list(args), results))
+            if i.b != BULK_IMPORT:           # deterministic: replay executes it again
+                self.host_log.append(HostEvent(self.retired, "call", i.b, list(args), results))
             for v in results:
                 self._push(v)
         elif n == "ENTER":

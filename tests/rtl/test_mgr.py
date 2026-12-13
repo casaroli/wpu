@@ -50,6 +50,7 @@ CASES = [
     ("textstats", ["textstats"], TEXT),
     ("primes", ["primes", "1500"], b""),
     ("snoop", ["snoop"], b""),
+    ("segments", ["segments"], b""),      # memory.init / data.drop (D-068), ends in a trap
 ]
 
 
@@ -253,7 +254,8 @@ def test_mgr_verilator():
     BUILD.mkdir(parents=True, exist_ok=True)
     subprocess.run(["make", "-s", "wasi-progs"], cwd=ROOT, check=True)
     subprocess.run([sys.executable, str(ROOT / "tools" / "wpu_convert.py"),
-                    *[str(PROGS / f"{p}.wasm") for p in ("hello", "textstats", "primes", "snoop", "spin", "files")],
+                    *[str(PROGS / f"{p}.wasm")
+                      for p in sorted({c[0] for c in CASES} | {"spin", "files"})],
                     "-o", str(IMAGES)], check=True, stdout=subprocess.DEVNULL)
     cargo = os.environ.get("CARGO", str(Path.home() / ".cargo" / "bin" / "cargo"))
     subprocess.run([cargo, "build", "-q", "--release"], cwd=MGR_DIR, check=True)

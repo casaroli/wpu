@@ -67,11 +67,16 @@ def render() -> str:
     L.append(f"    pub const NULL_TYPE: u16 = {im.NULL_TYPE:#x};")
     L.append(f'    pub const FLOAT_MODULE: &str = "{im.FLOAT_MODULE}";')
     L.append(f"    pub const FLOAT_IMPORT: u32 = {im.FLOAT_IMPORT};")
+    L.append(f'    pub const FLOAT_NAME: &str = "{im.FLOAT_NAME}";')
+    L.append(f'    pub const BULK_NAME: &str = "{im.BULK_NAME}";')
+    L.append(f"    pub const BULK_IMPORT: u32 = {im.BULK_IMPORT};")
+    L.append(f"    pub const BULK_MEMORY_INIT: u32 = {im.BULK_MEMORY_INIT};")
+    L.append(f"    pub const BULK_DATA_DROP: u32 = {im.BULK_DATA_DROP};")
     for n in ("I32", "I64", "F32", "F64"):
         L.append(f"    pub const {n}: u8 = {getattr(im, n)};")
     for i, n in enumerate(("S_CODE", "S_TYPES", "S_FUNCS", "S_IMPORTS", "S_TABLE", "S_MEMORY",
                            "S_GLOBALS", "S_DATA", "S_EXPORTS", "S_START", "S_PCMAP", "S_CUSTOM",
-                           "S_ELEMS")):
+                           "S_ELEMS", "S_SEGS")):
         assert getattr(im, n) == i + 1
         L.append(f"    pub const {n}: u32 = {i + 1};")
     L.append("}")

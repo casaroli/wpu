@@ -239,11 +239,25 @@ def test_unreachable_and_start():
     ('(module (func (param v128)))', "v128"),
     ('(module (func (result i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)'
      ' unreachable))', "more than 15 results"),
-    ('(module (memory 1) (data "x") (func i32.const 0 i32.const 0 i32.const 0 '
-     'memory.init 0))', "passive data"),
+    ('(module (table 1 funcref) (elem funcref) (func i32.const 0 i32.const 0 i32.const 0 '
+     'table.init 0))', "passive element segments"),
     ('(module (table 1 funcref) (func (result i32) table.size 0))', "table.size"),
     ('(module (import "a" "b" (memory 1)))', "memory imports"),
 ])
 def test_unsupported_features_are_rejected_clearly(src, msg):
     with pytest.raises(Unsupported, match=msg):
         convert(w(src))
+
+
+def test_memory_init_of_an_active_segment():
+    """An active segment is dropped once applied (Wasm): memory.init of it copies
+    nothing, and traps for any byte (D-068)."""
+    from wpu.model import Context, TrapError
+    img = convert(w('(module (memory 1) (data (i32.const 4) "xyz")'
+                    ' (func (export "f") (param i32) i32.const 0 i32.const 0 local.get 0'
+                    ' memory.init 0))'))
+    ctx = Context(img)
+    ctx.invoke("f", [0])
+    assert bytes(ctx.mem[4:7]) == b"xyz"
+    with pytest.raises(TrapError):
+        ctx.invoke("f", [1])

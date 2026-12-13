@@ -43,6 +43,18 @@ Profile v1 accepts f32/f64 (D-063).
 - **Shared reference:** the model executes the float instructions with the same
   `flt.py`. That code passes every float case in the spec suite.
 
+## Bulk memory with segments
+
+Passive data segments, `memory.init` and `data.drop` (D-068) are calls of a second
+internal import, `wpu:internal.bulk` (host-call index 62). The image carries every
+data segment by index (active ones empty: Wasm drops them once applied); the manager
+copies from it, bounds-checked first, so a trap writes nothing. Both managers serve
+it (`sw/wpu/bulk.py`, `Program::bulk` in `wpu-mgr`). It is deterministic, so replay
+executes it again instead of logging it. `tests/wasi/segments.wat` exercises it.
+Extended constant expressions (i32/i64 add, sub, mul, global.get) are evaluated by
+the converter. Table instructions, passive element segments, several tables and
+externref are not supported yet.
+
 ## Running
 
 ```

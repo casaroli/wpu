@@ -164,6 +164,11 @@ pub mod image {
     pub const NULL_TYPE: u16 = 0xffff;
     pub const FLOAT_MODULE: &str = "wpu:internal";
     pub const FLOAT_IMPORT: u32 = 63;
+    pub const FLOAT_NAME: &str = "float";
+    pub const BULK_NAME: &str = "bulk";
+    pub const BULK_IMPORT: u32 = 62;
+    pub const BULK_MEMORY_INIT: u32 = 8;
+    pub const BULK_DATA_DROP: u32 = 9;
     pub const I32: u8 = 127;
     pub const I64: u8 = 126;
     pub const F32: u8 = 125;
@@ -181,4 +186,5 @@ pub mod image {
     pub const S_PCMAP: u32 = 11;
     pub const S_CUSTOM: u32 = 12;
     pub const S_ELEMS: u32 = 13;
+    pub const S_SEGS: u32 = 14;
 }

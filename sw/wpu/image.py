@@ -30,6 +30,17 @@ VALTYPE_NAME = {I32: "i32", I64: "i64", F32: "f32", F64: "f64"}
 # operation into a call of this internal import, which the manager binds itself.
 FLOAT_MODULE, FLOAT_NAME = "wpu:internal", "float"
 FLOAT_IMPORT = 63              # its host-call index (the last capability bit)
+# Bulk memory that needs the module's segments (memory.init, data.drop; D-068): the
+# converter calls this internal import, which the manager computes from the image.
+BULK_MODULE, BULK_NAME = "wpu:internal", "bulk"
+BULK_IMPORT = 62
+BULK_MEMORY_INIT, BULK_DATA_DROP = 8, 9   # first argument after the operands: the op
+
+
+
+def uses_internal(img: "Image", name: str) -> bool:
+    """The image calls the manager's internal import `name` ("float" or "bulk")."""
+    return any(im.module == FLOAT_MODULE and im.name == name for im in img.imports)
 
 
 def vmask(t: int) -> int:
@@ -37,7 +48,7 @@ def vmask(t: int) -> int:
     return 0xFFFF_FFFF if t in (I32, F32) else 0xFFFF_FFFF_FFFF_FFFF
 
 (S_CODE, S_TYPES, S_FUNCS, S_IMPORTS, S_TABLE, S_MEMORY, S_GLOBALS, S_DATA,
- S_EXPORTS, S_START, S_PCMAP, S_CUSTOM, S_ELEMS) = range(1, 14)
+ S_EXPORTS, S_START, S_PCMAP, S_CUSTOM, S_ELEMS, S_SEGS) = range(1, 15)
 
 
 @dataclass
@@ -111,6 +122,9 @@ class Image:
     memory: tuple[int, int | None] | None = None                 # (min pages, max pages)
     globals: list[Global] = field(default_factory=list)
     data: list[DataSegment] = field(default_factory=list)
+    # every data segment by Wasm index, for memory.init; active segments are empty here
+    # (Wasm drops them at instantiation). Only kept when the module uses memory.init.
+    segs: list[bytes] = field(default_factory=list)
     exports: list[Export] = field(default_factory=list)
     start: int | None = None                                     # Wasm function index
     pcmap: dict[int, int] = field(default_factory=dict)          # pc -> Wasm byte offset
@@ -121,7 +135,7 @@ class Image:
     # -- lookups used by the manager --------------------------------------------
     def func_by_wasm_index(self, idx: int) -> Func | Import:
         for f in self.imports:
-            if f.wasm_index == idx and f.module != FLOAT_MODULE:
+            if f.wasm_index == idx and f.module != FLOAT_MODULE:   # (internal imports)
                 return f
         for f in self.funcs:
             if f.wasm_index == idx:
@@ -180,6 +194,12 @@ class Image:
         for d in self.data:
             w.u32(d.offset); w.u32(len(d.data)); w.raw(d.data)
         secs.append((S_DATA, w.get()))
+        if self.segs:
+            w = _W()
+            w.u32(len(self.segs))
+            for d in self.segs:
+                w.u32(len(d)); w.raw(d)
+            secs.append((S_SEGS, w.get()))
         w = _W()
         w.u32(len(self.exports))
         for e in self.exports:
@@ -248,6 +268,9 @@ class Image:
                 for _ in range(s.u32()):
                     off, ln = s.u32(), s.u32()
                     img.data.append(DataSegment(off, s.raw(ln)))
+            elif sid == S_SEGS:
+                for _ in range(s.u32()):
+                    img.segs.append(s.raw(s.u32()))
             elif sid == S_EXPORTS:
                 for _ in range(s.u32()):
                     kind, idx = s.u8(), s.u32()

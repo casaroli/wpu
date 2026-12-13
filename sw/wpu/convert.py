@@ -16,7 +16,8 @@ from dataclasses import dataclass, field
 
 from . import isa
 from . import flt
-from .image import (F32, F64, FLOAT_IMPORT, FLOAT_MODULE, FLOAT_NAME, I32, I64, NULL_PC,
+from .image import (BULK_DATA_DROP, BULK_IMPORT, BULK_MEMORY_INIT, BULK_NAME,
+                    F32, F64, FLOAT_IMPORT, FLOAT_MODULE, FLOAT_NAME, I32, I64, NULL_PC,
                     NULL_TYPE, DataSegment, ElemSegment, Export, Func, FuncType, Global, Image,
                     Import)
 
@@ -167,7 +168,9 @@ class Module:
     exports: list[Export] = field(default_factory=list)
     start: int | None = None
     elems: list[tuple[int, list[int]]] = field(default_factory=list)   # (offset, funcidxs)
-    datas: list[tuple[int, bytes]] = field(default_factory=list)
+    datas: list[tuple[int, bytes]] = field(default_factory=list)       # active segments
+    segs: list[bytes] = field(default_factory=list)    # every segment by index (active: b"")
+    data_count: int | None = None                      # the data count section (bulk memory)
     bodies: list[Body] = field(default_factory=list)
     custom: list[tuple[str, bytes]] = field(default_factory=list)
 
@@ -321,7 +324,7 @@ def parse(data: bytes, permissive: bool = False) -> Module:
             for _ in range(s.u32()):
                 _elem_segment(s, m, permissive)
         elif sid == 12:
-            data_count = s.u32()
+            data_count = m.data_count = s.u32()
         elif sid == 10:
             n = s.u32()
             if n != (func_count or 0):
@@ -350,8 +353,9 @@ def parse(data: bytes, permissive: bool = False) -> Module:
                 raise InvalidModule("data count and data section have inconsistent lengths")
             for _ in range(n):
                 flag = s.u32()
-                if flag == 1:
-                    raise Unsupported("passive data segments (bulk memory) are not in profile v0")
+                if flag == 1:                          # passive: for memory.init (D-068)
+                    m.segs.append(s.bytes(s.u32()))
+                    continue
                 if flag == 2:
                     if s.u32() != 0:
                         raise Unsupported("data segment for memory > 0 (multi-memory)")
@@ -361,13 +365,14 @@ def parse(data: bytes, permissive: bool = False) -> Module:
                     raise InvalidModule("data segment without a memory")
                 off = _const_expr(s, I32, m)
                 m.datas.append((off, s.bytes(s.u32())))
+                m.segs.append(b"")                     # dropped once applied (Wasm)
         if s.pos != s.end:
             raise InvalidModule(f"section {sid} size mismatch")
         r.pos = start + size
 
     if len(m.bodies) != len(m.funcs):
         raise InvalidModule("function and code section have inconsistent lengths")
-    if data_count is not None and data_count != len(m.datas):
+    if data_count is not None and data_count != len(m.segs):
         raise InvalidModule("data count and data section have inconsistent lengths")
     return m
 
@@ -520,8 +525,7 @@ UNSUPPORTED_OPS = {
     0xD5: "br_on_null", 0xD6: "br_on_non_null",
     0xFB: "GC instructions", 0xFD: "SIMD", 0xFE: "threads/atomics",
 }
-FC_UNSUPPORTED = {8: "memory.init (passive data, bulk memory)", 9: "data.drop",
-                  12: "table.init", 13: "elem.drop", 14: "table.copy", 15: "table.grow",
+FC_UNSUPPORTED = {12: "table.init", 13: "elem.drop", 14: "table.copy", 15: "table.grow",
                   16: "table.size", 17: "table.fill"}
 
 # Float operations (profile v1): host-emulated (wpu.flt), typed here.
@@ -921,6 +925,8 @@ class FuncConverter:
                         raise self.err("memory instruction without a memory", off)
                     self.pop_vals((I32, I32, I32), off)
                     self.bulk(sub, off)
+                elif sub in (8, 9):                           # memory.init / data.drop
+                    self.data_op(sub, r, off)
                 elif sub in FC_UNSUPPORTED:
                     raise Unsupported(f"function {self.fidx}, offset {off:#x}: "
                                       f"{FC_UNSUPPORTED[sub]} is not in profile v1")
@@ -956,6 +962,30 @@ class FuncConverter:
         self.c.uses_float = True
         self.emit("I32_CONST", off, b=op)
         self.emit("HOSTCALL", off, b=FLOAT_IMPORT, a=len(pops) + 1, k=1)
+
+    def data_op(self, sub: int, r: Reader, off: int) -> None:
+        """memory.init x / data.drop x: a call of the manager's bulk import (D-068),
+        which holds the segments; the operands go first, then the op and x."""
+        m = self.c.m
+        x = r.u32()
+        if sub == 8 and r.byte() != 0:
+            raise Unsupported("memory index other than 0 (multi-memory)")
+        if m.data_count is None:
+            raise self.err("data count section required", off)
+        if x >= m.data_count:
+            raise self.err(f"unknown data segment {x}", off)
+        if sub == 8:
+            if m.memory is None:
+                raise self.err("memory instruction without a memory", off)
+            self.pop_vals((I32, I32, I32), off)
+        if not self.live():
+            return
+        n = 3 if sub == 8 else 0
+        self.max_stack = max(self.max_stack, len(self.vals) + n + 2)
+        self.c.uses_bulk = True
+        self.emit("I32_CONST", off, b=BULK_MEMORY_INIT if sub == 8 else BULK_DATA_DROP)
+        self.emit("I32_CONST", off, b=x)
+        self.emit("HOSTCALL", off, b=BULK_IMPORT, a=n + 2, k=0)
 
     def bulk(self, sub: int, off: int) -> None:
         """memory.copy (10) / memory.fill (11) as a loop of core instructions, 8 bytes
@@ -1129,6 +1159,7 @@ class Converter:
         self.types: list[FuncType] = []
         self.call_fixups: list[tuple[int, int]] = []
         self.uses_float = False
+        self.uses_bulk = False
 
     def canon_type(self, t: FuncType) -> int:
         key = (t.params, t.results)
@@ -1185,6 +1216,14 @@ class Converter:
                                   "functions")
             img.imports.append(Import(FLOAT_IMPORT, self.canon_type(FuncType((), (I64,))),
                                       FLOAT_MODULE, FLOAT_NAME))
+
+        if self.uses_bulk:
+            if m.n_imported_funcs > BULK_IMPORT:
+                raise Unsupported(f"a module with memory.init may import at most {BULK_IMPORT} "
+                                  "functions")
+            img.imports.append(Import(BULK_IMPORT, self.canon_type(FuncType((), ())),
+                                      FLOAT_MODULE, BULK_NAME))
+            img.segs = list(m.segs)
 
         entry = {f.wasm_index: f.entry_pc for f in img.funcs}
         for pc, f in self.call_fixups:

@@ -30,8 +30,8 @@ import threading
 import time
 from dataclasses import dataclass, field
 
-from . import flt
-from .image import FLOAT_IMPORT, FLOAT_MODULE, Image, Import, vmask
+from . import bulk, flt
+from .image import BULK_IMPORT, BULK_NAME, FLOAT_IMPORT, FLOAT_NAME, Image, Import, uses_internal, vmask
 from .isa import Trap
 from .model import FLOAT_TRAPS, PAGE, Context, Halted, Preempted, TrapError
 
@@ -536,9 +536,13 @@ class Device:
         self.mem_max_pages = min(ctx.mem_max_pages, self.caps["MEM_MAX"] // PAGE)
         self.set("STACK_LIM", ctx.stack_slots)
         self.set("CSTACK_LIM", ctx.call_depth)
-        if any(im.module == FLOAT_MODULE for im in img.imports):
+        if uses_internal(img, FLOAT_NAME):
             imports = {**imports, FLOAT_IMPORT: flt.host}       # floats: the manager's own
             import_cap |= 1 << FLOAT_IMPORT
+        if uses_internal(img, BULK_NAME):                       # memory.init (D-068)
+            from .wasi import DeviceMemory
+            imports = {**imports, BULK_IMPORT: bulk.Bulk(img.segs, DeviceMemory(self))}
+            import_cap |= 1 << BULK_IMPORT
         cap = import_cap & sum(1 << k for k in imports if k < 64)
         self.set64("CAP", cap)
         self.set("DEBUG", int(debug))
@@ -645,6 +649,14 @@ class Device:
         idx = self.reg("HC_IDX")
         nargs, nres = self.reg("HC_NARGS"), self.reg("HC_NRES")
         args = tuple(self.rd64_block(self.STACK + 8 * sp, nargs))
+        if idx == BULK_IMPORT and idx in self.imports:
+            # deterministic, from the image: executed again on replay, never logged
+            try:
+                self.imports[idx](list(args))
+            except bulk.BulkTrap as e:
+                self.host_trap(Trap[e.kind])
+                return False
+            return True
         if logged is not None:                   # re-execution: answer from the log
             if (logged.kind, logged.index, logged.args) != (0, idx, args):
                 raise Mismatch(f"re-execution made host call {idx}{args} at {ret}, "

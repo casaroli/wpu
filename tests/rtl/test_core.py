@@ -564,8 +564,10 @@ async def profile_v1(dut):
     """Profile v1 on the core, against the model: floats twice, on the core's float
     unit and through the manager's float import (including a conversion it answers
     with a trap), multi-value results and block
-    parameters (keep > 1), typed select, and memory.copy / memory.fill (inline loops,
-    overlapping both ways, and the up-front bounds check)."""
+    parameters (keep > 1), typed select, memory.copy / memory.fill (inline loops,
+    overlapping both ways, and the up-front bounds check), and memory.init / data.drop
+    of a passive segment (the manager's bulk import, D-068: in bounds, out of the
+    segment, out of memory, after the drop)."""
     import wasmtime
     from tests.common.simcore import run_jobs
     from wpu.convert import convert
@@ -599,11 +601,21 @@ async def profile_v1(dut):
           (memory.copy (local.get $d) (local.get $s) (local.get $n))
           (i64.xor (i64.xor (i64.load (i32.const 0)) (i64.load (i32.const 8)))
                    (i64.xor (i64.load (i32.const 16)) (i64.rotl (i64.load (i32.const 40))
-                                                                 (i64.const 7))))))""")
+                                                                 (i64.const 7)))))
+        (data $p "\\01\\02\\03\\04\\05\\06\\07\\08\\09\\0a\\0b\\0c\\0d\\0e\\0f\\10")
+        (func (export "init") (param $d i32) (param $s i32) (param $n i32) (param $drop i32)
+                              (result i64)
+          (if (local.get $drop) (then (data.drop $p)))
+          (memory.init $p (local.get $d) (local.get $s) (local.get $n))
+          (i64.xor (i64.load (i32.const 200)) (i64.rotl (i64.load (i32.const 208))
+                                                         (i64.const 13)))))""")
     calls = ([("fl", x) for x in (1, -7, 1000)] + [("ftrap", x) for x in (0, 1, -1)] +
              [("mv", 5), ("sel", 0), ("sel", 1)] +
              [("bulk", d, s_, n) for d, s_, n in ((0, 3, 20), (3, 0, 20), (16, 16, 9),
-                                                (1, 30, 0), (65530, 0, 7), (0, 65536, 0))])
+                                                (1, 30, 0), (65530, 0, 7), (0, 65536, 0))] +
+             [("init", d, s_, n, dr) for d, s_, n, dr in (
+                 (200, 0, 16, 0), (203, 4, 8, 0), (200, 10, 7, 0), (65530, 0, 7, 0),
+                 (200, 16, 0, 0), (200, 0, 0, 1), (200, 0, 1, 0))])
 
     def body():
         wpu = Wpu(t)

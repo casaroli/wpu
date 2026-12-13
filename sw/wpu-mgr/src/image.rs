@@ -51,6 +51,8 @@ pub struct Image {
     pub globals: Vec<Global>,
     /// active data segments: (offset, bytes)
     pub data: Vec<(u32, Vec<u8>)>,
+    /// every data segment by Wasm index, for memory.init (active ones empty; D-068)
+    pub segs: Vec<Vec<u8>>,
     pub exports: Vec<Export>,
     pub start: Option<u32>,
 }
@@ -178,6 +180,12 @@ impl Image {
                         let off = s.u32()?;
                         let n = s.u32()? as usize;
                         img.data.push((off, s.raw(n)?.to_vec()));
+                    }
+                }
+                S_SEGS => {
+                    for _ in 0..s.count(4)? {
+                        let n = s.u32()? as usize;
+                        img.segs.push(s.raw(n)?.to_vec());
                     }
                 }
                 S_EXPORTS => {
