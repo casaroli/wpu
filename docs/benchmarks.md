@@ -201,3 +201,46 @@ on the core.
 
 The native R1 demo: seven tenants at once, all PASS, the same instruction counts as
 with the Python manager; every host call reached memory directly (`docs/mgr.md`).
+
+## R1: code in DDR behind an instruction cache (2026-12-13, BUILD d68646b0, 100 MHz)
+
+D-067: the 512 KiB on-chip code pool is gone; code is in the top 8 MiB of the DDR
+window behind a 64 KiB direct-mapped cache (64-byte lines).
+
+| | Code in block RAM (BUILD 0eb06366) | Code in DDR, 64 KiB cache |
+|---|---|---|
+| Block RAM (BRAM36 tiles) | 188 of 216 | 77.5 of 216 |
+| LUTs | | 29.0 k of 70.6 k (41 %) |
+| Timing at 100 MHz (WNS) | met | +0.468 ns |
+| `isum` core time (26 M instructions) | 560.00 ms | 560.00 ms |
+| `writes`: 2,000 `fd_write`, wall | 26.6 ms | 26.3 ms |
+| Simulation `perf` (cycles per instruction, all programs) | 1.259 | 1.266 |
+
+Loops stay in the cache, so their cost does not change; only short programs pay for
+their first misses (`fib_iter` at -O2, 415 instructions: 1.08 → 1.89 cycles each).
+Contexts whose code bases are 64 KiB apart share cache lines: the 8-context corpus
+test runs twice as long in simulated time. Spreading code bases is a follow-up (D-067).
+
+`make board-test` on the same build: PASS, 0 failures. The corpus replay covers 1,315
+contexts and 21.0 M instructions (1,310 and 11.7 M with code in block RAM): the
+records that did not fit before ("code too large for the device", "initial memory too
+large") now run. 1.50 cycles per instruction over the corpus (1.46 before, on the
+smaller set); `fib_rec(27)` 1.233 cycles per instruction alone and 1.529 with 8 at once,
+the same as before. Vivado (`JOBS=1`, alone) left 1.4 GB of the host's 15 GB free.
+
+## Scheduling quantum (2026-12-13, BUILD d68646b0, `tools/board/quantum.py`)
+
+`fib_rec(27)` (C, -O2) alone and on all 8 contexts at once:
+
+| QUANTUM (instructions) | Alone (cycles/instruction) | 8 at once | Overhead | Slice at 100 MHz |
+|---|---|---|---|---|
+| 16 | 1.233 | 1.529 | 24.0 % | ~0.2 µs |
+| 32 | 1.231 | 1.379 | 12.0 % | |
+| 64 (hardware reset) | 1.231 | 1.304 | 5.9 % | ~0.8 µs |
+| 128 | 1.231 | 1.266 | 2.9 % | |
+| **256 (managers)** | 1.232 | 1.248 | **1.3 %** | ~3 µs |
+| 1024 | 1.231 | 1.234 | 0.2 % | ~12 µs |
+| 4096 | 1.231 | 1.230 | 0 % | ~50 µs |
+
+A switch costs about 4.6 cycles (the next context's fetch and decode start from
+scratch). At 256 a context waits at most ~22 µs for its turn with 8 running (D-046).

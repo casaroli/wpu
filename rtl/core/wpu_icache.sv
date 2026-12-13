@@ -13,7 +13,8 @@
 //
 // Timing (as wpu_mcache): a request is taken in cycle t and checked in t+1. On a hit
 // the words are there in t+1. On a miss `stall` is raised in t+1 and stays up until the
-// line(s) are in and read again; the core repeats t+1 meanwhile. The outputs keep their
+// line(s) are in and read again; the core repeats t+1 meanwhile. `stall` is also up
+// while the cache invalidates, whether or not the core fetches. The outputs keep their
 // value until the next request is taken: requests are taken only when `hold` (the other
 // cache holds the core) is low, so the core always finds the words it fetched.
 //
@@ -140,7 +141,10 @@ module wpu_icache #(
     wire blocked = cs != C_RUN || inv_all_p || inv_one;
     wire want    = en0 || en1;
     wire take    = want && !hold && !blocked && (!p_v || resolve);
-    assign stall = (p_v && !resolve) || (want && blocked);
+    // not gated by want: the fetch address comes late in the cycle (branches on the top
+    // of the stack), and stall gates every other enable. Outside a miss the cache is
+    // blocked only while it invalidates (reset, inv_all, one cycle per host code write).
+    assign stall = (p_v && !resolve) || blocked;
     assign rdata = p_sw ? {d_e, d_o} : {d_o, d_e};
     assign idle  = cs == C_RUN && !p_v && !inv_all_p;
 

@@ -78,7 +78,7 @@ def load(wpu: Wpu, modules: dict, printed: list | None = None) -> dict[str, Prog
     return progs
 
 
-def run(wpu: Wpu, progs: dict[str, Program], quantum: int = 16,
+def run(wpu: Wpu, progs: dict[str, Program], quantum: int = 256,
         on_start=None) -> dict[str, Outcome]:
     """Start every tenant, then serve each until it stops (host calls answered);
     the spinner is topped up SPIN_TOPUPS times and then stopped."""

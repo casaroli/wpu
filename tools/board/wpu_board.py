@@ -41,6 +41,7 @@ from wpu.model import Context  # noqa: E402
 
 failures = 0
 results: dict = {}
+_overlay = None
 
 
 def check(ok: bool, what: str) -> bool:
@@ -58,6 +59,9 @@ def open_device(bit: str) -> Wpu:
     base, size = ip["phys_addr"], ip["addr_range"]
     print(f"overlay loaded in {time.monotonic() - t0:.2f} s; wpu_0 at {base:#x}, "
           f"{size >> 20} MiB window")
+    # keep the overlay for the whole run: the DDR buffer (allocate) needs its device
+    global _overlay
+    _overlay = ol
     return Wpu(pynq_transport(base, size))
 
 

@@ -74,6 +74,9 @@ struct Shared {
     code: HashMap<Arc<[u8]>, (u32, u32)>,
 }
 
+/// Scheduling quantum the manager sets (D-046; `tools/board/quantum.py`).
+pub const QUANTUM: u32 = 256;
+
 pub struct Wpu {
     pub t: Arc<dyn Transport>,
     pub nctx: u32,
@@ -134,6 +137,9 @@ impl Wpu {
         t.write(REG | g::DDR_BASE, base as u32);
         t.write(REG | g::DDR_SIZE, size as u32);
         t.write(REG | g::MCACHE, 1);
+        // instructions per slice: 4.6 cycles per switch cost 1.3 % at 256 with 8
+        // contexts (board, D-046); a context waits at most ~22 us for its turn
+        t.write(REG | g::QUANTUM, QUANTUM);
         let mut caps = [0u32; 6];
         for (i, a) in POOL_CAPS.iter().enumerate() {
             caps[i] = g(*a);
