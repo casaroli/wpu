@@ -31,12 +31,17 @@ The same path works on the reference model, on the simulated core and on the boa
 
 ## Floats
 
-Profile v1 accepts f32/f64 (D-063). Loads, stores, constants, reinterpretations, abs
-and neg are native bit operations. Arithmetic, comparisons and conversions become
-calls of the internal import `wpu:internal.float` (host-call index 63), and the
-manager computes them with `sw/wpu/flt.py`. That code passes every float case in the
-spec suite, with canonical NaNs. `textstats` makes about 200 such calls and `primes`
-about 30. A float unit in the core is a later decision (`roadmap.md` §5.1).
+Profile v1 accepts f32/f64 (D-063).
+
+- **The core's float unit (D-064):** the converter emits float operations as native
+  instructions, run by `wpu_fpu`.
+- **Native bit operations:** loads, stores, constants and reinterpretations.
+- **Host path, kept as an option:** `convert(..., host_float=True)` turns each float
+  operation into a call of the internal import `wpu:internal.float` (host-call
+  index 63), computed by the manager with `sw/wpu/flt.py`. That path costs about
+  15,000 cycles per operation on the board (`benchmarks.md`).
+- **Shared reference:** the model executes the float instructions with the same
+  `flt.py`. That code passes every float case in the spec suite.
 
 ## Running
 

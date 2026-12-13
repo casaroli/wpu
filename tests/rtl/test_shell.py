@@ -278,7 +278,8 @@ def test_shell_verilator():
     runner = get_runner("verilator")
     runner.build(
         sources=[ROOT / "rtl/core/wpu_isa_pkg.sv", ROOT / "rtl/core/wpu_ram2.sv",
-                 ROOT / "rtl/core/wpu_mcache.sv", ROOT / "rtl/core/wpu_core.sv",
+                 ROOT / "rtl/core/wpu_mcache.sv", ROOT / "rtl/core/wpu_fpu.sv",
+                 ROOT / "rtl/core/wpu_core.sv",
                  ROOT / "rtl/shell/axi/axil_wpu.sv", ROOT / "tests/rtl/wpu_ddr_sim.sv",
                  ROOT / "tests/rtl/wpu_shell_tb.sv"],
         hdl_toplevel="wpu_shell_tb",

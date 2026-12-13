@@ -46,7 +46,9 @@ class Cls(enum.IntEnum):
     CMP = 4      # integer comparisons (op bit 5 = 64-bit)
     ALU = 5      # integer arithmetic/logic (op bit 5 = 64-bit)
     CONV = 6     # integer width conversions and sign extension
-    # 7..15 reserved: float compare/arith/convert, fused operations, extensions
+    FLT = 7      # float arithmetic and comparisons (op bit 5 = f64), D-064
+    FCV = 8      # float conversions (trapping and saturating), D-064
+    # 9..15 reserved: fused operations, extensions
 
 
 class Trap(enum.IntEnum):
@@ -54,7 +56,7 @@ class Trap(enum.IntEnum):
     UNREACHABLE = 1
     DIV_ZERO = 2
     INT_OVERFLOW = 3
-    BAD_CONVERSION = 4      # float -> int (reserved; no floats in v0)
+    BAD_CONVERSION = 4      # float -> int of a NaN
     OOB_MEMORY = 5
     INDIRECT_OOB = 6        # call_indirect index >= table length
     INDIRECT_NULL = 7       # call_indirect to an uninitialized table entry
@@ -171,7 +173,33 @@ for _i, (_name, _wasm) in enumerate((
         ("I64_EXTEND8_S", 0xC2), ("I64_EXTEND16_S", 0xC3), ("I64_EXTEND32_S", 0xC4))):
     _op(_name, Cls.CONV, _i, _wasm, pops=1, pushes=1)
 
-del _name, _wasm, _i64, _sgn, _sz, _w, _base_cmp, _base_alu, _t, _i, _n
+# --- FLT: op = {f64[5], index[4:0]}; FCV: op = index -------------------------
+# The key of each operation in wpu.flt (the Wasm opcode, or 0x100 + n for 0xFC n).
+FLT_OPS = ("ABS", "NEG", "CEIL", "FLOOR", "TRUNC", "NEAREST", "SQRT", "ADD", "SUB", "MUL",
+           "DIV", "MIN", "MAX", "COPYSIGN", "EQ", "NE", "LT", "GT", "LE", "GE")
+FLT_KEY: dict[str, int] = {}
+for _w, (_t, _ba, _bc) in enumerate((("F32", 0x8B, 0x5B), ("F64", 0x99, 0x61))):
+    for _i, _n in enumerate(FLT_OPS):
+        _wasm = _ba + _i if _i < 14 else _bc + _i - 14
+        _op(f"{_t}_{_n}", Cls.FLT, (_w << 5) | _i, _wasm, pops=1 if _i < 7 else 2, pushes=1)
+        FLT_KEY[f"{_t}_{_n}"] = _wasm
+FCV_OPS = (("I32_TRUNC_F32_S", 0xA8), ("I32_TRUNC_F32_U", 0xA9), ("I32_TRUNC_F64_S", 0xAA),
+           ("I32_TRUNC_F64_U", 0xAB), ("I64_TRUNC_F32_S", 0xAE), ("I64_TRUNC_F32_U", 0xAF),
+           ("I64_TRUNC_F64_S", 0xB0), ("I64_TRUNC_F64_U", 0xB1),
+           ("F32_CONVERT_I32_S", 0xB2), ("F32_CONVERT_I32_U", 0xB3),
+           ("F32_CONVERT_I64_S", 0xB4), ("F32_CONVERT_I64_U", 0xB5), ("F32_DEMOTE_F64", 0xB6),
+           ("F64_CONVERT_I32_S", 0xB7), ("F64_CONVERT_I32_U", 0xB8),
+           ("F64_CONVERT_I64_S", 0xB9), ("F64_CONVERT_I64_U", 0xBA), ("F64_PROMOTE_F32", 0xBB),
+           ("I32_TRUNC_SAT_F32_S", 0x100), ("I32_TRUNC_SAT_F32_U", 0x101),
+           ("I32_TRUNC_SAT_F64_S", 0x102), ("I32_TRUNC_SAT_F64_U", 0x103),
+           ("I64_TRUNC_SAT_F32_S", 0x104), ("I64_TRUNC_SAT_F32_U", 0x105),
+           ("I64_TRUNC_SAT_F64_S", 0x106), ("I64_TRUNC_SAT_F64_U", 0x107))
+for _i, (_n, _wasm) in enumerate(FCV_OPS):
+    _op(_n, Cls.FCV, _i, _wasm if _wasm < 0x100 else None, pops=1, pushes=1)
+    FLT_KEY[_n] = _wasm
+BY_FLT_KEY = {k: OPS[n] for n, k in FLT_KEY.items()}
+
+del _name, _wasm, _i64, _sgn, _sz, _w, _base_cmp, _base_alu, _t, _i, _n, _ba, _bc
 
 
 # --- encoding -----------------------------------------------------------------

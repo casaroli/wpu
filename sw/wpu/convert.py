@@ -877,7 +877,7 @@ class FuncConverter:
                 src, dst = _REINTERPRET[op]
                 self.pop(src, off)
                 self.push(dst)
-            elif op in _SIGN_BIT:
+            elif op in _SIGN_BIT and self.c.host_float:
                 pops, push = _FT[op]
                 self.pop_vals(pops, off)
                 self.push(push)
@@ -926,10 +926,14 @@ class FuncConverter:
 
     # -- profile v1 lowering ------------------------------------------------------
     def float_op(self, op: int, off: int) -> None:
-        """A float operation: a call of the manager's float import (D-057)."""
+        """A float operation: an instruction of the core's float unit (D-064), or with
+        host_float a call of the manager's float import (D-063)."""
         pops, push = _FT[op]
         self.pop_vals(pops, off)
         self.push(push)
+        if not self.c.host_float:
+            self.emit(isa.BY_FLT_KEY[op].name, off)
+            return
         self.max_stack = max(self.max_stack, len(self.vals) + len(pops))
         self.c.uses_float = True
         self.emit("I32_CONST", off, b=op)
@@ -1095,8 +1099,10 @@ class FuncConverter:
 
 
 class Converter:
-    def __init__(self, data: bytes, debug: bool = False, permissive: bool = False):
+    def __init__(self, data: bytes, debug: bool = False, permissive: bool = False,
+                 host_float: bool = False):
         self.data = data
+        self.host_float = host_float
         self.permissive = permissive
         self.m = parse(data, permissive)
         self.e = Emitter()
@@ -1195,8 +1201,11 @@ class Converter:
         return img
 
 
-def convert(data: bytes, debug: bool = False, permissive: bool = False) -> Image:
+def convert(data: bytes, debug: bool = False, permissive: bool = False,
+            host_float: bool = False) -> Image:
     """Convert a module. permissive=True is for tests only: functions that use
     unsupported features become stubs whose UNREACHABLE addresses are listed in
-    image.stub_pcs, so a test can tell "reached a stub" from a genuine trap."""
-    return Converter(data, debug, permissive).run()
+    image.stub_pcs, so a test can tell "reached a stub" from a genuine trap.
+    host_float=True: float operations call the manager (D-063) instead of the core's
+    float unit (D-064)."""
+    return Converter(data, debug, permissive, host_float).run()

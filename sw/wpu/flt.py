@@ -176,7 +176,7 @@ OPS: dict[int, tuple] = {
     0x65: _cmp(lambda a, b: a <= b, True), 0x66: _cmp(lambda a, b: a >= b, True),
     # f32 arithmetic
     0x8B: (1, False, lambda a: a & 0x7FFF_FFFF),
-    0x8C: (1, False, lambda a: a ^ 0x8000_0000),
+    0x8C: (1, False, lambda a: (a ^ 0x8000_0000) & M32),
     0x8D: _un32(lambda x: _round_op(x, math.ceil)),
     0x8E: _un32(lambda x: _round_op(x, math.floor)),
     0x8F: _un32(lambda x: _round_op(x, math.trunc)),

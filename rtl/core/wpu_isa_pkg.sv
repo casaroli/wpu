@@ -15,6 +15,8 @@ package wpu_isa_pkg;
   localparam logic [3:0] CLS_CMP    = 4'd4;
   localparam logic [3:0] CLS_ALU    = 4'd5;
   localparam logic [3:0] CLS_CONV   = 4'd6;
+  localparam logic [3:0] CLS_FLT    = 4'd7;
+  localparam logic [3:0] CLS_FCV    = 4'd8;
 
   // Opcodes: bits [11:2] = {op, class}
   localparam logic [9:0] OPC_NOP              = 10'h000;
@@ -24,6 +26,8 @@ package wpu_isa_pkg;
   localparam logic [9:0] OPC_I32_EQZ          = 10'h004;
   localparam logic [9:0] OPC_I32_CLZ          = 10'h005;
   localparam logic [9:0] OPC_I32_WRAP_I64     = 10'h006;
+  localparam logic [9:0] OPC_F32_ABS          = 10'h007;
+  localparam logic [9:0] OPC_I32_TRUNC_F32_S  = 10'h008;
   localparam logic [9:0] OPC_UNREACHABLE      = 10'h010;
   localparam logic [9:0] OPC_LOCAL_SET        = 10'h011;
   localparam logic [9:0] OPC_I32_LOAD16_U     = 10'h012;
@@ -31,6 +35,8 @@ package wpu_isa_pkg;
   localparam logic [9:0] OPC_I32_EQ           = 10'h014;
   localparam logic [9:0] OPC_I32_CTZ          = 10'h015;
   localparam logic [9:0] OPC_I64_EXTEND_I32_S = 10'h016;
+  localparam logic [9:0] OPC_F32_NEG          = 10'h017;
+  localparam logic [9:0] OPC_I32_TRUNC_F32_U  = 10'h018;
   localparam logic [9:0] OPC_BR               = 10'h020;
   localparam logic [9:0] OPC_LOCAL_TEE        = 10'h021;
   localparam logic [9:0] OPC_I32_LOAD         = 10'h022;
@@ -38,93 +44,155 @@ package wpu_isa_pkg;
   localparam logic [9:0] OPC_I32_NE           = 10'h024;
   localparam logic [9:0] OPC_I32_POPCNT       = 10'h025;
   localparam logic [9:0] OPC_I64_EXTEND_I32_U = 10'h026;
+  localparam logic [9:0] OPC_F32_CEIL         = 10'h027;
+  localparam logic [9:0] OPC_I32_TRUNC_F64_S  = 10'h028;
   localparam logic [9:0] OPC_BR_IF            = 10'h030;
   localparam logic [9:0] OPC_GLOBAL_GET       = 10'h031;
   localparam logic [9:0] OPC_I32_LT_S         = 10'h034;
   localparam logic [9:0] OPC_I32_ADD          = 10'h035;
   localparam logic [9:0] OPC_I32_EXTEND8_S    = 10'h036;
+  localparam logic [9:0] OPC_F32_FLOOR        = 10'h037;
+  localparam logic [9:0] OPC_I32_TRUNC_F64_U  = 10'h038;
   localparam logic [9:0] OPC_BR_UNLESS        = 10'h040;
   localparam logic [9:0] OPC_GLOBAL_SET       = 10'h041;
   localparam logic [9:0] OPC_I32_LOAD8_S      = 10'h042;
   localparam logic [9:0] OPC_I32_LT_U         = 10'h044;
   localparam logic [9:0] OPC_I32_SUB          = 10'h045;
   localparam logic [9:0] OPC_I32_EXTEND16_S   = 10'h046;
+  localparam logic [9:0] OPC_F32_TRUNC        = 10'h047;
+  localparam logic [9:0] OPC_I64_TRUNC_F32_S  = 10'h048;
   localparam logic [9:0] OPC_BR_TABLE         = 10'h050;
   localparam logic [9:0] OPC_I32_CONST        = 10'h051;
   localparam logic [9:0] OPC_I32_LOAD16_S     = 10'h052;
   localparam logic [9:0] OPC_I32_GT_S         = 10'h054;
   localparam logic [9:0] OPC_I32_MUL          = 10'h055;
   localparam logic [9:0] OPC_I64_EXTEND8_S    = 10'h056;
+  localparam logic [9:0] OPC_F32_NEAREST      = 10'h057;
+  localparam logic [9:0] OPC_I64_TRUNC_F32_U  = 10'h058;
   localparam logic [9:0] OPC_RETURN           = 10'h060;
   localparam logic [9:0] OPC_I64_CONST        = 10'h061;
   localparam logic [9:0] OPC_I32_GT_U         = 10'h064;
   localparam logic [9:0] OPC_I32_DIV_S        = 10'h065;
   localparam logic [9:0] OPC_I64_EXTEND16_S   = 10'h066;
+  localparam logic [9:0] OPC_F32_SQRT         = 10'h067;
+  localparam logic [9:0] OPC_I64_TRUNC_F64_S  = 10'h068;
   localparam logic [9:0] OPC_CALL             = 10'h070;
   localparam logic [9:0] OPC_I32_LE_S         = 10'h074;
   localparam logic [9:0] OPC_I32_DIV_U        = 10'h075;
   localparam logic [9:0] OPC_I64_EXTEND32_S   = 10'h076;
+  localparam logic [9:0] OPC_F32_ADD          = 10'h077;
+  localparam logic [9:0] OPC_I64_TRUNC_F64_U  = 10'h078;
   localparam logic [9:0] OPC_CALL_INDIRECT    = 10'h080;
   localparam logic [9:0] OPC_I64_LOAD8_U      = 10'h082;
   localparam logic [9:0] OPC_I64_STORE8       = 10'h083;
   localparam logic [9:0] OPC_I32_LE_U         = 10'h084;
   localparam logic [9:0] OPC_I32_REM_S        = 10'h085;
+  localparam logic [9:0] OPC_F32_SUB          = 10'h087;
+  localparam logic [9:0] OPC_F32_CONVERT_I32_S = 10'h088;
   localparam logic [9:0] OPC_HOSTCALL         = 10'h090;
   localparam logic [9:0] OPC_I64_LOAD16_U     = 10'h092;
   localparam logic [9:0] OPC_I64_STORE16      = 10'h093;
   localparam logic [9:0] OPC_I32_GE_S         = 10'h094;
   localparam logic [9:0] OPC_I32_REM_U        = 10'h095;
+  localparam logic [9:0] OPC_F32_MUL          = 10'h097;
+  localparam logic [9:0] OPC_F32_CONVERT_I32_U = 10'h098;
   localparam logic [9:0] OPC_ENTER            = 10'h0a0;
   localparam logic [9:0] OPC_I64_LOAD32_U     = 10'h0a2;
   localparam logic [9:0] OPC_I64_STORE32      = 10'h0a3;
   localparam logic [9:0] OPC_I32_GE_U         = 10'h0a4;
   localparam logic [9:0] OPC_I32_AND          = 10'h0a5;
+  localparam logic [9:0] OPC_F32_DIV          = 10'h0a7;
+  localparam logic [9:0] OPC_F32_CONVERT_I64_S = 10'h0a8;
   localparam logic [9:0] OPC_BRK              = 10'h0b0;
   localparam logic [9:0] OPC_I64_LOAD         = 10'h0b2;
   localparam logic [9:0] OPC_I64_STORE        = 10'h0b3;
   localparam logic [9:0] OPC_I32_OR           = 10'h0b5;
+  localparam logic [9:0] OPC_F32_MIN          = 10'h0b7;
+  localparam logic [9:0] OPC_F32_CONVERT_I64_U = 10'h0b8;
   localparam logic [9:0] OPC_DROP             = 10'h0c0;
   localparam logic [9:0] OPC_I64_LOAD8_S      = 10'h0c2;
   localparam logic [9:0] OPC_I32_XOR          = 10'h0c5;
+  localparam logic [9:0] OPC_F32_MAX          = 10'h0c7;
+  localparam logic [9:0] OPC_F32_DEMOTE_F64   = 10'h0c8;
   localparam logic [9:0] OPC_SELECT           = 10'h0d0;
   localparam logic [9:0] OPC_I64_LOAD16_S     = 10'h0d2;
   localparam logic [9:0] OPC_I32_SHL          = 10'h0d5;
+  localparam logic [9:0] OPC_F32_COPYSIGN     = 10'h0d7;
+  localparam logic [9:0] OPC_F64_CONVERT_I32_S = 10'h0d8;
   localparam logic [9:0] OPC_MEMORY_SIZE      = 10'h0e0;
   localparam logic [9:0] OPC_I64_LOAD32_S     = 10'h0e2;
   localparam logic [9:0] OPC_I32_SHR_S        = 10'h0e5;
+  localparam logic [9:0] OPC_F32_EQ           = 10'h0e7;
+  localparam logic [9:0] OPC_F64_CONVERT_I32_U = 10'h0e8;
   localparam logic [9:0] OPC_MEMORY_GROW      = 10'h0f0;
   localparam logic [9:0] OPC_I32_SHR_U        = 10'h0f5;
+  localparam logic [9:0] OPC_F32_NE           = 10'h0f7;
+  localparam logic [9:0] OPC_F64_CONVERT_I64_S = 10'h0f8;
   localparam logic [9:0] OPC_I32_ROTL         = 10'h105;
+  localparam logic [9:0] OPC_F32_LT           = 10'h107;
+  localparam logic [9:0] OPC_F64_CONVERT_I64_U = 10'h108;
   localparam logic [9:0] OPC_I32_ROTR         = 10'h115;
+  localparam logic [9:0] OPC_F32_GT           = 10'h117;
+  localparam logic [9:0] OPC_F64_PROMOTE_F32  = 10'h118;
+  localparam logic [9:0] OPC_F32_LE           = 10'h127;
+  localparam logic [9:0] OPC_I32_TRUNC_SAT_F32_S = 10'h128;
+  localparam logic [9:0] OPC_F32_GE           = 10'h137;
+  localparam logic [9:0] OPC_I32_TRUNC_SAT_F32_U = 10'h138;
+  localparam logic [9:0] OPC_I32_TRUNC_SAT_F64_S = 10'h148;
+  localparam logic [9:0] OPC_I32_TRUNC_SAT_F64_U = 10'h158;
+  localparam logic [9:0] OPC_I64_TRUNC_SAT_F32_S = 10'h168;
+  localparam logic [9:0] OPC_I64_TRUNC_SAT_F32_U = 10'h178;
+  localparam logic [9:0] OPC_I64_TRUNC_SAT_F64_S = 10'h188;
+  localparam logic [9:0] OPC_I64_TRUNC_SAT_F64_U = 10'h198;
   localparam logic [9:0] OPC_I64_EQZ          = 10'h204;
   localparam logic [9:0] OPC_I64_CLZ          = 10'h205;
+  localparam logic [9:0] OPC_F64_ABS          = 10'h207;
   localparam logic [9:0] OPC_I64_EQ           = 10'h214;
   localparam logic [9:0] OPC_I64_CTZ          = 10'h215;
+  localparam logic [9:0] OPC_F64_NEG          = 10'h217;
   localparam logic [9:0] OPC_I64_NE           = 10'h224;
   localparam logic [9:0] OPC_I64_POPCNT       = 10'h225;
+  localparam logic [9:0] OPC_F64_CEIL         = 10'h227;
   localparam logic [9:0] OPC_I64_LT_S         = 10'h234;
   localparam logic [9:0] OPC_I64_ADD          = 10'h235;
+  localparam logic [9:0] OPC_F64_FLOOR        = 10'h237;
   localparam logic [9:0] OPC_I64_LT_U         = 10'h244;
   localparam logic [9:0] OPC_I64_SUB          = 10'h245;
+  localparam logic [9:0] OPC_F64_TRUNC        = 10'h247;
   localparam logic [9:0] OPC_I64_GT_S         = 10'h254;
   localparam logic [9:0] OPC_I64_MUL          = 10'h255;
+  localparam logic [9:0] OPC_F64_NEAREST      = 10'h257;
   localparam logic [9:0] OPC_I64_GT_U         = 10'h264;
   localparam logic [9:0] OPC_I64_DIV_S        = 10'h265;
+  localparam logic [9:0] OPC_F64_SQRT         = 10'h267;
   localparam logic [9:0] OPC_I64_LE_S         = 10'h274;
   localparam logic [9:0] OPC_I64_DIV_U        = 10'h275;
+  localparam logic [9:0] OPC_F64_ADD          = 10'h277;
   localparam logic [9:0] OPC_I64_LE_U         = 10'h284;
   localparam logic [9:0] OPC_I64_REM_S        = 10'h285;
+  localparam logic [9:0] OPC_F64_SUB          = 10'h287;
   localparam logic [9:0] OPC_I64_GE_S         = 10'h294;
   localparam logic [9:0] OPC_I64_REM_U        = 10'h295;
+  localparam logic [9:0] OPC_F64_MUL          = 10'h297;
   localparam logic [9:0] OPC_I64_GE_U         = 10'h2a4;
   localparam logic [9:0] OPC_I64_AND          = 10'h2a5;
+  localparam logic [9:0] OPC_F64_DIV          = 10'h2a7;
   localparam logic [9:0] OPC_I64_OR           = 10'h2b5;
+  localparam logic [9:0] OPC_F64_MIN          = 10'h2b7;
   localparam logic [9:0] OPC_I64_XOR          = 10'h2c5;
+  localparam logic [9:0] OPC_F64_MAX          = 10'h2c7;
   localparam logic [9:0] OPC_I64_SHL          = 10'h2d5;
+  localparam logic [9:0] OPC_F64_COPYSIGN     = 10'h2d7;
   localparam logic [9:0] OPC_I64_SHR_S        = 10'h2e5;
+  localparam logic [9:0] OPC_F64_EQ           = 10'h2e7;
   localparam logic [9:0] OPC_I64_SHR_U        = 10'h2f5;
+  localparam logic [9:0] OPC_F64_NE           = 10'h2f7;
   localparam logic [9:0] OPC_I64_ROTL         = 10'h305;
+  localparam logic [9:0] OPC_F64_LT           = 10'h307;
   localparam logic [9:0] OPC_I64_ROTR         = 10'h315;
+  localparam logic [9:0] OPC_F64_GT           = 10'h317;
+  localparam logic [9:0] OPC_F64_LE           = 10'h327;
+  localparam logic [9:0] OPC_F64_GE           = 10'h337;
 
   // Trap codes
   localparam logic [4:0] TRAP_NONE             = 5'd0;
@@ -157,6 +225,8 @@ package wpu_isa_pkg;
       OPC_I32_EQZ,
       OPC_I32_CLZ,
       OPC_I32_WRAP_I64,
+      OPC_F32_ABS,
+      OPC_I32_TRUNC_F32_S,
       OPC_UNREACHABLE,
       OPC_LOCAL_SET,
       OPC_I32_LOAD16_U,
@@ -164,6 +234,8 @@ package wpu_isa_pkg;
       OPC_I32_EQ,
       OPC_I32_CTZ,
       OPC_I64_EXTEND_I32_S,
+      OPC_F32_NEG,
+      OPC_I32_TRUNC_F32_U,
       OPC_BR,
       OPC_LOCAL_TEE,
       OPC_I32_LOAD,
@@ -171,93 +243,155 @@ package wpu_isa_pkg;
       OPC_I32_NE,
       OPC_I32_POPCNT,
       OPC_I64_EXTEND_I32_U,
+      OPC_F32_CEIL,
+      OPC_I32_TRUNC_F64_S,
       OPC_BR_IF,
       OPC_GLOBAL_GET,
       OPC_I32_LT_S,
       OPC_I32_ADD,
       OPC_I32_EXTEND8_S,
+      OPC_F32_FLOOR,
+      OPC_I32_TRUNC_F64_U,
       OPC_BR_UNLESS,
       OPC_GLOBAL_SET,
       OPC_I32_LOAD8_S,
       OPC_I32_LT_U,
       OPC_I32_SUB,
       OPC_I32_EXTEND16_S,
+      OPC_F32_TRUNC,
+      OPC_I64_TRUNC_F32_S,
       OPC_BR_TABLE,
       OPC_I32_CONST,
       OPC_I32_LOAD16_S,
       OPC_I32_GT_S,
       OPC_I32_MUL,
       OPC_I64_EXTEND8_S,
+      OPC_F32_NEAREST,
+      OPC_I64_TRUNC_F32_U,
       OPC_RETURN,
       OPC_I64_CONST,
       OPC_I32_GT_U,
       OPC_I32_DIV_S,
       OPC_I64_EXTEND16_S,
+      OPC_F32_SQRT,
+      OPC_I64_TRUNC_F64_S,
       OPC_CALL,
       OPC_I32_LE_S,
       OPC_I32_DIV_U,
       OPC_I64_EXTEND32_S,
+      OPC_F32_ADD,
+      OPC_I64_TRUNC_F64_U,
       OPC_CALL_INDIRECT,
       OPC_I64_LOAD8_U,
       OPC_I64_STORE8,
       OPC_I32_LE_U,
       OPC_I32_REM_S,
+      OPC_F32_SUB,
+      OPC_F32_CONVERT_I32_S,
       OPC_HOSTCALL,
       OPC_I64_LOAD16_U,
       OPC_I64_STORE16,
       OPC_I32_GE_S,
       OPC_I32_REM_U,
+      OPC_F32_MUL,
+      OPC_F32_CONVERT_I32_U,
       OPC_ENTER,
       OPC_I64_LOAD32_U,
       OPC_I64_STORE32,
       OPC_I32_GE_U,
       OPC_I32_AND,
+      OPC_F32_DIV,
+      OPC_F32_CONVERT_I64_S,
       OPC_BRK,
       OPC_I64_LOAD,
       OPC_I64_STORE,
       OPC_I32_OR,
+      OPC_F32_MIN,
+      OPC_F32_CONVERT_I64_U,
       OPC_DROP,
       OPC_I64_LOAD8_S,
       OPC_I32_XOR,
+      OPC_F32_MAX,
+      OPC_F32_DEMOTE_F64,
       OPC_SELECT,
       OPC_I64_LOAD16_S,
       OPC_I32_SHL,
+      OPC_F32_COPYSIGN,
+      OPC_F64_CONVERT_I32_S,
       OPC_MEMORY_SIZE,
       OPC_I64_LOAD32_S,
       OPC_I32_SHR_S,
+      OPC_F32_EQ,
+      OPC_F64_CONVERT_I32_U,
       OPC_MEMORY_GROW,
       OPC_I32_SHR_U,
+      OPC_F32_NE,
+      OPC_F64_CONVERT_I64_S,
       OPC_I32_ROTL,
+      OPC_F32_LT,
+      OPC_F64_CONVERT_I64_U,
       OPC_I32_ROTR,
+      OPC_F32_GT,
+      OPC_F64_PROMOTE_F32,
+      OPC_F32_LE,
+      OPC_I32_TRUNC_SAT_F32_S,
+      OPC_F32_GE,
+      OPC_I32_TRUNC_SAT_F32_U,
+      OPC_I32_TRUNC_SAT_F64_S,
+      OPC_I32_TRUNC_SAT_F64_U,
+      OPC_I64_TRUNC_SAT_F32_S,
+      OPC_I64_TRUNC_SAT_F32_U,
+      OPC_I64_TRUNC_SAT_F64_S,
+      OPC_I64_TRUNC_SAT_F64_U,
       OPC_I64_EQZ,
       OPC_I64_CLZ,
+      OPC_F64_ABS,
       OPC_I64_EQ,
       OPC_I64_CTZ,
+      OPC_F64_NEG,
       OPC_I64_NE,
       OPC_I64_POPCNT,
+      OPC_F64_CEIL,
       OPC_I64_LT_S,
       OPC_I64_ADD,
+      OPC_F64_FLOOR,
       OPC_I64_LT_U,
       OPC_I64_SUB,
+      OPC_F64_TRUNC,
       OPC_I64_GT_S,
       OPC_I64_MUL,
+      OPC_F64_NEAREST,
       OPC_I64_GT_U,
       OPC_I64_DIV_S,
+      OPC_F64_SQRT,
       OPC_I64_LE_S,
       OPC_I64_DIV_U,
+      OPC_F64_ADD,
       OPC_I64_LE_U,
       OPC_I64_REM_S,
+      OPC_F64_SUB,
       OPC_I64_GE_S,
       OPC_I64_REM_U,
+      OPC_F64_MUL,
       OPC_I64_GE_U,
       OPC_I64_AND,
+      OPC_F64_DIV,
       OPC_I64_OR,
+      OPC_F64_MIN,
       OPC_I64_XOR,
+      OPC_F64_MAX,
       OPC_I64_SHL,
+      OPC_F64_COPYSIGN,
       OPC_I64_SHR_S,
+      OPC_F64_EQ,
       OPC_I64_SHR_U,
+      OPC_F64_NE,
       OPC_I64_ROTL,
-      OPC_I64_ROTR: return 1'b1;
+      OPC_F64_LT,
+      OPC_I64_ROTR,
+      OPC_F64_GT,
+      OPC_F64_LE,
+      OPC_F64_GE: return 1'b1;
       default: return 1'b0;
     endcase
   endfunction
@@ -277,6 +411,8 @@ package wpu_isa_pkg;
       OPC_I32_EQZ: return "I32_EQZ";
       OPC_I32_CLZ: return "I32_CLZ";
       OPC_I32_WRAP_I64: return "I32_WRAP_I64";
+      OPC_F32_ABS: return "F32_ABS";
+      OPC_I32_TRUNC_F32_S: return "I32_TRUNC_F32_S";
       OPC_UNREACHABLE: return "UNREACHABLE";
       OPC_LOCAL_SET: return "LOCAL_SET";
       OPC_I32_LOAD16_U: return "I32_LOAD16_U";
@@ -284,6 +420,8 @@ package wpu_isa_pkg;
       OPC_I32_EQ: return "I32_EQ";
       OPC_I32_CTZ: return "I32_CTZ";
       OPC_I64_EXTEND_I32_S: return "I64_EXTEND_I32_S";
+      OPC_F32_NEG: return "F32_NEG";
+      OPC_I32_TRUNC_F32_U: return "I32_TRUNC_F32_U";
       OPC_BR: return "BR";
       OPC_LOCAL_TEE: return "LOCAL_TEE";
       OPC_I32_LOAD: return "I32_LOAD";
@@ -291,93 +429,155 @@ package wpu_isa_pkg;
       OPC_I32_NE: return "I32_NE";
       OPC_I32_POPCNT: return "I32_POPCNT";
       OPC_I64_EXTEND_I32_U: return "I64_EXTEND_I32_U";
+      OPC_F32_CEIL: return "F32_CEIL";
+      OPC_I32_TRUNC_F64_S: return "I32_TRUNC_F64_S";
       OPC_BR_IF: return "BR_IF";
       OPC_GLOBAL_GET: return "GLOBAL_GET";
       OPC_I32_LT_S: return "I32_LT_S";
       OPC_I32_ADD: return "I32_ADD";
       OPC_I32_EXTEND8_S: return "I32_EXTEND8_S";
+      OPC_F32_FLOOR: return "F32_FLOOR";
+      OPC_I32_TRUNC_F64_U: return "I32_TRUNC_F64_U";
       OPC_BR_UNLESS: return "BR_UNLESS";
       OPC_GLOBAL_SET: return "GLOBAL_SET";
       OPC_I32_LOAD8_S: return "I32_LOAD8_S";
       OPC_I32_LT_U: return "I32_LT_U";
       OPC_I32_SUB: return "I32_SUB";
       OPC_I32_EXTEND16_S: return "I32_EXTEND16_S";
+      OPC_F32_TRUNC: return "F32_TRUNC";
+      OPC_I64_TRUNC_F32_S: return "I64_TRUNC_F32_S";
       OPC_BR_TABLE: return "BR_TABLE";
       OPC_I32_CONST: return "I32_CONST";
       OPC_I32_LOAD16_S: return "I32_LOAD16_S";
       OPC_I32_GT_S: return "I32_GT_S";
       OPC_I32_MUL: return "I32_MUL";
       OPC_I64_EXTEND8_S: return "I64_EXTEND8_S";
+      OPC_F32_NEAREST: return "F32_NEAREST";
+      OPC_I64_TRUNC_F32_U: return "I64_TRUNC_F32_U";
       OPC_RETURN: return "RETURN";
       OPC_I64_CONST: return "I64_CONST";
       OPC_I32_GT_U: return "I32_GT_U";
       OPC_I32_DIV_S: return "I32_DIV_S";
       OPC_I64_EXTEND16_S: return "I64_EXTEND16_S";
+      OPC_F32_SQRT: return "F32_SQRT";
+      OPC_I64_TRUNC_F64_S: return "I64_TRUNC_F64_S";
       OPC_CALL: return "CALL";
       OPC_I32_LE_S: return "I32_LE_S";
       OPC_I32_DIV_U: return "I32_DIV_U";
       OPC_I64_EXTEND32_S: return "I64_EXTEND32_S";
+      OPC_F32_ADD: return "F32_ADD";
+      OPC_I64_TRUNC_F64_U: return "I64_TRUNC_F64_U";
       OPC_CALL_INDIRECT: return "CALL_INDIRECT";
       OPC_I64_LOAD8_U: return "I64_LOAD8_U";
       OPC_I64_STORE8: return "I64_STORE8";
       OPC_I32_LE_U: return "I32_LE_U";
       OPC_I32_REM_S: return "I32_REM_S";
+      OPC_F32_SUB: return "F32_SUB";
+      OPC_F32_CONVERT_I32_S: return "F32_CONVERT_I32_S";
       OPC_HOSTCALL: return "HOSTCALL";
       OPC_I64_LOAD16_U: return "I64_LOAD16_U";
       OPC_I64_STORE16: return "I64_STORE16";
       OPC_I32_GE_S: return "I32_GE_S";
       OPC_I32_REM_U: return "I32_REM_U";
+      OPC_F32_MUL: return "F32_MUL";
+      OPC_F32_CONVERT_I32_U: return "F32_CONVERT_I32_U";
       OPC_ENTER: return "ENTER";
       OPC_I64_LOAD32_U: return "I64_LOAD32_U";
       OPC_I64_STORE32: return "I64_STORE32";
       OPC_I32_GE_U: return "I32_GE_U";
       OPC_I32_AND: return "I32_AND";
+      OPC_F32_DIV: return "F32_DIV";
+      OPC_F32_CONVERT_I64_S: return "F32_CONVERT_I64_S";
       OPC_BRK: return "BRK";
       OPC_I64_LOAD: return "I64_LOAD";
       OPC_I64_STORE: return "I64_STORE";
       OPC_I32_OR: return "I32_OR";
+      OPC_F32_MIN: return "F32_MIN";
+      OPC_F32_CONVERT_I64_U: return "F32_CONVERT_I64_U";
       OPC_DROP: return "DROP";
       OPC_I64_LOAD8_S: return "I64_LOAD8_S";
       OPC_I32_XOR: return "I32_XOR";
+      OPC_F32_MAX: return "F32_MAX";
+      OPC_F32_DEMOTE_F64: return "F32_DEMOTE_F64";
       OPC_SELECT: return "SELECT";
       OPC_I64_LOAD16_S: return "I64_LOAD16_S";
       OPC_I32_SHL: return "I32_SHL";
+      OPC_F32_COPYSIGN: return "F32_COPYSIGN";
+      OPC_F64_CONVERT_I32_S: return "F64_CONVERT_I32_S";
       OPC_MEMORY_SIZE: return "MEMORY_SIZE";
       OPC_I64_LOAD32_S: return "I64_LOAD32_S";
       OPC_I32_SHR_S: return "I32_SHR_S";
+      OPC_F32_EQ: return "F32_EQ";
+      OPC_F64_CONVERT_I32_U: return "F64_CONVERT_I32_U";
       OPC_MEMORY_GROW: return "MEMORY_GROW";
       OPC_I32_SHR_U: return "I32_SHR_U";
+      OPC_F32_NE: return "F32_NE";
+      OPC_F64_CONVERT_I64_S: return "F64_CONVERT_I64_S";
       OPC_I32_ROTL: return "I32_ROTL";
+      OPC_F32_LT: return "F32_LT";
+      OPC_F64_CONVERT_I64_U: return "F64_CONVERT_I64_U";
       OPC_I32_ROTR: return "I32_ROTR";
+      OPC_F32_GT: return "F32_GT";
+      OPC_F64_PROMOTE_F32: return "F64_PROMOTE_F32";
+      OPC_F32_LE: return "F32_LE";
+      OPC_I32_TRUNC_SAT_F32_S: return "I32_TRUNC_SAT_F32_S";
+      OPC_F32_GE: return "F32_GE";
+      OPC_I32_TRUNC_SAT_F32_U: return "I32_TRUNC_SAT_F32_U";
+      OPC_I32_TRUNC_SAT_F64_S: return "I32_TRUNC_SAT_F64_S";
+      OPC_I32_TRUNC_SAT_F64_U: return "I32_TRUNC_SAT_F64_U";
+      OPC_I64_TRUNC_SAT_F32_S: return "I64_TRUNC_SAT_F32_S";
+      OPC_I64_TRUNC_SAT_F32_U: return "I64_TRUNC_SAT_F32_U";
+      OPC_I64_TRUNC_SAT_F64_S: return "I64_TRUNC_SAT_F64_S";
+      OPC_I64_TRUNC_SAT_F64_U: return "I64_TRUNC_SAT_F64_U";
       OPC_I64_EQZ: return "I64_EQZ";
       OPC_I64_CLZ: return "I64_CLZ";
+      OPC_F64_ABS: return "F64_ABS";
       OPC_I64_EQ: return "I64_EQ";
       OPC_I64_CTZ: return "I64_CTZ";
+      OPC_F64_NEG: return "F64_NEG";
       OPC_I64_NE: return "I64_NE";
       OPC_I64_POPCNT: return "I64_POPCNT";
+      OPC_F64_CEIL: return "F64_CEIL";
       OPC_I64_LT_S: return "I64_LT_S";
       OPC_I64_ADD: return "I64_ADD";
+      OPC_F64_FLOOR: return "F64_FLOOR";
       OPC_I64_LT_U: return "I64_LT_U";
       OPC_I64_SUB: return "I64_SUB";
+      OPC_F64_TRUNC: return "F64_TRUNC";
       OPC_I64_GT_S: return "I64_GT_S";
       OPC_I64_MUL: return "I64_MUL";
+      OPC_F64_NEAREST: return "F64_NEAREST";
       OPC_I64_GT_U: return "I64_GT_U";
       OPC_I64_DIV_S: return "I64_DIV_S";
+      OPC_F64_SQRT: return "F64_SQRT";
       OPC_I64_LE_S: return "I64_LE_S";
       OPC_I64_DIV_U: return "I64_DIV_U";
+      OPC_F64_ADD: return "F64_ADD";
       OPC_I64_LE_U: return "I64_LE_U";
       OPC_I64_REM_S: return "I64_REM_S";
+      OPC_F64_SUB: return "F64_SUB";
       OPC_I64_GE_S: return "I64_GE_S";
       OPC_I64_REM_U: return "I64_REM_U";
+      OPC_F64_MUL: return "F64_MUL";
       OPC_I64_GE_U: return "I64_GE_U";
       OPC_I64_AND: return "I64_AND";
+      OPC_F64_DIV: return "F64_DIV";
       OPC_I64_OR: return "I64_OR";
+      OPC_F64_MIN: return "F64_MIN";
       OPC_I64_XOR: return "I64_XOR";
+      OPC_F64_MAX: return "F64_MAX";
       OPC_I64_SHL: return "I64_SHL";
+      OPC_F64_COPYSIGN: return "F64_COPYSIGN";
       OPC_I64_SHR_S: return "I64_SHR_S";
+      OPC_F64_EQ: return "F64_EQ";
       OPC_I64_SHR_U: return "I64_SHR_U";
+      OPC_F64_NE: return "F64_NE";
       OPC_I64_ROTL: return "I64_ROTL";
+      OPC_F64_LT: return "F64_LT";
       OPC_I64_ROTR: return "I64_ROTR";
+      OPC_F64_GT: return "F64_GT";
+      OPC_F64_LE: return "F64_LE";
+      OPC_F64_GE: return "F64_GE";
       default: return "???";
     endcase
   endfunction

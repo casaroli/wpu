@@ -351,6 +351,17 @@ class Context:
                  _sx(v, 8) & M32, _sx(v, 16) & M32,
                  _sx(v, 8) & M64, _sx(v, 16) & M64, _sx(v, 32) & M64)[op]
             self._push(r)
+        elif cls in (isa.Cls.FLT, isa.Cls.FCV):          # D-064: the core's float unit
+            key = isa.FLT_KEY[info.name]
+            n = flt.OPS[key][0]
+            b = self._pop() if n == 2 else None
+            a = self._pop()
+            try:
+                r = flt.execute(key, [a, b] if n == 2 else [a])
+            except flt.FloatTrap as e:
+                self.pc = pc
+                self._trap(FLOAT_TRAPS[e.kind])
+            self._push(r)
         elif cls == isa.Cls.CTRL:
             return self._ctrl(i, pc, nxt)
         else:

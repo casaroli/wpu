@@ -216,7 +216,7 @@ module wpu_core
     // retires in X and fetches the next one there, so it takes two cycles (D, X).
     typedef enum logic [5:0] {
         U_IDLE, U_F, U_D, U_F2, U_D2, U_X,
-        U_MR, U_MW, U_LW, U_SW, U_MUL, U_DIV, U_SEL, U_TR, U_TRW,
+        U_MR, U_MW, U_LW, U_SW, U_MUL, U_DIV, U_SEL, U_TR, U_TRW, U_FPU,
         U_BT1, U_BT2, U_MVR, U_MVW, U_MVDONE, U_RETPOP, U_RETW,
         U_CI, U_CIW, U_CF0, U_CF1, U_CZ, U_RET1, U_RET2, U_HCR,
         U_SWITCH
@@ -276,6 +276,11 @@ module wpu_core
     // multiplier (pipelined: inputs, product, 2 more stages, so DSP48 cascades meet timing)
     logic [63:0]   mul_a, mul_b, mul_s0, mul_s1, mul_s2;
     logic [2:0]    mul_cnt;
+    // float unit (D-064): started from U_X, U_FPU waits for it
+    logic          fp_go, fp_cv, fp_done;
+    logic [5:0]    fp_op;
+    logic [63:0]   fp_a, fp_b, fp_y;
+    logic [1:0]    fp_trap;
     // divider
     logic [63:0]   dv_q, dv_r, dv_d;
     logic [6:0]    dv_cnt;
@@ -529,6 +534,8 @@ module wpu_core
     endfunction
 
     wire is_div = (icls == CLS_ALU) && (iop[4:0] >= 5'd6) && (iop[4:0] <= 5'd9);
+    wire is_flt = icls == CLS_FLT || icls == CLS_FCV;
+    wire fp_unary = icls == CLS_FCV || iop[4:0] < 5'd7;     // FLT: abs .. sqrt take one
     wire is_mul = (icls == CLS_ALU) && (iop[4:0] == 5'd5);
     // one ALU: unary ops take the top of stack, binary ops (a = second popped, b = top)
     wire        alu_unary = (icls == CLS_CONV) || (icls == CLS_ALU && iop[4:0] < 5'd3) ||
@@ -543,6 +550,9 @@ module wpu_core
         mul_s1 <= mul_s0;
         mul_s2 <= mul_s1;
     end
+
+    wpu_fpu u_fpu (.clk, .rst_n, .start(fp_go), .cv(fp_cv), .op(fp_op), .a(fp_a), .b(fp_b),
+                   .done(fp_done), .y(fp_y), .trap(fp_trap));
 
     // Commit signature: folds one commit-log line into a 64-bit hash (sw/wpu/model.py
     // commit_sig computes the same from the model's state).
@@ -860,6 +870,7 @@ module wpu_core
         x_woff = a.sp; x_wdata = '0; x_tos = tos; x_npc = seq_pc;
         taken = (tos[31:0] != 0) ^ (opc == OPC_BR_UNLESS);
         case (icls)
+            CLS_FLT, CLS_FCV: x_pops = fp_unary ? 2'd1 : 2'd2;     // slow path: U_FPU
             CLS_ALU, CLS_CMP, CLS_CONV: begin
                 x_pops = alu_unary ? 2'd1 : 2'd2;
                 if (!is_mul && !is_div) begin
@@ -1013,6 +1024,7 @@ module wpu_core
                 pv = (dv_rem ? (dv_negr ? ~dv_r + 1 : dv_r) : (dv_negq ? ~dv_q + 1 : dv_q)) & mask;
             end
             U_SEL: begin pv_go = 1; pv = (p0[31:0] != 0) ? stk_rdata : p1; end
+            U_FPU: begin pv_go = fp_done && fp_trap == 0; pv = fp_y; end
             default: ;
         endcase
     end
@@ -1108,7 +1120,7 @@ module wpu_core
                         if (n2_ok) fetch(n2_off);
                     end
                 end
-                U_MR, U_MUL, U_DIV, U_SEL: begin
+                U_MR, U_MUL, U_DIV, U_SEL, U_FPU: begin
                     if (us == U_MR && mi < mw_n) begin ma_req = 1; ma_off = ea_w; end
                     if (pv_go && a.sp < d.stack_limit) begin
                         sa_req = 1; sa_we = 1; sa_off = a.sp; sa_wdata = pv;
@@ -1505,6 +1517,7 @@ module wpu_core
             if (loaded) a.cyc <= a.cyc + 1;
             // fold the last commit into the signature (U_SWITCH saves sig_f directly)
             if (cr_v) begin a.sig <= sig_f; cr_v <= 0; end
+            fp_go <= 0;
             // the memory cache holds the core: the cycle repeats (its requests too)
             if (!m_stall) case (us)
                 U_IDLE: if (nxt_v) load(nxt);
@@ -1594,6 +1607,14 @@ module wpu_core
                     end else begin
                         a.sp <= a.sp - SW'(x_pops);
                         case (icls)
+                            CLS_FLT, CLS_FCV: begin       // a = second popped, b = top
+                                fp_go <= 1;
+                                fp_cv <= icls == CLS_FCV;
+                                fp_op <= iop[5:0];
+                                fp_a  <= fp_unary ? tos : nos;
+                                fp_b  <= tos;
+                                us    <= U_FPU;
+                            end
                             CLS_ALU, CLS_CMP, CLS_CONV: begin
                                 if (is_mul) begin
                                     mul_cnt <= 3'd4;
@@ -1710,6 +1731,11 @@ module wpu_core
 
                 // ---------------------------------------- slow paths that push and retire
                 U_SEL: push_retire(pv, RT_F);
+                U_FPU: if (fp_done) begin
+                    if (fp_trap == 2'd1) trap(TRAP_BAD_CONVERSION);
+                    else if (fp_trap != 0) trap(TRAP_INT_OVERFLOW);
+                    else push_retire(pv, RT_F);
+                end
                 U_MUL: begin
                     if (mul_cnt != 0) mul_cnt <= mul_cnt - 1'b1;
                     else push_retire(pv, RT_F);

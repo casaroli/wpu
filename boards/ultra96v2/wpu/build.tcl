@@ -26,6 +26,7 @@ add_files -norecurse [list \
     $root/rtl/core/wpu_isa_pkg.sv \
     $root/rtl/core/wpu_ram2.sv \
     $root/rtl/core/wpu_mcache.sv \
+    $root/rtl/core/wpu_fpu.sv \
     $root/rtl/core/wpu_core.sv \
     $root/rtl/shell/axi/axil_wpu.sv \
     $root/boards/ultra96v2/wpu/wpu_top.v]

@@ -539,8 +539,9 @@ async def hazards(dut):
 
 @cocotb.test()
 async def profile_v1(dut):
-    """Profile v1 on the core, against the model: floats (the manager's float import,
-    including a conversion it answers with a trap), multi-value results and block
+    """Profile v1 on the core, against the model: floats twice, on the core's float
+    unit and through the manager's float import (including a conversion it answers
+    with a trap), multi-value results and block
     parameters (keep > 1), typed select, and memory.copy / memory.fill (inline loops,
     overlapping both ways, and the up-front bounds check)."""
     import wasmtime
@@ -549,7 +550,7 @@ async def profile_v1(dut):
     from wpu.device import Program, Wpu
     from wpu.model import Context, TrapError
     t, _ = await _setup(dut)
-    img = convert(wasmtime.wat2wasm("""
+    wat = wasmtime.wat2wasm("""
       (module (memory 1)
         (func (export "fl") (param $x i32) (result i64)
           (local $f f64)
@@ -576,7 +577,7 @@ async def profile_v1(dut):
           (memory.copy (local.get $d) (local.get $s) (local.get $n))
           (i64.xor (i64.xor (i64.load (i32.const 0)) (i64.load (i32.const 8)))
                    (i64.xor (i64.load (i32.const 16)) (i64.rotl (i64.load (i32.const 40))
-                                                                 (i64.const 7))))))"""))
+                                                                 (i64.const 7))))))""")
     calls = ([("fl", x) for x in (1, -7, 1000)] + [("ftrap", x) for x in (0, 1, -1)] +
              [("mv", 5), ("sel", 0), ("sel", 1)] +
              [("bulk", d, s_, n) for d, s_, n in ((0, 3, 20), (3, 0, 20), (16, 16, 9),
@@ -584,6 +585,11 @@ async def profile_v1(dut):
 
     def body():
         wpu = Wpu(t)
+        for host_float in (False, True):
+            check(wpu, convert(wat, host_float=host_float))
+        _fence_clear(wpu)
+
+    def check(wpu, img):
         p = Program(wpu, img)
         ctx = Context(img)
         for fn, *args in calls:
@@ -596,7 +602,8 @@ async def profile_v1(dut):
             except TrapError as e:
                 got = ("trap", e.code)
             assert got == want, (fn, args, got, want)
-        _fence_clear(wpu)
+        assert p.dev.retired == ctx.retired
+        p.close()
     await run_jobs([body])
 
 
@@ -710,7 +717,8 @@ def test_core_verilator():
     runner = get_runner("verilator")
     runner.build(
         sources=[ROOT / "rtl/core/wpu_isa_pkg.sv", ROOT / "rtl/core/wpu_ram2.sv",
-                 ROOT / "rtl/core/wpu_mcache.sv", ROOT / "rtl/core/wpu_core.sv",
+                 ROOT / "rtl/core/wpu_mcache.sv", ROOT / "rtl/core/wpu_fpu.sv",
+                 ROOT / "rtl/core/wpu_core.sv",
                  ROOT / "tests/rtl/wpu_ddr_sim.sv", ROOT / "tests/rtl/wpu_core_tb.sv"],
         hdl_toplevel="wpu_core_tb",
         parameters=PARAMS,

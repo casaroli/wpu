@@ -94,6 +94,36 @@ Linear memory is a window of DDR (`DDR_BASE`, `DDR_SIZE`, set once by the manage
 - **Cost:** about 1 % more cycles on the perf programs (1.259 against 1.257 cycles
   per instruction), with 4–24-cycle DDR latency in simulation.
 
+### 1.2 Float unit (R1, D-064)
+
+`wpu_fpu.sv` runs the FLT class (arithmetic and comparisons; op bit 5 selects f64)
+and the FCV class (conversions, trapping and saturating). U_X pops the operands and
+starts the unit; U_FPU waits for it, then pushes the result. A float-to-integer
+conversion of a NaN traps `BAD_CONVERSION`, and one out of range traps
+`INT_OVERFLOW`.
+
+- **Rounding:** round to nearest even, with subnormals. Results round once,
+  straight to their own format, so f32 never rounds twice.
+- **NaNs:** every arithmetic result that is a NaN is the canonical NaN; abs, neg
+  and copysign keep the bits. This is the same rule as `sw/wpu/flt.py`, the model's
+  reference.
+- **Steps**, each one registered:
+  1. unpack (normalises subnormals);
+  2. the operation:
+     - add: align, add, normalise;
+     - multiply: 53×53 on DSPs, a 4-cycle pipeline like the integer multiplier;
+     - divide and square root: one bit per cycle, 64 cycles;
+  3. round, in two states.
+  Comparisons, min/max, abs/neg/copysign, ceil/floor/trunc/nearest and
+  float-to-integer finish in the operation step.
+- **Latency:** about 8–10 cycles for add, about 10 for multiply, about 70 for
+  divide and square root, about 5 for the rest. A float operation through the
+  manager costs about 15,000 cycles.
+- **Tests:** `tests/rtl/test_fpu.py` compares the unit with `flt.py`, bit for bit
+  and traps included: 1.13 M vectors (special values, random bit patterns, close
+  operands). The formal proof uses a stub with free outputs (`formal/wpu_fpu_stub.sv`):
+  isolation must hold whatever the unit answers.
+
 ## 2. Execution (M5 fast path and pipeline)
 
 Three stages: F fetch, D decode, X execute. For straight-line code they overlap:

@@ -30,7 +30,7 @@ BUILD_ID   := $(if $(GIT_DIRTY),D,0)$(GIT_HASH)
 HELLO_OUT  := build/ultra96v2/hello
 WPU_OUT    := build/ultra96v2/wpu
 PL_MHZ     ?= 100
-WPU_RTL    := rtl/core/wpu_isa_pkg.sv rtl/core/wpu_ram2.sv rtl/core/wpu_mcache.sv rtl/core/wpu_core.sv \
+WPU_RTL    := rtl/core/wpu_isa_pkg.sv rtl/core/wpu_ram2.sv rtl/core/wpu_mcache.sv rtl/core/wpu_fpu.sv rtl/core/wpu_core.sv \
               rtl/shell/axi/axil_wpu.sv boards/ultra96v2/wpu/wpu_top.v boards/ultra96v2/wpu/build.tcl
 
 FUZZ_COUNT ?= 2000
