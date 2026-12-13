@@ -337,10 +337,48 @@ class Snapshot:
     mem: list
     retired: int
     log_len: int                   # host-call log length at the time
+    table: list = field(default_factory=list)      # table.set/grow/fill/init/copy change it
+    bulk: object = None            # the bulk import's dropped segments (bulk.Bulk.state)
 
     @property
     def state(self) -> int:
         return self.regs["STATE"]
+
+
+TABLE_GROW_MAX = 1024     # entries a growable table reserves at most (the on-chip table)
+
+
+def table_reserve(img: Image) -> int:
+    """Table entries to reserve for img: its size, or its declared maximum when it
+    may grow (table.grow, D-068), up to TABLE_GROW_MAX. An unbounded table cannot
+    grow on the device: table.grow answers -1, which Wasm allows."""
+    n = img.table_size or 0
+    if img.table_max is not None and uses_internal(img, BULK_NAME):
+        n = max(n, min(img.table_max, TABLE_GROW_MAX))
+    return n
+
+
+class DeviceTable(bulk.Table):
+    """Table 0 of a device context, for the bulk import: its TABLE region (64-bit
+    entries) and TABLE_LEN, which table.grow raises inside the region (D-068)."""
+
+    def __init__(self, dev: "Device"):
+        self.dev = dev
+
+    def size(self) -> int:
+        return self.dev.reg("TABLE_LEN")
+
+    def limit(self) -> int:
+        return self.dev.table_limit
+
+    def read(self, i: int, n: int) -> list[int]:
+        return self.dev.rd64_block(self.dev.TABLE + 8 * i, n)
+
+    def write(self, i: int, vals: list[int]) -> None:
+        self.dev.wr64_block(self.dev.TABLE + 8 * i, vals)
+
+    def resize(self, n: int) -> None:
+        self.dev.set("TABLE_LEN", n)
 
 
 class Device:
@@ -353,7 +391,7 @@ class Device:
     # registers a snapshot saves and restores (order matters: STATE last)
     SNAP_REGS = ("CTRL", "ENTRY", "PC", "FP", "NLOC", "SP", "CSP", "RET_LO", "RET_HI",
                  "FUEL_LO", "FUEL_HI", "MEM", "SIG_LO", "SIG_HI", "STOP_LO", "STOP_HI",
-                 "TRAP", "TRAP_PC", "STATE")
+                 "TABLE_LEN", "TRAP", "TRAP_PC", "STATE")
 
     def __init__(self, wpu: Wpu, index: int):
         self.wpu, self.t, self.index = wpu, wpu.t, index
@@ -539,9 +577,11 @@ class Device:
         if uses_internal(img, FLOAT_NAME):
             imports = {**imports, FLOAT_IMPORT: flt.host}       # floats: the manager's own
             import_cap |= 1 << FLOAT_IMPORT
-        if uses_internal(img, BULK_NAME):                       # memory.init (D-068)
+        if uses_internal(img, BULK_NAME):               # memory.init, tables (D-068)
             from .wasi import DeviceMemory
-            imports = {**imports, BULK_IMPORT: bulk.Bulk(img.segs, DeviceMemory(self))}
+            self.table_limit = min(ctx.table_limit, self.caps["TABLE_MAX"])
+            imports = {**imports, BULK_IMPORT: bulk.Bulk(img.segs, DeviceMemory(self),
+                                                         img.esegs, DeviceTable(self))}
             import_cap |= 1 << BULK_IMPORT
         cap = import_cap & sum(1 << k for k in imports if k < 64)
         self.set64("CAP", cap)
@@ -652,10 +692,13 @@ class Device:
         if idx == BULK_IMPORT and idx in self.imports:
             # deterministic, from the image: executed again on replay, never logged
             try:
-                self.imports[idx](list(args))
+                out = self.imports[idx](list(args))
             except bulk.BulkTrap as e:
                 self.host_trap(Trap[e.kind])
                 return False
+            if len(out) != nres:
+                raise HostAbort(f"bulk op returned {len(out)} values, expected {nres}")
+            self.wr64_block(self.STACK + 8 * sp, out)
             return True
         if logged is not None:                   # re-execution: answer from the log
             if (logged.kind, logged.index, logged.args) != (0, idx, args):
@@ -690,10 +733,13 @@ class Device:
             raise RuntimeError("snapshot needs a stopped context (READY/DONE/TRAPPED/HALTED)")
         regs = {k: self.reg(k) for k in self.SNAP_REGS}
         mem = self.t.read_block(self.MEM, regs["MEM"] // 4)
+        b = self.imports.get(BULK_IMPORT)
         return Snapshot(regs, self.rd64_block(self.STACK, regs["SP"]),
                         self.rd64_block(self.CSTACK, regs["CSP"]),
                         self.rd64_block(self.GLOBALS, self.reg("N_GLOBALS")), mem,
-                        regs["RET_LO"] | regs["RET_HI"] << 32, len(self.log))
+                        regs["RET_LO"] | regs["RET_HI"] << 32, len(self.log),
+                        self.rd64_block(self.TABLE, regs["TABLE_LEN"]),
+                        b.state() if b is not None else None)
 
     def restore(self, s: Snapshot) -> None:
         if self.state == S_RUNNING:
@@ -704,6 +750,9 @@ class Device:
         self.wr64_block(self.STACK, s.stack)
         self.wr64_block(self.CSTACK, s.cstack)
         self.wr64_block(self.GLOBALS, s.globals)
+        self.wr64_block(self.TABLE, s.table)
+        if s.bulk is not None:
+            self.imports[BULK_IMPORT].set_state(s.bulk)
         self.t.write_block(self.MEM, s.mem)
         if s.state == S_HALTED:
             self.set("STATE", S_HALTED)
@@ -995,12 +1044,14 @@ class Program:
         self.host = {by_name.get(k, k): f for k, f in (imports or {}).items()}
         dev = wpu.contexts[ctx] if ctx is not None else wpu.free_context()
         pages = max(max_pages, img.memory[0] if img.memory else 0) if img.memory else 0
+        table = table_reserve(img)
         dev.allocate({"CODE_MAX": -(-len(img.code) // 4) * 4, "STACK_MAX": stack_slots,
                       "CSTACK_MAX": call_depth, "GLOBALS_MAX": len(img.globals),
-                      "TABLE_MAX": img.table_size or 0, "MEM_MAX": pages * PAGE},
+                      "TABLE_MAX": table, "MEM_MAX": pages * PAGE},
                      code_key=hashlib.sha256(bytes(img.code)).digest() if share_code else None)
         mctx = Context(dataclasses.replace(img, start=None), imports=self.host,
-                       stack_slots=stack_slots, call_depth=call_depth, max_pages=pages)
+                       stack_slots=stack_slots, call_depth=call_depth, max_pages=pages,
+                       max_table=table)
         self.dev, self.wpu, self.image = dev, wpu, img
         dev.load(mctx, mctx.import_cap, self.host, debug=debug)
         if img.start is not None:

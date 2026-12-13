@@ -567,7 +567,10 @@ async def profile_v1(dut):
     parameters (keep > 1), typed select, memory.copy / memory.fill (inline loops,
     overlapping both ways, and the up-front bounds check), and memory.init / data.drop
     of a passive segment (the manager's bulk import, D-068: in bounds, out of the
-    segment, out of memory, after the drop)."""
+    segment, out of memory, after the drop), and table 0 with function references
+    (tests/sw/test_tables.py: get/set/size/grow/fill/init/copy, elem.drop, call_indirect
+    through changed entries), and tail calls (tests/sw/test_tail.py: recursion far
+    deeper than the call-depth limit, direct and indirect, and their traps)."""
     import wasmtime
     from tests.common.simcore import run_jobs
     from wpu.convert import convert
@@ -617,15 +620,21 @@ async def profile_v1(dut):
                  (200, 0, 16, 0), (203, 4, 8, 0), (200, 10, 7, 0), (65530, 0, 7, 0),
                  (200, 16, 0, 0), (200, 0, 0, 1), (200, 0, 1, 0))])
 
+    from tests.sw.test_tables import CALLS as TABLE_CALLS, WAT as TABLE_WAT
+    from tests.sw.test_tail import CALLS as TAIL_CALLS, WAT as TAIL_WAT
+
     def body():
         wpu = Wpu(t)
         for host_float in (False, True):
             check(wpu, convert(wat, host_float=host_float))
+        check(wpu, convert(wasmtime.wat2wasm(TABLE_WAT)), TABLE_CALLS)
+        check(wpu, convert(wasmtime.wat2wasm(TAIL_WAT)), TAIL_CALLS, depth=16)
         _fence_clear(wpu)
 
-    def check(wpu, img):
-        p = Program(wpu, img)
-        ctx = Context(img)
+    def check(wpu, img, calls=calls, depth=None):
+        kw = {} if depth is None else {"call_depth": depth}
+        p = Program(wpu, img, **kw)
+        ctx = Context(img, **kw)
         for fn, *args in calls:
             try:
                 want = ctx.invoke(fn, list(args))

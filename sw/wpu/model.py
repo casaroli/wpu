@@ -64,6 +64,31 @@ class _MemView:
     def write(self, addr: int, data: bytes) -> None:
         self.ctx.mem[addr:addr + len(data)] = data
 
+
+TABLE_LIMIT = 1 << 16          # entries a model table may grow to (convert.MAX_TABLE)
+
+
+class _TableView(bulk.Table):
+    """Table 0 of a model context, for the bulk import: (pc, type id) per entry."""
+
+    def __init__(self, ctx):
+        self.ctx = ctx
+
+    def size(self) -> int:
+        return len(self.ctx.table)
+
+    def limit(self) -> int:
+        return self.ctx.table_limit
+
+    def read(self, i: int, n: int) -> list[int]:
+        return [pc | tid << 32 for pc, tid in self.ctx.table[i:i + n]]
+
+    def write(self, i: int, vals: list[int]) -> None:
+        self.ctx.table[i:i + len(vals)] = [(v & 0xFFFF_FFFF, v >> 32 & 0xFFFF) for v in vals]
+
+    def resize(self, n: int) -> None:
+        self.ctx.table.extend([(NULL_PC, 0xFFFF)] * (n - len(self.ctx.table)))
+
 @dataclass
 class HostEvent:
     """One entry of the host-call log (record/replay, D-019/D-020)."""
@@ -107,6 +132,7 @@ class Context:
     stack_slots: int = DEFAULT_STACK_SLOTS
     call_depth: int = DEFAULT_CALL_DEPTH
     max_pages: int = DEFAULT_MAX_PAGES
+    max_table: int | None = None           # entries table.grow may reach (None: the image's max)
     fuel: int | None = None
     trace: Callable[[str], None] | None = None
     sign: bool = False                 # keep `signature` (commit_sig over every commit)
@@ -122,7 +148,8 @@ class Context:
             if self.import_cap is not None:
                 self.import_cap |= 1 << FLOAT_IMPORT
         if uses_internal(img, BULK_NAME):                              # memory.init (D-068)
-            self.imports = {**self.imports, BULK_IMPORT: bulk.Bulk(img.segs, _MemView(self))}
+            self.imports = {**self.imports, BULK_IMPORT: bulk.Bulk(
+                img.segs, _MemView(self), img.esegs, _TableView(self))}
             if self.import_cap is not None:
                 self.import_cap |= 1 << BULK_IMPORT
         if self.import_cap is None:
@@ -135,6 +162,9 @@ class Context:
         self.host_log: list[HostEvent] = []
         self.globals = [g.init for g in img.globals]
         self.table = [(NULL_PC, 0xFFFF)] * (img.table_size or 0)
+        self.table_limit = max(len(self.table), min(
+            img.table_max if img.table_max is not None else TABLE_LIMIT,
+            self.max_table if self.max_table is not None else TABLE_LIMIT))
         self._import_results = {im.wasm_index: img.types[im.type_id].results
                                 for im in img.imports}
         if img.memory is not None:
@@ -236,6 +266,28 @@ class Context:
             self.stack[i] = 0
         self.sp += n_locals
         self.cstack.append((ret, self.fp, self.nloc))
+        self.fp, self.nloc = new_fp, n_params + n_locals
+        self.pc = target + ent.length
+
+    def _tail(self, k: int, target: int):
+        """RETURN_CALL: the k arguments move to the frame base and the target is
+        entered in the current frame (the caller's return entry stays)."""
+        self._need(k)
+        for j in range(k):
+            self.stack[self.fp + j] = self.stack[self.sp - k + j]
+        self.sp = self.fp + k
+        self.nloc = 0
+        ent = self._decode(target)
+        if not isinstance(ent, isa.Insn) or ent.info.name != "ENTER":
+            self._trap(Trap.BAD_CALL_TARGET)
+        n_params, n_locals = ent.a, ent.b
+        self._need(n_params)
+        new_fp = self.sp - n_params
+        if self.sp + n_locals > self.stack_slots:
+            self._trap(Trap.STACK_OVERFLOW)
+        for i in range(self.sp, self.sp + n_locals):
+            self.stack[i] = 0
+        self.sp += n_locals
         self.fp, self.nloc = new_fp, n_params + n_locals
         self.pc = target + ent.length
 
@@ -462,7 +514,7 @@ class Context:
             self.pc = pc
             self._call(i.b, nxt)
             return False
-        elif n == "CALL_INDIRECT":
+        elif n in ("CALL_INDIRECT", "RETURN_CALL_INDIRECT"):
             idx = self._pop() & M32
             if idx >= len(self.table):
                 self._trap(Trap.INDIRECT_OOB)
@@ -471,7 +523,15 @@ class Context:
                 self._trap(Trap.INDIRECT_NULL)
             if tid != i.b:
                 self._trap(Trap.INDIRECT_TYPE)
-            self._call(ent_pc, nxt)
+            self.pc = pc
+            if n == "CALL_INDIRECT":
+                self._call(ent_pc, nxt)
+            else:
+                self._tail(i.k, ent_pc)
+            return False
+        elif n == "RETURN_CALL":
+            self.pc = pc
+            self._tail(i.k, i.b)
             return False
         elif n == "HOSTCALL":
             if i.b >= 64 or not (self.import_cap >> i.b) & 1 or i.b not in self.imports:
@@ -486,7 +546,10 @@ class Context:
                 self._trap(FLOAT_TRAPS[e.kind])
             except bulk.BulkTrap as e:
                 self._trap(Trap[e.kind])
-            results = [v & vmask(t) for v, t in zip(out, rtypes)]
+            if i.b == BULK_IMPORT:                # its results are 64-bit slots
+                results = [v & 0xFFFF_FFFF_FFFF_FFFF for v in out]
+            else:
+                results = [v & vmask(t) for v, t in zip(out, rtypes)]
             if len(results) != i.k:
                 raise RuntimeError(f"host function {i.b} returned {len(results)} values, "
                                    f"expected {i.k}")

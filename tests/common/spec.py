@@ -30,18 +30,24 @@ TRAP_TEXT = {
     "call stack exhausted": {"STACK_OVERFLOW", "CALL_DEPTH"},
     "invalid conversion to integer": {"BAD_CONVERSION"},
 }
-INT_TYPES = {"i32", "i64", "f32", "f64"}       # the value types of profile v1
+INT_TYPES = {"i32", "i64", "f32", "f64", "funcref"}   # the value types of profile v1
+NULL_REF = 0xFFFF_FFFF_FFFF            # image.NULL_REF: a null funcref
 
 
 def _bits(v: dict) -> int:
     """A spec value as its unsigned bit pattern (wasm-tools writes signed decimals,
-    wast2json unsigned ones)."""
+    wast2json unsigned ones). A funcref argument can only be null."""
+    if v["type"] == "funcref":
+        return NULL_REF
     return int(v["value"]) & ((1 << 32) - 1 if v["type"] in ("i32", "f32") else (1 << 64) - 1)
 
 
 def _matches(got: int, e: dict) -> bool:
     """`got` against an expected value; NaN patterns accept any NaN of the type
-    (canonical NaNs are a subset; the manager's float import makes canonical ones)."""
+    (canonical NaNs are a subset; the manager's float import makes canonical ones).
+    A funcref result is null, or with no value any non-null reference."""
+    if e["type"] == "funcref":
+        return (got == NULL_REF) == (e.get("value") == "null")
     if str(e.get("value", "")).startswith("nan:"):
         if e["type"] == "f32":
             return (got >> 23 & 0xFF) == 0xFF and got & 0x7F_FFFF != 0
@@ -183,7 +189,8 @@ def run_file(json_path: Path) -> Result:
         act = cmd["action"]
         args = act.get("args", [])
         expected = cmd.get("expected", [])
-        if any(a["type"] not in INT_TYPES for a in args) or \
+        if any(a["type"] not in INT_TYPES or (a["type"] == "funcref" and a.get("value") != "null")
+           for a in args) or \
            any(e["type"] not in INT_TYPES for e in expected):
             res.skip("non-integer values")
             continue

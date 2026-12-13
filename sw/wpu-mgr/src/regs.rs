@@ -169,6 +169,15 @@ pub mod image {
     pub const BULK_IMPORT: u32 = 62;
     pub const BULK_MEMORY_INIT: u32 = 8;
     pub const BULK_DATA_DROP: u32 = 9;
+    pub const BULK_TABLE_INIT: u32 = 12;
+    pub const BULK_ELEM_DROP: u32 = 13;
+    pub const BULK_TABLE_COPY: u32 = 14;
+    pub const BULK_TABLE_GROW: u32 = 15;
+    pub const BULK_TABLE_SIZE: u32 = 16;
+    pub const BULK_TABLE_FILL: u32 = 17;
+    pub const BULK_TABLE_GET: u32 = 37;
+    pub const BULK_TABLE_SET: u32 = 38;
+    pub const NULL_REF: u64 = 0xffffffffffff;
     pub const I32: u8 = 127;
     pub const I64: u8 = 126;
     pub const F32: u8 = 125;
@@ -187,4 +196,5 @@ pub mod image {
     pub const S_CUSTOM: u32 = 12;
     pub const S_ELEMS: u32 = 13;
     pub const S_SEGS: u32 = 14;
+    pub const S_ESEGS: u32 = 15;
 }

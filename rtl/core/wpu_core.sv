@@ -271,10 +271,12 @@ module wpu_core
     logic [SW-1:0] mv_src, mv_dst;
     logic [3:0]    mv_n, mv_i;
     logic          mv_ret;              // 1: return sequence, 0: branch
+    logic          mv_tail;             // with mv_ret: a tail call (enter c_target after)
     logic [15:0]   mv_drop;
     logic [31:0]   mv_target;
     // calls
     logic [31:0]   c_target, c_ret, zcnt;
+    logic          c_tail;              // the call is a tail call: no call-stack push
     logic          c_invoke;
     // br_table
     logic [35:0]   bt_ent;
@@ -941,7 +943,8 @@ module wpu_core
                             if (taken) x_npc = ib;
                         end
                     end
-                    OPC_BR_TABLE, OPC_CALL_INDIRECT, OPC_MEMORY_GROW: x_pops = 1;
+                    OPC_BR_TABLE, OPC_CALL_INDIRECT, OPC_RETURN_CALL_INDIRECT,
+                    OPC_MEMORY_GROW: x_pops = 1;
                     OPC_SELECT: x_pops = 2'd3;
                     OPC_MEMORY_SIZE: begin
                         x_simple = 1; x_grow = 1; x_sw = 1;
@@ -972,7 +975,7 @@ module wpu_core
     endfunction
     wire x_cf = us == U_X && icls == CLS_CTRL && opc == OPC_CALL && call_ok(ib);
     // CF1 passes every check: push the frame now
-    wire cf1_ok = code_rdata[11:0] == {OPC_ENTER, LEN_64} && a.csp < d.cstack_limit &&
+    wire cf1_ok = code_rdata[11:0] == {OPC_ENTER, LEN_64} && (c_tail || a.csp < d.cstack_limit) &&
                   !need_fail(a.sp, frame_base, 34'(code_rdata[31:16])) &&
                   {1'b0, 33'(a.sp)} + {2'b0, code_rdata[63:32]} <= 34'(d.stack_limit);
     // the body after ENTER can be fetched with the last step of the call
@@ -1134,8 +1137,10 @@ module wpu_core
                 end
                 U_CIW: if (call_ok(tb_rdata[31:0])) fetch({1'b0, tb_rdata[31:0]});
                 U_CF1: if (cf1_ok) begin
-                    ka_req = 1; ka_we = 1; ka_off = a.csp;
-                    ka_wdata = {16'(a.nloc), 16'(a.fp), c_ret};
+                    if (!c_tail) begin
+                        ka_req = 1; ka_we = 1; ka_off = a.csp;
+                        ka_wdata = {16'(a.nloc), 16'(a.fp), c_ret};
+                    end
                     if (code_rdata[63:32] == 0 && body_ok) fetch({1'b0, c_target} + 33'd8);
                 end
                 U_RET1: begin
@@ -1235,7 +1240,25 @@ module wpu_core
         c_target <= target;
         c_ret    <= ret;
         c_invoke <= invoke;
+        c_tail   <= 0;
         us       <= fetched ? U_CF1 : U_CF0;      // CF0 fetches, or traps
+    endtask
+
+    // RETURN_CALL(_INDIRECT): move the K arguments to the frame base (the RETURN move),
+    // then enter the target in this frame (U_MVDONE -> U_CF0 with c_tail)
+    task automatic tail_move(input logic [31:0] target);
+        if (need_fail(a.sp, frame_base, 34'(ik))) begin
+            trap(TRAP_STACK_UNDERFLOW);
+        end else begin
+            c_target <= target;
+            mv_src   <= a.sp - SW'(ik);
+            mv_dst   <= a.fp;
+            mv_n     <= ik;
+            mv_i     <= 0;
+            mv_ret   <= 1;
+            mv_tail  <= 1;
+            us       <= (ik == 0) ? U_MVDONE : U_MVR;
+        end
     endtask
 
     // start a taken branch with keep/drop (sp: the stack pointer after the pops)
@@ -1253,6 +1276,7 @@ module wpu_core
             mv_n      <= k;
             mv_i      <= 0;
             mv_ret    <= 0;
+            mv_tail   <= 0;
             mv_drop   <= dr;
             mv_target <= t;
             us        <= (k == 0) ? U_MVDONE : U_MVR;
@@ -1430,7 +1454,7 @@ module wpu_core
             ddr_base <= '0; ddr_size <= '0; mc_inv <= 0;
             next_pc <= '0;
             us <= U_IDLE; hs <= '0; h_ready <= 0; h_rdata <= '0;
-            st_valid <= 0; r_done <= 0; wp_pend <= 0;
+            st_valid <= 0; r_done <= 0; wp_pend <= 0; c_tail <= 0;
         end else begin
             cycles  <= cycles + 1;
             h_ready <= 0;
@@ -1745,11 +1769,13 @@ module wpu_core
                                             mv_n   <= ik;
                                             mv_i   <= 0;
                                             mv_ret <= 1;
+                                            mv_tail <= 0;
                                             us     <= (ik == 0) ? U_MVDONE : U_MVR;
                                         end
                                     end
                                     OPC_CALL: start_call(ib, seq_pc, 1'b0, x_cf);
-                                    OPC_CALL_INDIRECT: begin
+                                    OPC_RETURN_CALL: tail_move(ib);
+                                    OPC_CALL_INDIRECT, OPC_RETURN_CALL_INDIRECT: begin
                                         if (tos[31:0] >= d.table_len) trap(TRAP_INDIRECT_OOB);
                                         else us <= U_CI;
                                     end
@@ -1845,6 +1871,13 @@ module wpu_core
                         next_pc <= mv_target;
                         tr_ret  <= 1;
                         us      <= U_TR;
+                    end else if (mv_tail) begin
+                        // the arguments are the frame's only values: enter the target
+                        a.sp     <= a.fp + SW'(mv_n);
+                        a.nloc   <= '0;
+                        c_invoke <= 0;
+                        c_tail   <= 1;
+                        us       <= U_CF0;
                     end else begin
                         a.sp <= a.fp + SW'(mv_n);
                         us   <= U_RETPOP;
@@ -1871,6 +1904,7 @@ module wpu_core
                 U_CIW: begin
                     if (tb_rdata[31:0] == NULL_PC) trap(TRAP_INDIRECT_NULL);
                     else if ({16'd0, tb_rdata[47:32]} != ib) trap(TRAP_INDIRECT_TYPE);
+                    else if (opc == OPC_RETURN_CALL_INDIRECT) tail_move(tb_rdata[31:0]);
                     else start_call(tb_rdata[31:0], next_pc, 1'b0, call_ok(tb_rdata[31:0]));
                 end
                 U_CF0: begin
@@ -1881,14 +1915,14 @@ module wpu_core
                 // code_rdata = {nlocals, ENTER nparams}
                 U_CF1: begin
                     if (code_rdata[11:0] != {OPC_ENTER, LEN_64}) trap(TRAP_BAD_CALL_TARGET);
-                    else if (a.csp >= d.cstack_limit) trap(TRAP_CALL_DEPTH);
+                    else if (!c_tail && a.csp >= d.cstack_limit) trap(TRAP_CALL_DEPTH);
                     else if (need_fail(a.sp, frame_base, 34'(code_rdata[31:16])))
                         trap(TRAP_STACK_UNDERFLOW);
                     else if ({1'b0, 33'(a.sp)} + {2'b0, code_rdata[63:32]} > 34'(d.stack_limit))
                         trap(TRAP_STACK_OVERFLOW);
                     else begin
                         // the frame is pushed now (request block); then zero the locals
-                        a.csp  <= a.csp + 1'b1;
+                        if (!c_tail) a.csp <= a.csp + 1'b1;
                         a.fp   <= a.sp - SW'(code_rdata[31:16]);
                         a.nloc <= SW'(code_rdata[31:16]) + SW'(code_rdata[63:32]);
                         zcnt   <= code_rdata[63:32];

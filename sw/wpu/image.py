@@ -24,7 +24,9 @@ NULL_PC = 0xFFFF_FFFF
 NULL_TYPE = 0xFFFF
 
 I32, I64, F32, F64 = 0x7F, 0x7E, 0x7D, 0x7C
-VALTYPE_NAME = {I32: "i32", I64: "i64", F32: "f32", F64: "f64"}
+FUNCREF = 0x70           # a 64-bit slot holding a table entry: entry pc | type id << 32
+VALTYPE_NAME = {I32: "i32", I64: "i64", F32: "f32", F64: "f64", FUNCREF: "funcref"}
+NULL_REF = NULL_PC | NULL_TYPE << 32     # ref.null func, and an empty table entry
 
 # Floats are emulated by the host (profile v1, D-057): the converter turns every float
 # operation into a call of this internal import, which the manager binds itself.
@@ -34,7 +36,13 @@ FLOAT_IMPORT = 63              # its host-call index (the last capability bit)
 # converter calls this internal import, which the manager computes from the image.
 BULK_MODULE, BULK_NAME = "wpu:internal", "bulk"
 BULK_IMPORT = 62
-BULK_MEMORY_INIT, BULK_DATA_DROP = 8, 9   # first argument after the operands: the op
+# The op, after the operands (then the segment or table index): the Wasm opcode, 0xFC n
+# for the bulk ones. table.get/set/size/grow/fill, table.init, table.copy, elem.drop:
+# table 0 only; the ones that produce a value return one result (a 64-bit slot).
+BULK_MEMORY_INIT, BULK_DATA_DROP = 8, 9
+BULK_TABLE_INIT, BULK_ELEM_DROP, BULK_TABLE_COPY = 12, 13, 14
+BULK_TABLE_GROW, BULK_TABLE_SIZE, BULK_TABLE_FILL = 15, 16, 17
+BULK_TABLE_GET, BULK_TABLE_SET = 0x25, 0x26
 
 
 
@@ -48,7 +56,7 @@ def vmask(t: int) -> int:
     return 0xFFFF_FFFF if t in (I32, F32) else 0xFFFF_FFFF_FFFF_FFFF
 
 (S_CODE, S_TYPES, S_FUNCS, S_IMPORTS, S_TABLE, S_MEMORY, S_GLOBALS, S_DATA,
- S_EXPORTS, S_START, S_PCMAP, S_CUSTOM, S_ELEMS, S_SEGS) = range(1, 15)
+ S_EXPORTS, S_START, S_PCMAP, S_CUSTOM, S_ELEMS, S_SEGS, S_ESEGS) = range(1, 16)
 
 
 @dataclass
@@ -125,6 +133,9 @@ class Image:
     # every data segment by Wasm index, for memory.init; active segments are empty here
     # (Wasm drops them at instantiation). Only kept when the module uses memory.init.
     segs: list[bytes] = field(default_factory=list)
+    # every element segment by Wasm index, for table.init: (entry pc, type id) per
+    # entry; active and declarative ones are empty (dropped at instantiation)
+    esegs: list[list[tuple[int, int]]] = field(default_factory=list)
     exports: list[Export] = field(default_factory=list)
     start: int | None = None                                     # Wasm function index
     pcmap: dict[int, int] = field(default_factory=dict)          # pc -> Wasm byte offset
@@ -200,6 +211,14 @@ class Image:
             for d in self.segs:
                 w.u32(len(d)); w.raw(d)
             secs.append((S_SEGS, w.get()))
+        if self.esegs:
+            w = _W()
+            w.u32(len(self.esegs))
+            for es in self.esegs:
+                w.u32(len(es))
+                for pc, tid in es:
+                    w.u32(pc); w.u16(tid)
+            secs.append((S_ESEGS, w.get()))
         w = _W()
         w.u32(len(self.exports))
         for e in self.exports:
@@ -271,6 +290,9 @@ class Image:
             elif sid == S_SEGS:
                 for _ in range(s.u32()):
                     img.segs.append(s.raw(s.u32()))
+            elif sid == S_ESEGS:
+                for _ in range(s.u32()):
+                    img.esegs.append([(s.u32(), s.u16()) for _ in range(s.u32())])
             elif sid == S_EXPORTS:
                 for _ in range(s.u32()):
                     kind, idx = s.u8(), s.u32()

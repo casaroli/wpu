@@ -18,7 +18,7 @@ sys.path.insert(0, str(ROOT / "tests"))
 from common.spec import run_file  # noqa: E402
 
 JSON = ROOT / "build" / "spec" / "json"
-PASS_FLOOR = 26685         # passing assertions at testsuite commit in tools/spec/COMMIT (profile v1, D-068 bulk memory)
+PASS_FLOOR = 28955         # passing assertions at testsuite commit in tools/spec/COMMIT (profile v1, D-068 tables, refs, tail calls)
 
 FILES = sorted(p.name for p in JSON.iterdir()) if JSON.exists() else []
 _totals = {"passed": 0, "files": 0}

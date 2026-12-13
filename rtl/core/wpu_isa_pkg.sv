@@ -128,9 +128,11 @@ package wpu_isa_pkg;
   localparam logic [9:0] OPC_I32_SHR_U        = 10'h0f5;
   localparam logic [9:0] OPC_F32_NE           = 10'h0f7;
   localparam logic [9:0] OPC_F64_CONVERT_I64_S = 10'h0f8;
+  localparam logic [9:0] OPC_RETURN_CALL      = 10'h100;
   localparam logic [9:0] OPC_I32_ROTL         = 10'h105;
   localparam logic [9:0] OPC_F32_LT           = 10'h107;
   localparam logic [9:0] OPC_F64_CONVERT_I64_U = 10'h108;
+  localparam logic [9:0] OPC_RETURN_CALL_INDIRECT = 10'h110;
   localparam logic [9:0] OPC_I32_ROTR         = 10'h115;
   localparam logic [9:0] OPC_F32_GT           = 10'h117;
   localparam logic [9:0] OPC_F64_PROMOTE_F32  = 10'h118;
@@ -327,9 +329,11 @@ package wpu_isa_pkg;
       OPC_I32_SHR_U,
       OPC_F32_NE,
       OPC_F64_CONVERT_I64_S,
+      OPC_RETURN_CALL,
       OPC_I32_ROTL,
       OPC_F32_LT,
       OPC_F64_CONVERT_I64_U,
+      OPC_RETURN_CALL_INDIRECT,
       OPC_I32_ROTR,
       OPC_F32_GT,
       OPC_F64_PROMOTE_F32,
@@ -513,9 +517,11 @@ package wpu_isa_pkg;
       OPC_I32_SHR_U: return "I32_SHR_U";
       OPC_F32_NE: return "F32_NE";
       OPC_F64_CONVERT_I64_S: return "F64_CONVERT_I64_S";
+      OPC_RETURN_CALL: return "RETURN_CALL";
       OPC_I32_ROTL: return "I32_ROTL";
       OPC_F32_LT: return "F32_LT";
       OPC_F64_CONVERT_I64_U: return "F64_CONVERT_I64_U";
+      OPC_RETURN_CALL_INDIRECT: return "RETURN_CALL_INDIRECT";
       OPC_I32_ROTR: return "I32_ROTR";
       OPC_F32_GT: return "F32_GT";
       OPC_F64_PROMOTE_F32: return "F64_PROMOTE_F32";

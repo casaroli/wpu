@@ -43,17 +43,28 @@ Profile v1 accepts f32/f64 (D-063).
 - **Shared reference:** the model executes the float instructions with the same
   `flt.py`. That code passes every float case in the spec suite.
 
-## Bulk memory with segments
+## Segments, tables and tail calls (D-068)
 
-Passive data segments, `memory.init` and `data.drop` (D-068) are calls of a second
-internal import, `wpu:internal.bulk` (host-call index 62). The image carries every
-data segment by index (active ones empty: Wasm drops them once applied); the manager
-copies from it, bounds-checked first, so a trap writes nothing. Both managers serve
-it (`sw/wpu/bulk.py`, `Program::bulk` in `wpu-mgr`). It is deterministic, so replay
-executes it again instead of logging it. `tests/wasi/segments.wat` exercises it.
-Extended constant expressions (i32/i64 add, sub, mul, global.get) are evaluated by
-the converter. Table instructions, passive element segments, several tables and
-externref are not supported yet.
+- **Bulk import.** Passive data and element segments, `memory.init`, `data.drop`,
+  `elem.drop` and the table-0 instructions (`table.get/set/size/grow/fill/init/copy`)
+  are calls of a second internal import, `wpu:internal.bulk` (host-call index 62).
+- **Segments in the image.** The image carries every segment by index (active ones
+  empty: Wasm drops them once applied). The manager copies from it, bounds-checked
+  first, so a trap writes nothing.
+- **Who serves it.** Both managers: `sw/wpu/bulk.py`, and `Program::bulk` in
+  `wpu-mgr`. It is deterministic, so replay executes it again instead of logging it.
+- **Growing a table.** `table.grow` raises the context's `TABLE_LEN` inside a region
+  reserved up to the table's declared maximum (at most 1,024 entries). An unbounded
+  table cannot grow on the device: `table.grow` answers −1, which Wasm allows.
+- **Function references** (`funcref` values, `ref.null`, `ref.is_null`, `ref.func`)
+  are 64-bit table entries on the stack.
+- **Tail calls** (`return_call`, `return_call_indirect`) are core instructions that
+  reuse the frame.
+- **Constant expressions.** Extended constant expressions (i32/i64 add, sub, mul,
+  global.get) are evaluated by the converter.
+- **Not supported yet:** several tables, `externref` and typed function references
+  (with R3).
+- **Test program:** `tests/wasi/segments.wat` exercises the segments and the table.
 
 ## Running
 

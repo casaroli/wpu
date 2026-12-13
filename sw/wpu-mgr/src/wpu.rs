@@ -184,6 +184,8 @@ pub struct Program {
     granted: u64,
     /// data segments dropped by data.drop (memory.init, D-068)
     dropped: Vec<bool>,
+    /// element segments dropped by elem.drop (table.init)
+    edropped: Vec<bool>,
     /// host-call index -> its result types
     rtypes: HashMap<u32, Vec<u8>>,
     pub host_calls: u64,
@@ -219,11 +221,11 @@ impl Program {
         let region_pages = if img.memory.is_some() { lim.max_pages.max(min_pages) } else { 0 };
         let code_len = (img.code.len() as u32).div_ceil(4) * 4;
         let sizes = [code_len, lim.stack_slots, lim.call_depth, img.globals.len() as u32,
-                     img.table_size.unwrap_or(0),
+                     table_reserve(&img),
                      u32::try_from(region_pages as u64 * PAGE).map_err(|_| "memory too large")?];
         let rbase = REG | CTX_REGS | ctx << 8;
         let mut p = Program { wpu: wpu.clone(), img, ctx, rbase, bases: [0; 6], sizes, code_key: None,
-                              mem_max_pages: max_pages, generation: 0, granted: 0, dropped: Vec::new(), rtypes: HashMap::new(),
+                              mem_max_pages: max_pages, generation: 0, granted: 0, dropped: Vec::new(), edropped: Vec::new(), rtypes: HashMap::new(),
                               host_calls: 0, host_ns: 0, port_fallbacks: 0 };
         if ctx >= wpu.nctx {
             return Err(format!("no context {ctx} (the WPU has {})", wpu.nctx));
@@ -248,7 +250,9 @@ impl Program {
         let globals: Vec<u64> = p.img.globals.iter().map(|g| g.init).collect();
         p.wr64_block(p.region(P_GLOBALS), &globals);
         p.set(r::N_GLOBALS, globals.len() as u32);
-        let mut table = vec![(regs::image::NULL_PC, regs::image::NULL_TYPE); p.sizes[P_TABLE] as usize];
+        // the region may be larger, for table.grow up to the table's maximum (D-068)
+        let mut table = vec![(regs::image::NULL_PC, regs::image::NULL_TYPE);
+                             p.img.table_size.unwrap_or(0) as usize];
         for (off, es) in &p.img.elems {
             let o = *off as usize;
             if o + es.len() > table.len() {
@@ -285,6 +289,7 @@ impl Program {
         if uses_internal(&p.img, regs::image::BULK_NAME) {
             p.granted |= 1 << regs::image::BULK_IMPORT;      // the manager's own (D-068)
             p.dropped = vec![false; p.img.segs.len()];
+            p.edropped = vec![false; p.img.esegs.len()];
         }
         p.set(r::CAP_LO, p.granted as u32);
         p.set(r::CAP_HI, (p.granted >> 32) as u32);
@@ -474,22 +479,24 @@ impl Program {
     }
 
     /// Serve the host call the context stopped in. Some(outcome): the program ends.
-    /// The internal bulk import (D-068): memory.init (d, s, n, op, x) and data.drop
-    /// (op, x), from the image's segments, bounds-checked before any write.
+    /// The internal bulk import (D-068): memory.init (d, s, n, op, x), data.drop and
+    /// elem.drop (op, x), and table 0 (`table_op`), from the image's segments,
+    /// bounds-checked before any write. Ok: the result, if the op has one;
     /// Err: the trap code.
-    fn bulk(&mut self, args: &[u64]) -> Result<(), u32> {
+    fn bulk(&mut self, args: &[u64]) -> Result<Option<u64>, u32> {
+        use regs::image::*;
         let k = args.len();
         if k < 2 {
             return Err(trap::ILLEGAL_OP);
         }
         let (op, x) = (args[k - 2] as u32, args[k - 1] as usize);
-        if x >= self.img.segs.len() {
-            return Err(trap::OOB_MEMORY);
-        }
-        match op {
-            regs::image::BULK_MEMORY_INIT if k == 5 => {
+        match (op, k) {
+            (BULK_MEMORY_INIT, 5) => {
                 let (d, s, n) = (args[0] as u32 as u64, args[1] as u32 as u64, args[2] as u32 as u64);
-                let seg = if self.dropped[x] { Vec::new() } else { self.img.segs[x].clone() };
+                let seg = match self.img.segs.get(x) {
+                    Some(sg) if !self.dropped[x] => sg.clone(),
+                    _ => Vec::new(),
+                };
                 let mut m = Mem::begin(self);
                 if s + n > seg.len() as u64 || d + n > m.size() as u64 {
                     m.end();
@@ -497,11 +504,96 @@ impl Program {
                 }
                 let r = if n > 0 { m.write(d as u32, &seg[s as usize..(s + n) as usize]) } else { Ok(()) };
                 m.end();
-                r.map_err(|_| trap::OOB_MEMORY)
+                r.map(|_| None).map_err(|_| trap::OOB_MEMORY)
             }
-            regs::image::BULK_DATA_DROP if k == 2 => {
-                self.dropped[x] = true;
-                Ok(())
+            (BULK_DATA_DROP, 2) => {
+                if let Some(d) = self.dropped.get_mut(x) {
+                    *d = true;
+                }
+                Ok(None)
+            }
+            (BULK_ELEM_DROP, 2) => {
+                if let Some(d) = self.edropped.get_mut(x) {
+                    *d = true;
+                }
+                Ok(None)
+            }
+            _ => self.table_op(op, x, &args[..k - 2]),
+        }
+    }
+
+    /// Table 0 for the bulk import: its region (64-bit entries, a funcref each) and
+    /// TABLE_LEN, which table.grow raises inside the region. Out of bounds traps
+    /// INDIRECT_OOB ("out of bounds table access").
+    fn table_op(&mut self, op: u32, x: usize, a: &[u64]) -> Result<Option<u64>, u32> {
+        use regs::image::*;
+        const OOB: u32 = trap::INDIRECT_OOB;
+        let size = self.reg(r::TABLE_LEN) as u64;
+        let base = self.region(P_TABLE);
+        let at = |i: u64| base + 8 * i as u32;
+        let u = |i: usize| a[i] as u32 as u64;
+        match (op, a.len()) {
+            (BULK_TABLE_GET, 1) => {
+                if u(0) >= size {
+                    return Err(OOB);
+                }
+                Ok(Some(self.rd64_block(at(u(0)), 1)[0]))
+            }
+            (BULK_TABLE_SET, 2) => {
+                if u(0) >= size {
+                    return Err(OOB);
+                }
+                self.wr64_block(at(u(0)), &[a[1]]);
+                Ok(None)
+            }
+            (BULK_TABLE_SIZE, 0) => Ok(Some(size)),
+            (BULK_TABLE_GROW, 2) => {
+                let n = u(1);
+                if size + n > self.sizes[P_TABLE] as u64 {
+                    return Ok(Some(u32::MAX as u64)); // -1: it cannot grow
+                }
+                if n > 0 {
+                    self.set(r::TABLE_LEN, (size + n) as u32);
+                    self.wr64_block(at(size), &vec![a[0]; n as usize]);
+                }
+                Ok(Some(size))
+            }
+            (BULK_TABLE_FILL, 3) => {
+                let (i, n) = (u(0), u(2));
+                if i + n > size {
+                    return Err(OOB);
+                }
+                if n > 0 {
+                    self.wr64_block(at(i), &vec![a[1]; n as usize]);
+                }
+                Ok(None)
+            }
+            (BULK_TABLE_INIT, 3) => {
+                let (d, s, n) = (u(0), u(1), u(2));
+                let seg: &[(u32, u16)] = match self.img.esegs.get(x) {
+                    Some(es) if !self.edropped[x] => es,
+                    _ => &[],
+                };
+                if s + n > seg.len() as u64 || d + n > size {
+                    return Err(OOB);
+                }
+                let v: Vec<u64> = seg[s as usize..(s + n) as usize].iter()
+                    .map(|&(pc, tid)| pc as u64 | (tid as u64) << 32).collect();
+                if n > 0 {
+                    self.wr64_block(at(d), &v);
+                }
+                Ok(None)
+            }
+            (BULK_TABLE_COPY, 3) => {
+                let (d, s, n) = (u(0), u(1), u(2));
+                if s + n > size || d + n > size {
+                    return Err(OOB);
+                }
+                if n > 0 {
+                    let v = self.rd64_block(at(s), n as usize);
+                    self.wr64_block(at(d), &v);
+                }
+                Ok(None)
             }
             _ => Err(trap::ILLEGAL_OP),
         }
@@ -538,11 +630,22 @@ impl Program {
         if idx == regs::image::BULK_IMPORT {
             let r = self.bulk(&args);
             self.host_ns += t0.elapsed().as_nanos() as u64;
-            return Ok(r.err().map(|code| {
-                self.set(r::TRAP, code);
-                self.set(r::STATE, S_TRAPPED);
-                Outcome::Trap { code, pc: self.reg(r::PC) }
-            }));
+            return match r {
+                Ok(v) => {
+                    if v.is_some() as usize != nres {
+                        return Err(format!("context {}: bulk op {:?} with {nres} results", self.ctx, args.last()));
+                    }
+                    if let Some(v) = v {
+                        self.wr64_block(slots, &[v]);
+                    }
+                    Ok(None)
+                }
+                Err(code) => {
+                    self.set(r::TRAP, code);
+                    self.set(r::STATE, S_TRAPPED);
+                    Ok(Some(Outcome::Trap { code, pc: self.reg(r::PC) }))
+                }
+            };
         }
         let rt = self.rtypes.get(&idx).cloned().unwrap_or_default();
         let r = {
@@ -591,6 +694,19 @@ impl Program {
 impl Drop for Program {
     fn drop(&mut self) {
         self.release();
+    }
+}
+
+/// Table entries to reserve: the table's size, or its declared maximum when it may
+/// grow (table.grow, D-068), up to TABLE_GROW_MAX (the table is on chip). An
+/// unbounded table cannot grow: table.grow answers -1, which Wasm allows.
+const TABLE_GROW_MAX: u32 = 1024;
+
+fn table_reserve(img: &Image) -> u32 {
+    let n = img.table_size.unwrap_or(0);
+    match img.table_max {
+        Some(mx) if uses_internal(img, regs::image::BULK_NAME) => n.max(mx.min(TABLE_GROW_MAX)),
+        _ => n,
     }
 }
 

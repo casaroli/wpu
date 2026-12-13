@@ -113,6 +113,13 @@ The `if` instruction becomes `BR_UNLESS`; `else` becomes a `BR` to the end.
 - **`RETURN K`**: the top K values move to `fp`, `sp = fp + K`, and
   `(pc, fp, nloc)` are restored from the call stack. Returning from the
   outermost frame ends the call (state `DONE`).
+- **`RETURN_CALL`** (B = entry address, K = arguments) and
+  **`RETURN_CALL_INDIRECT`** (B = type ID, A = table 0, K = arguments; the index
+  is popped and checked as for `CALL_INDIRECT`): tail calls (D-068). The top K
+  values move to `fp` (the `RETURN` move), `sp = fp + K`, then the target is entered
+  as by `CALL` in the same frame: the call stack is neither pushed nor checked for
+  depth, so a tail-recursive loop runs in constant call depth. The landing-pad,
+  argument and stack-overflow checks are those of `CALL`.
 - **`HOSTCALL`**: B = import index, A = params, K = results. Traps
   `IMPORT_DENIED` unless bit B of the context's 64-bit capability bitmap is set,
   before anything reaches the host. The host receives the A arguments and
@@ -183,6 +190,8 @@ traffic around `i32.add` is the classic stack-machine overhead.
 | 13 | `0x0D0` | `SELECT` | `0x1B` | – | −3 +1 |
 | 14 | `0x0E0` | `MEMORY_SIZE` | `0x3F` | A | −0 +1 |
 | 15 | `0x0F0` | `MEMORY_GROW` | `0x40` | A | −1 +1 |
+| 16 | `0x100` | `RETURN_CALL` | `0x12` | KB | variable |
+| 17 | `0x110` | `RETURN_CALL_INDIRECT` | `0x13` | KAB | variable |
 
 **VAR** (class 1)
 

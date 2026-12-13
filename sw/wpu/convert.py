@@ -16,9 +16,11 @@ from dataclasses import dataclass, field
 
 from . import isa
 from . import flt
-from .image import (BULK_DATA_DROP, BULK_IMPORT, BULK_MEMORY_INIT, BULK_NAME,
-                    F32, F64, FLOAT_IMPORT, FLOAT_MODULE, FLOAT_NAME, I32, I64, NULL_PC,
-                    NULL_TYPE, DataSegment, ElemSegment, Export, Func, FuncType, Global, Image,
+from .image import (BULK_DATA_DROP, BULK_ELEM_DROP, BULK_IMPORT, BULK_MEMORY_INIT,
+                    BULK_NAME, BULK_TABLE_COPY, BULK_TABLE_FILL, BULK_TABLE_GET,
+                    BULK_TABLE_GROW, BULK_TABLE_INIT, BULK_TABLE_SET, BULK_TABLE_SIZE,
+                    F32, F64, FLOAT_IMPORT, FLOAT_MODULE, FLOAT_NAME, FUNCREF, I32, I64,
+                    NULL_PC, NULL_REF, NULL_TYPE, DataSegment, ElemSegment, Export, Func, FuncType, Global, Image,
                     Import)
 
 PAGE = 65536
@@ -39,9 +41,10 @@ class Unsupported(ConvertError):
     """Valid WebAssembly that is outside feature profile v0 (D-012)."""
 
 
-VALTYPES = {0x7F: I32, 0x7E: I64, 0x7D: F32, 0x7C: F64}
+VALTYPES = {0x7F: I32, 0x7E: I64, 0x7D: F32, 0x7C: F64, 0x70: FUNCREF}
+REF_FUNC = 1 << 64            # a global's init "ref.func f" (REF_FUNC | f) until code layout
 MAX_RESULTS = 15              # K field of ENTER/RETURN/BR (keep)
-OTHER_VALTYPES = {0x7B: "v128 (SIMD)", 0x70: "funcref",
+OTHER_VALTYPES = {0x7B: "v128 (SIMD)",
                   0x6F: "externref", 0x63: "(ref null ...) (function references/GC)",
                   0x64: "(ref ...) (function references/GC)"}
 OTHER_VALTYPES.update({b: "reference type (GC/exceptions)" for b in range(0x69, 0x6F)})
@@ -168,6 +171,8 @@ class Module:
     exports: list[Export] = field(default_factory=list)
     start: int | None = None
     elems: list[tuple[int, list[int]]] = field(default_factory=list)   # (offset, funcidxs)
+    esegs: list[list[int | None]] = field(default_factory=list)  # every segment (active: [])
+    refs: set[int] = field(default_factory=set)     # functions ref.func may name (Wasm C.refs)
     datas: list[tuple[int, bytes]] = field(default_factory=list)       # active segments
     segs: list[bytes] = field(default_factory=list)    # every segment by index (active: b"")
     data_count: int | None = None                      # the data count section (bulk memory)
@@ -297,7 +302,10 @@ def parse(data: bytes, permissive: bool = False) -> Module:
                 mut = s.byte()
                 if mut not in (0, 1):
                     raise InvalidModule("bad global mutability flag")
-                m.globals.append(Global(vt, bool(mut), _const_expr(s, vt, m)))
+                g = Global(vt, bool(mut), _const_expr(s, vt, m))
+                if g.init >= REF_FUNC:
+                    m.refs.add(g.init - REF_FUNC)
+                m.globals.append(g)
         elif sid == 7:
             names = set()
             for _ in range(s.u32()):
@@ -312,6 +320,8 @@ def parse(data: bytes, permissive: bool = False) -> Module:
                 if idx >= limit:
                     raise InvalidModule(f"export {nm!r} refers to an unknown index {idx}")
                 m.exports.append(Export(nm, kind, idx))
+                if kind == 0:
+                    m.refs.add(idx)
         elif sid == 8:
             idx = s.u32()
             if idx >= m.n_funcs:
@@ -416,10 +426,14 @@ def _elem_segment(s: Reader, m: Module, permissive: bool) -> None:
         if f is not None and f >= m.n_funcs:
             raise InvalidModule(f"element segment refers to unknown function {f}")
         funcs.append(f)
+    m.refs.update(f for f in funcs if f is not None)
     if not passive_or_decl:
         m.elems.append((off, funcs))
-    elif not explicit_table and not permissive:   # flags 1 and 5: passive
-        raise Unsupported("passive element segments (bulk memory) are not in profile v0")
+        m.esegs.append([])                        # dropped once applied (Wasm)
+    elif not explicit_table:                      # flags 1 and 5: passive, for table.init
+        m.esegs.append(funcs)
+    else:                                         # declarative: only declares references
+        m.esegs.append([])
 
 
 def _const_expr(s: Reader, vt: int, m: Module) -> int:
@@ -457,14 +471,19 @@ def _const_expr(s: Reader, vt: int, m: Module) -> int:
             (a, _), (b, _) = st[-2], st[-1]
             v = a + b if what == "add" else a - b if what == "sub" else a * b
             st[-2:] = [(v & M[t], t)]
-        elif op in (0xD0, 0xD2):
-            if op == 0xD0:
-                s.byte()                           # heap type
+        elif op == 0xD0:                           # ref.null
+            ht = s.byte()
+            if ht == 0x70:
+                st.append((NULL_REF, FUNCREF))
+            elif s.permissive:
+                st.append((0, vt))                 # externref: opaque in test mode
             else:
-                s.u32()                            # function index
-            if not s.permissive:
-                raise Unsupported("reference constants (reference types) are not in profile v0")
-            st.append((0, vt))                     # opaque in permissive (test) mode
+                raise Unsupported("externref is not in profile v1")
+        elif op == 0xD2:                           # ref.func: resolved after code layout
+            f = s.u32()
+            if f >= m.n_funcs:
+                raise InvalidModule(f"unknown function {f} in a constant expression")
+            st.append((REF_FUNC | f, FUNCREF))
         else:
             raise InvalidModule(f"bad constant expression opcode {op:#x}")
     if len(st) != 1 or st[0][1] != vt:
@@ -513,20 +532,20 @@ class Emitter:
     def patch_b(self, pc: int, value: int) -> None:
         self.code[pc + 4:pc + 8] = struct.pack("<I", value)
 
+    def patch_imm64(self, pc: int, value: int) -> None:
+        self.code[pc:pc + 16] = isa.encode("I64_CONST", imm64=value)
+
 
 UNSUPPORTED_OPS = {
     0x06: "try (exception handling)", 0x07: "catch", 0x08: "throw", 0x09: "rethrow",
-    0x0A: "throw_ref", 0x12: "return_call (tail calls)", 0x13: "return_call_indirect (tail calls)",
+    0x0A: "throw_ref",
     0x14: "call_ref (function references)", 0x15: "return_call_ref", 0x18: "delegate",
     0x19: "catch_all", 0x1F: "try_table",
-    0x25: "table.get (reference types)", 0x26: "table.set (reference types)",
-    0xD0: "ref.null (reference types)", 0xD1: "ref.is_null (reference types)",
-    0xD2: "ref.func (reference types)", 0xD3: "ref.eq", 0xD4: "ref.as_non_null",
+    0xD3: "ref.eq", 0xD4: "ref.as_non_null",
     0xD5: "br_on_null", 0xD6: "br_on_non_null",
     0xFB: "GC instructions", 0xFD: "SIMD", 0xFE: "threads/atomics",
 }
-FC_UNSUPPORTED = {12: "table.init", 13: "elem.drop", 14: "table.copy", 15: "table.grow",
-                  16: "table.size", 17: "table.fill"}
+FC_UNSUPPORTED: dict[int, str] = {}
 
 # Float operations (profile v1): host-emulated (wpu.flt), typed here.
 # key: opcode (0x100 + n for 0xFC n) -> (operand types, result type)
@@ -682,6 +701,11 @@ class FuncConverter:
         self.ctrls.append(Ctrl("func", self.type.results, 0, False))
         if n_params + n_locals > MAX_LOCALS:
             raise Unsupported(f"function {self.fidx} has more than {MAX_LOCALS} locals")
+        for j in range(n_params, n_params + n_locals):    # ENTER zeroes; a null is not 0
+            if self.locals[j] == FUNCREF:
+                e.emit("I64_CONST", None, imm64=NULL_REF)
+                e.emit("LOCAL_SET", None, b=j)
+                self.max_stack = max(self.max_stack, 1)
         r = Reader(self.c.data, self.body.locals_offset, self.body.end, self.c.permissive)
 
         while True:
@@ -808,6 +832,8 @@ class FuncConverter:
                 self.emit("CALL_INDIRECT", off, b=self.c.canon_type(t), a=0)
                 for t_ in t.results:
                     self.push(t_)
+            elif op in (0x12, 0x13):                          # return_call(_indirect)
+                self.tail_call(op, r, off)
             elif op == 0x1A:                                  # drop
                 self.pop(UNKNOWN, off)
                 self.emit("DROP", off)
@@ -824,6 +850,8 @@ class FuncConverter:
                 t2 = self.pop(want, off)
                 if t1 is not UNKNOWN and t2 is not UNKNOWN and t1 != t2:
                     raise self.err("type mismatch in select", off)
+                if op == 0x1B and FUNCREF in (t1, t2):
+                    raise self.err("type mismatch: untyped select of references", off)
                 self.push(t1 if t1 is not UNKNOWN else t2)
                 self.emit("SELECT", off)
             elif op in (0x20, 0x21, 0x22):                    # local.get/set/tee
@@ -927,11 +955,47 @@ class FuncConverter:
                     self.bulk(sub, off)
                 elif sub in (8, 9):                           # memory.init / data.drop
                     self.data_op(sub, r, off)
+                elif 12 <= sub <= 17:                         # table.* / elem.drop
+                    self.table_fc(sub, r, off)
                 elif sub in FC_UNSUPPORTED:
                     raise Unsupported(f"function {self.fidx}, offset {off:#x}: "
                                       f"{FC_UNSUPPORTED[sub]} is not in profile v1")
                 else:
                     raise self.err(f"unknown opcode 0xfc {sub}", off)
+            elif op in (0x25, 0x26):                          # table.get / table.set
+                self.table_index(r, off)
+                if op == 0x25:
+                    self.pop(I32, off)
+                    self.table_call(BULK_TABLE_GET, 0, 1, 1, off)
+                    self.push(FUNCREF)
+                else:
+                    self.pop_vals((I32, FUNCREF), off)
+                    self.table_call(BULK_TABLE_SET, 0, 2, 0, off)
+            elif op == 0xD0:                                  # ref.null
+                ht = r.byte()
+                if ht == 0x6F:
+                    raise Unsupported(f"function {self.fidx}: externref is not in profile v1")
+                if ht != 0x70:
+                    raise self.err(f"bad heap type {ht:#x}", off)
+                self.emit("I64_CONST", off, imm64=NULL_REF)
+                self.push(FUNCREF)
+            elif op == 0xD1:                                  # ref.is_null
+                t = self.pop(UNKNOWN, off)
+                if t is not UNKNOWN and t != FUNCREF:
+                    raise self.err("type mismatch: ref.is_null of a number", off)
+                self.emit("I64_CONST", off, imm64=NULL_REF)
+                self.emit("I64_EQ", off)
+                self.push(I32)
+            elif op == 0xD2:                                  # ref.func
+                f = r.u32()
+                if f >= m.n_funcs:
+                    raise self.err(f"unknown function {f}", off)
+                if f not in m.refs:
+                    raise self.err(f"undeclared function reference {f}", off)
+                pc = self.emit("I64_CONST", off, imm64=0)
+                if pc is not None:
+                    self.c.ref_fixups.append((pc, f))
+                self.push(FUNCREF)
             elif op in UNSUPPORTED_OPS:
                 raise Unsupported(f"function {self.fidx}, offset {off:#x}: "
                                   f"{UNSUPPORTED_OPS[op]} is not in profile v0")
@@ -962,6 +1026,95 @@ class FuncConverter:
         self.c.uses_float = True
         self.emit("I32_CONST", off, b=op)
         self.emit("HOSTCALL", off, b=FLOAT_IMPORT, a=len(pops) + 1, k=1)
+
+    def tail_call(self, op: int, r: Reader, off: int) -> None:
+        """return_call f / return_call_indirect t (D-068): RETURN_CALL and
+        RETURN_CALL_INDIRECT reuse the frame (K = the argument count, at most 15). An
+        import, or more arguments, become a call and a return: same results, but the
+        frame stays until the callee returns."""
+        m, e = self.m, self.e
+        if op == 0x12:
+            f = r.u32()
+            if f >= m.n_funcs:
+                raise self.err(f"unknown function {f}", off)
+            t = m.func_type(f)
+        else:
+            ti, tbl = r.u32(), r.u32()
+            if m.table is None or tbl != 0:
+                raise self.err("return_call_indirect needs table 0", off)
+            if ti >= len(m.types):
+                raise self.err(f"unknown type {ti}", off)
+            t = m.types[ti]
+            self.pop(I32, off)
+        if tuple(t.results) != tuple(self.type.results):
+            raise self.err("type mismatch: tail call results differ from the function's", off)
+        self.pop_vals(t.params, off)
+        if self.live():
+            n = len(t.params)
+            k = len(t.results)
+            if op == 0x12 and f < m.n_imported_funcs:
+                e.emit("HOSTCALL", off, b=f, a=n, k=k)
+                e.emit("RETURN", off, k=k)
+            elif op == 0x12 and n <= 15:
+                self.c.call_fixups.append((e.emit("RETURN_CALL", off, k=n, b=0), f))
+            elif op == 0x12:
+                self.c.call_fixups.append((e.emit("CALL", off, b=0), f))
+                e.emit("RETURN", off, k=k)
+            elif n <= 15:
+                e.emit("RETURN_CALL_INDIRECT", off, k=n, b=self.c.canon_type(t), a=0)
+            else:
+                e.emit("CALL_INDIRECT", off, b=self.c.canon_type(t), a=0)
+                e.emit("RETURN", off, k=k)
+        self.set_unreachable()
+
+    def table_index(self, r: Reader, off: int) -> None:
+        x = r.u32()
+        if self.m.table is None or x != 0:
+            raise self.err(f"unknown table {x}", off)
+
+    def table_call(self, op: int, x: int, nargs: int, nres: int, off: int) -> None:
+        """A table operation as a call of the manager's bulk import (D-068): the
+        operands are on the stack (already popped by validation), then op and x."""
+        if not self.live():
+            return
+        self.max_stack = max(self.max_stack, len(self.vals) + nargs + 2)
+        self.c.uses_bulk = True
+        self.emit("I32_CONST", off, b=op)
+        self.emit("I32_CONST", off, b=x)
+        self.emit("HOSTCALL", off, b=BULK_IMPORT, a=nargs + 2, k=nres)
+
+    def table_fc(self, sub: int, r: Reader, off: int) -> None:
+        """0xFC 12..17: table.init, elem.drop, table.copy, table.grow, table.size,
+        table.fill (table 0)."""
+        m = self.m
+        if sub in (12, 13):
+            x = r.u32()
+            if x >= len(m.esegs):
+                raise self.err(f"unknown element segment {x}", off)
+            if sub == 12:
+                self.table_index(r, off)
+                self.pop_vals((I32, I32, I32), off)
+                self.table_call(BULK_TABLE_INIT, x, 3, 0, off)
+            else:
+                self.table_call(BULK_ELEM_DROP, x, 0, 0, off)
+        elif sub == 14:
+            self.table_index(r, off)
+            self.table_index(r, off)
+            self.pop_vals((I32, I32, I32), off)
+            self.table_call(BULK_TABLE_COPY, 0, 3, 0, off)
+        elif sub == 15:
+            self.table_index(r, off)
+            self.pop_vals((FUNCREF, I32), off)
+            self.table_call(BULK_TABLE_GROW, 0, 2, 1, off)
+            self.push(I32)
+        elif sub == 16:
+            self.table_index(r, off)
+            self.table_call(BULK_TABLE_SIZE, 0, 0, 1, off)
+            self.push(I32)
+        else:
+            self.table_index(r, off)
+            self.pop_vals((I32, FUNCREF, I32), off)
+            self.table_call(BULK_TABLE_FILL, 0, 3, 0, off)
 
     def data_op(self, sub: int, r: Reader, off: int) -> None:
         """memory.init x / data.drop x: a call of the manager's bulk import (D-068),
@@ -1158,6 +1311,7 @@ class Converter:
         self.type_ids: dict[tuple, int] = {}
         self.types: list[FuncType] = []
         self.call_fixups: list[tuple[int, int]] = []
+        self.ref_fixups: list[tuple[int, int]] = []      # I64_CONST pc of ref.func, f
         self.uses_float = False
         self.uses_bulk = False
 
@@ -1173,8 +1327,7 @@ class Converter:
         img = Image()
 
         # Import stubs, for imports reachable through tables, exports or start.
-        needed = {f for _, fs in m.elems for f in fs if f is not None}
-        needed |= {x.index for x in m.exports if x.kind == 0}
+        needed = set(m.refs)          # elements (any mode), exports, ref.func in globals
         if m.start is not None:
             needed.add(m.start)
         for i, (mod, nm, ti) in enumerate(m.imports):
@@ -1193,7 +1346,7 @@ class Converter:
         for i, body in enumerate(m.bodies):
             fidx = m.n_imported_funcs + i
             fc = FuncConverter(self, fidx, body)
-            mark = (len(e.code), dict(e.pcmap), len(self.call_fixups))
+            mark = (len(e.code), dict(e.pcmap), len(self.call_fixups), len(self.ref_fixups))
             try:
                 img.funcs.append(fc.run())
             except Unsupported:
@@ -1203,6 +1356,7 @@ class Converter:
                 del e.code[mark[0]:]
                 e.pcmap = mark[1]
                 del self.call_fixups[mark[2]:]
+                del self.ref_fixups[mark[3]:]
                 t = m.func_type(fidx)
                 pc = e.emit("ENTER", body.offset, a=len(t.params), b=0,
                             k=min(len(t.results), 15))
@@ -1219,8 +1373,8 @@ class Converter:
 
         if self.uses_bulk:
             if m.n_imported_funcs > BULK_IMPORT:
-                raise Unsupported(f"a module with memory.init may import at most {BULK_IMPORT} "
-                                  "functions")
+                raise Unsupported("a module with memory.init or table operations may import "
+                                  f"at most {BULK_IMPORT} functions")
             img.imports.append(Import(BULK_IMPORT, self.canon_type(FuncType((), ())),
                                       FLOAT_MODULE, BULK_NAME))
             img.segs = list(m.segs)
@@ -1229,19 +1383,30 @@ class Converter:
         for pc, f in self.call_fixups:
             e.patch_b(pc, entry[f])
 
+        def ent(f: int | None) -> tuple[int, int]:
+            """A table entry, and a funcref value split in two: (entry pc, type id)."""
+            if f is None:
+                return NULL_PC, NULL_TYPE
+            pc = entry[f] if f in entry else img.imports[f].stub_pc
+            return pc, self.canon_type(m.func_type(f))
+
+        def ref(f: int) -> int:
+            pc, tid = ent(f)
+            return pc | tid << 32
+        for pc, f in self.ref_fixups:
+            e.patch_imm64(pc, ref(f))
+        for g in m.globals:
+            if g.init >= REF_FUNC:
+                g.init = ref(g.init - REF_FUNC)
+        if self.uses_bulk:
+            img.esegs = [[ent(f) for f in es] for es in m.esegs]
+
         # Table: starts all-null; active element segments are applied by the manager at
         # instantiation (bounds-checked there, as Wasm 2.0 requires), before data segments.
         if m.table is not None:
             img.table_size, img.table_max = m.table
         for off, fs in m.elems:
-            ents = []
-            for f in fs:
-                if f is None:
-                    ents.append((NULL_PC, NULL_TYPE))
-                else:
-                    pc = entry[f] if f in entry else img.imports[f].stub_pc
-                    ents.append((pc, self.canon_type(m.func_type(f))))
-            img.elems.append(ElemSegment(off, ents))
+            img.elems.append(ElemSegment(off, [ent(f) for f in fs]))
 
         img.code = bytes(e.code)
         img.pcmap = e.pcmap

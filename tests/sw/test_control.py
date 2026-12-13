@@ -239,9 +239,9 @@ def test_unreachable_and_start():
     ('(module (func (param v128)))', "v128"),
     ('(module (func (result i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)'
      ' unreachable))', "more than 15 results"),
-    ('(module (table 1 funcref) (elem funcref) (func i32.const 0 i32.const 0 i32.const 0 '
-     'table.init 0))', "passive element segments"),
-    ('(module (table 1 funcref) (func (result i32) table.size 0))', "table.size"),
+    ('(module (table 1 funcref) (table 1 funcref))', "more than one table"),
+    ('(module (table 1 externref))', "externref tables"),
+    ('(module (func (result i32) ref.null extern ref.is_null))', "externref"),
     ('(module (import "a" "b" (memory 1)))', "memory imports"),
 ])
 def test_unsupported_features_are_rejected_clearly(src, msg):

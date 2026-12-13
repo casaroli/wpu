@@ -74,7 +74,8 @@ def generate(seed: int) -> tuple[Image, Record]:
                 "I64_CONST": (0, 1), "DROP": (1, 0), "SELECT": (3, 1),
                 "BR_IF": (1, 0), "BR_UNLESS": (1, 0), "BR_TABLE": (1, 0),
                 "MEMORY_SIZE": (0, 1), "MEMORY_GROW": (1, 1), "HOSTCALL": (a, k),
-                "CALL_INDIRECT": (1, 0)}.get(n, (0, 0))
+                "CALL_INDIRECT": (1, 0), "RETURN_CALL": (k, 0),
+                "RETURN_CALL_INDIRECT": (k + 1, 0)}.get(n, (0, 0))
 
     func_pcs: list[list[int]] = []
     for f in range(nfuncs):
@@ -125,13 +126,18 @@ def generate(seed: int) -> tuple[Image, Record]:
                 i = emit(n, 0, 0, 0)
                 pending.append((i, "entry"))
                 continue
+            if n == "RETURN_CALL":                        # K: the arguments it moves
+                i = emit(n, rng.randrange(0, 4) if rng.random() < 0.9 else 15, 0, 0)
+                pending.append((i, "entry"))
+                h = 0
+                continue
             if n in ("LOCAL_GET", "LOCAL_SET", "LOCAL_TEE"):
                 b = _small(rng, max(nloc - 1, 0)) if hostile else rng.randrange(0, max(nloc, 1))
             elif n in ("GLOBAL_GET", "GLOBAL_SET"):
                 b = _small(rng, n_globals) if hostile else rng.randrange(0, max(n_globals, 1))
             elif n == "HOSTCALL":
                 b = _small(rng, n_imports + 1)
-            elif n == "CALL_INDIRECT":
+            elif n in ("CALL_INDIRECT", "RETURN_CALL_INDIRECT"):
                 b = rng.randrange(0, len(types) + 1)
             elif n == "RETURN":
                 k = nres if rng.random() < 0.7 else rng.randrange(0, 4)

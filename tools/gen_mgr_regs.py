@@ -70,13 +70,15 @@ def render() -> str:
     L.append(f'    pub const FLOAT_NAME: &str = "{im.FLOAT_NAME}";')
     L.append(f'    pub const BULK_NAME: &str = "{im.BULK_NAME}";')
     L.append(f"    pub const BULK_IMPORT: u32 = {im.BULK_IMPORT};")
-    L.append(f"    pub const BULK_MEMORY_INIT: u32 = {im.BULK_MEMORY_INIT};")
-    L.append(f"    pub const BULK_DATA_DROP: u32 = {im.BULK_DATA_DROP};")
+    for n in ("MEMORY_INIT", "DATA_DROP", "TABLE_INIT", "ELEM_DROP", "TABLE_COPY", "TABLE_GROW",
+              "TABLE_SIZE", "TABLE_FILL", "TABLE_GET", "TABLE_SET"):
+        L.append(f"    pub const BULK_{n}: u32 = {getattr(im, 'BULK_' + n)};")
+    L.append(f"    pub const NULL_REF: u64 = {im.NULL_REF:#x};")
     for n in ("I32", "I64", "F32", "F64"):
         L.append(f"    pub const {n}: u8 = {getattr(im, n)};")
     for i, n in enumerate(("S_CODE", "S_TYPES", "S_FUNCS", "S_IMPORTS", "S_TABLE", "S_MEMORY",
                            "S_GLOBALS", "S_DATA", "S_EXPORTS", "S_START", "S_PCMAP", "S_CUSTOM",
-                           "S_ELEMS", "S_SEGS")):
+                           "S_ELEMS", "S_SEGS", "S_ESEGS")):
         assert getattr(im, n) == i + 1
         L.append(f"    pub const {n}: u32 = {i + 1};")
     L.append("}")

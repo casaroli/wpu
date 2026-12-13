@@ -44,6 +44,7 @@ pub struct Image {
     pub funcs: Vec<Func>,
     pub imports: Vec<Import>,
     pub table_size: Option<u32>,
+    pub table_max: Option<u32>,
     /// active element segments: (offset, [(entry pc, type id)])
     pub elems: Vec<(u32, Vec<(u32, u16)>)>,
     /// (min pages, max pages)
@@ -53,6 +54,8 @@ pub struct Image {
     pub data: Vec<(u32, Vec<u8>)>,
     /// every data segment by Wasm index, for memory.init (active ones empty; D-068)
     pub segs: Vec<Vec<u8>>,
+    /// every element segment by Wasm index, for table.init (active ones empty; D-068)
+    pub esegs: Vec<Vec<(u32, u16)>>,
     pub exports: Vec<Export>,
     pub start: Option<u32>,
 }
@@ -153,7 +156,7 @@ impl Image {
                 }
                 S_TABLE => {
                     img.table_size = Some(s.u32()?);
-                    let _max = s.u32()?;
+                    img.table_max = opt(s.u32()?);
                 }
                 S_ELEMS => {
                     for _ in 0..s.count(8)? {
@@ -186,6 +189,15 @@ impl Image {
                     for _ in 0..s.count(4)? {
                         let n = s.u32()? as usize;
                         img.segs.push(s.raw(n)?.to_vec());
+                    }
+                }
+                S_ESEGS => {
+                    for _ in 0..s.count(4)? {
+                        let mut es = Vec::new();
+                        for _ in 0..s.count(6)? {
+                            es.push((s.u32()?, s.u16()?));
+                        }
+                        img.esegs.push(es);
                     }
                 }
                 S_EXPORTS => {

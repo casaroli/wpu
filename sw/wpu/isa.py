@@ -126,6 +126,10 @@ _op("DROP", Cls.CTRL, 12, 0x1A, pops=1)
 _op("SELECT", Cls.CTRL, 13, 0x1B, pops=3, pushes=1)
 _op("MEMORY_SIZE", Cls.CTRL, 14, 0x3F, "A", pushes=1)
 _op("MEMORY_GROW", Cls.CTRL, 15, 0x40, "A", pops=1, pushes=1)
+# tail calls (D-068): move the K arguments to the frame base (as RETURN moves results),
+# then enter the target like CALL but in the current frame: no call-stack push
+_op("RETURN_CALL", Cls.CTRL, 16, 0x12, "KB", pops=-1, pushes=-1)           # B=entry pc K=params
+_op("RETURN_CALL_INDIRECT", Cls.CTRL, 17, 0x13, "KAB", pops=-1, pushes=-1)  # B=type K=params A=table
 
 # --- VAR ----------------------------------------------------------------------
 _op("LOCAL_GET", Cls.VAR, 0, 0x20, "B", pushes=1)
@@ -274,6 +278,10 @@ def disasm_insn(i: Insn) -> str:
         return f"{n:<14}import={i.b} params={i.a} results={i.k}"
     if n == "CALL_INDIRECT":
         return f"{n:<14}type={i.b} table={i.a}"
+    if n == "RETURN_CALL":
+        return f"{n:<14}-> {i.b:#06x} params={i.k}"
+    if n == "RETURN_CALL_INDIRECT":
+        return f"{n:<14}type={i.b} table={i.a} params={i.k}"
     if n == "CALL":
         return f"{n:<14}-> {i.b:#06x}"
     if n == "RETURN":
