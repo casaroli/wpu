@@ -153,3 +153,18 @@ from Python costs the WPU ~0.17 ms ("wpu (host)").
   and **no shared microarchitectural state** between tenants beyond the core's own
   (no caches yet). Those, and energy per instruction, are the comparisons that
   matter for the WPU's case; energy is not measured yet.
+
+## R1: cost of host calls (2026-12-13, BUILD 07a86583, 100 MHz, Python manager)
+
+`tools/board/hostcall_cost.py`, programs in `tests/wasi/bench/`:
+
+| Program | Wall time | Core time | Per host call |
+|---|---|---|---|
+| `isum`: integer loop, 26 M instructions | 561 ms | 560 ms | none (2.15 cycles/instruction) |
+| `fsum`: 4,000 f64 operations via the float import | 614 ms | 0.66 ms | 153 µs ≈ 15,000 cycles |
+| `writes`: 2,000 `fd_write` of 16 bytes | 601 ms | 0.38 ms | 300 µs |
+
+A float operation through the manager costs about 4,000 times what a hardware unit
+would (3–5 cycles), so floats go into the core next (see `roadmap.md`). WASI calls
+cost 150–300 µs each, almost all of it in Python and per-word MMIO. The native
+manager and direct DDR access are what reduce that.
