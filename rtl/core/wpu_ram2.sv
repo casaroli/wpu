@@ -24,7 +24,10 @@ module wpu_ram2 #(
     input  wire  [W-1:0]     b_wdata,
     output logic [W-1:0]     b_rdata
 );
-    logic [W-1:0] mem [2**AW];
+    // At most two block RAMs in a cascade chain: the 512 KiB code pool cascaded eight
+    // deep missed timing (the read feeds the next fetch's address in the same cycle);
+    // a short LUT multiplexer after two is faster.
+    (* cascade_height = 2 *) logic [W-1:0] mem [2**AW];
 
 `ifndef SYNTHESIS
     initial for (int i = 0; i < 2**AW; i++) mem[i] = '0;
