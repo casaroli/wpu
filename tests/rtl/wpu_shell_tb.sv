@@ -2,7 +2,7 @@
 // AXI4-Lite) with the board's RAM sizes and a clock generated inside the simulator.
 `default_nettype none
 module wpu_shell_tb #(
-    parameter int NCTX = 8, CODE_AW = 19, STACK_AW = 14, CSTACK_AW = 10, GLOBALS_AW = 10,
+    parameter int NCTX = 8, CODE_AW = 23, STACK_AW = 14, CSTACK_AW = 10, GLOBALS_AW = 10,
     parameter int TABLE_AW = 12, MEM_AW = 26,
     parameter logic [31:0] BUILD_ID = 32'h5157_0001
 ) (

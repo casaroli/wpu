@@ -128,7 +128,7 @@ module wpu_top #(
     axil_wpu #(
         .ADDR_W     (28),
         .NCTX       (8),
-        .CODE_AW    (19),
+        .CODE_AW    (23),
         .STACK_AW   (14),
         .CSTACK_AW  (10),
         .GLOBALS_AW (10),

@@ -33,7 +33,7 @@ from wpu.device import Transport  # noqa: E402
 BUILD = ROOT / "build" / "sim" / "shell"
 CORPUS = Path(os.environ.get("WPU_CORPUS", ROOT / "build" / "corpus" / "m1.pkl"))
 BUILD_ID = 0x5157_0001
-BOARD = {"NCTX": 8, "CODE_AW": 19, "STACK_AW": 14, "CSTACK_AW": 10, "GLOBALS_AW": 10,
+BOARD = {"NCTX": 8, "CODE_AW": 23, "STACK_AW": 14, "CSTACK_AW": 10, "GLOBALS_AW": 10,
          "TABLE_AW": 12, "MEM_AW": 26}
 
 
@@ -147,8 +147,10 @@ async def shell_registers(dut):
         assert info["BUILD"] == BUILD_ID and info["NCTX"] == BOARD["NCTX"], info
         for k, aw in (("CODE_MAX", "CODE_AW"), ("STACK_MAX", "STACK_AW"),
                       ("CSTACK_MAX", "CSTACK_AW"), ("GLOBALS_MAX", "GLOBALS_AW"),
-                      ("TABLE_MAX", "TABLE_AW"), ("MEM_MAX", "MEM_AW")):
+                      ("TABLE_MAX", "TABLE_AW")):
             assert info[k] == 1 << BOARD[aw], (k, info[k])
+        # linear memory is the window below the code area (D-067)
+        assert info["MEM_MAX"] == (1 << BOARD["MEM_AW"]) - (1 << BOARD["CODE_AW"]), info
         d0, d7 = wpu.contexts[0], wpu.contexts[7]
         d0.set("ENTRY", 0x1234_5678)
         d7.set("ENTRY", 0x0BAD_F00D)
@@ -278,7 +280,8 @@ def test_shell_verilator():
     runner = get_runner("verilator")
     runner.build(
         sources=[ROOT / "rtl/core/wpu_isa_pkg.sv", ROOT / "rtl/core/wpu_ram2.sv",
-                 ROOT / "rtl/core/wpu_mcache.sv", ROOT / "rtl/core/wpu_fpu.sv",
+                 ROOT / "rtl/core/wpu_mcache.sv", ROOT / "rtl/core/wpu_icache.sv",
+                 ROOT / "rtl/core/wpu_fpu.sv",
                  ROOT / "rtl/core/wpu_core.sv",
                  ROOT / "rtl/shell/axi/axil_wpu.sv", ROOT / "tests/rtl/wpu_ddr_sim.sv",
                  ROOT / "tests/rtl/wpu_shell_tb.sv"],

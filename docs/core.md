@@ -32,12 +32,12 @@ instruction. Still to come in M5: compact forms, fusion and DDR.
 
 | Pool | Width | Size (parameter) | Region of context c | Bounded by |
 |---|---|---|---|---|
-| code | 32 | 2^`CODE_AW` bytes | `code_base` .. +`code_len` | `code_len` |
+| code (**in DDR**, §1.1) | 32 | 2^`CODE_AW`-byte area at the top of the DDR window | `code_base` .. +`code_len` | `code_len` |
 | operand stack (params, locals, operands) | 64 | 2^`STACK_AW` slots | `stack_base` .. +`stack_limit` | `stack_limit` |
 | call stack `{nloc, fp, return pc}` | 64 | 2^`CSTACK_AW` entries | `cstack_base` .. | `cstack_limit` |
 | globals | 64 | 2^`GLOBALS_AW` | `globals_base` .. | `n_globals` |
 | indirect-call table `{type id, entry pc}` | 64 | 2^`TABLE_AW` | `table_base` .. | `table_len` |
-| linear memory (**in DDR**, §1.1) | 32 | 2^`MEM_AW`-byte window | `mem_base` .. | `mem_bytes` |
+| linear memory (**in DDR**, §1.1) | 32 | the DDR window below the code area | `mem_base` .. | `mem_bytes` |
 
 **Contexts.** Each context has an *architectural-state bank* (`pc, sp, fp, nloc,
 csp, retired, fuel`, trap, host-call mailbox, signature, ...) and a *descriptor
@@ -94,6 +94,30 @@ Linear memory is a window of DDR (`DDR_BASE`, `DDR_SIZE`, set once by the manage
 - **Cost:** about 1 % more cycles on the perf programs (1.259 against 1.257 cycles
   per instruction), with 4–24-cycle DDR latency in simulation.
 
+**Code in DDR (R1, D-067).** The code area is the top 2^`CODE_AW` bytes of the
+window (board: 8 MiB of 64 MiB). Linear memory is the rest: the core clamps every
+memory region below the code area (`MEM_MAX` = window − code area), so no tenant can
+write code, its own or another's (formal: `p2_mem`). `wpu_icache.sv`:
+
+- **Cache:** direct-mapped, 2^`IC_AW` lines of 64 bytes (board: 1,024 lines,
+  64 KiB), read-only, tagged by the line's place in the code area. Even and odd
+  32-bit banks, each with its own tags: a fetch reads two words, which may lie in two
+  lines (the last word of one and the first of the next).
+- **Timing:** as before, the words arrive the cycle after the fetch. A miss holds the
+  core with the same freeze as the data cache. Each cache takes requests only while
+  the other one does not hold the core, and keeps its output until its next request,
+  so the core finds its words whichever cache held it last. A fill is one 4-beat
+  burst, written into the banks two words per cycle, then the request is read again.
+- **AXI:** both caches share the read channel (`wpu_rd_arb`: whoever raises `arvalid`
+  first keeps the channel until its last beat). A fill starts only once the data
+  cache has no write outstanding (`drained`), so code written through the host port
+  is in DDR before it is read. The instruction cache addresses only lines of the
+  code area inside the window (formal: `p_ic_ar`).
+- **Host port:** the code region (`0x100_0000`) still works. A write goes through the
+  data cache to DDR, then drops the line from the instruction cache (never during a
+  fill, which could bring the old words back). `MCACHE` = 1 invalidates both caches;
+  `ICACHE` and `IC_FILLS` report its state and the lines it has read.
+
 ### 1.2 Float unit (R1, D-064)
 
 `wpu_fpu.sv` runs the FLT class (arithmetic and comparisons; op bit 5 selects f64)
@@ -131,7 +155,7 @@ while X executes instruction *i*, it also decodes *i+1* (fetched in the previous
 cycle) and fetches *i+2*, so **a simple instruction takes one cycle**.
 
 ```
-F   fetch pc: both words of the instruction in one cycle (code pool = even and odd
+F   fetch pc: both words of the instruction in one cycle (code cache = even and odd
     32-bit banks). Checks: breakpoint, alignment, code_len -> CODE_OOB
 D   decode: length code, opcode, 128-bit form -> ILLEGAL_OP / CODE_OOB; fuel (FUEL);
     index and capability checks (LOCAL_OOB, GLOBAL_OOB, IMPORT_DENIED); BRK,
@@ -226,7 +250,7 @@ board the AXI-Lite shell wraps it (M3). Address bits [27:24] select the region:
 | Address | Region |
 |---|---|
 | `0x000_0000` | registers (below) |
-| `0x100_0000` | code pool (32-bit words) |
+| `0x100_0000` | code area (32-bit words; DDR, through the data cache, §1.1) |
 | `0x200_0000` | operand-stack pool (slot i at 8·i, low word first) |
 | `0x300_0000` | call-stack pool |
 | `0x400_0000` | globals pool |
@@ -244,14 +268,15 @@ accesses wait while a FILL is in progress.
 | Offset | Register | | Offset | Register |
 |---|---|---|---|---|
 | 0x000 | ID `0x57505531` ("WPU1") | | 0x030 | QUANTUM (instructions per slice, rw) |
-| 0x004 | VERSION (5 = R1: memory in DDR) | | 0x034 | CUR (context in the core) |
+| 0x004 | VERSION (6 = R1: memory and code in DDR) | | 0x034 | CUR (context in the core) |
 | 0x008 | NCTX | | 0x038/03C | STATES0/1: 4 bits per context |
 | 0x00C | BUILD (git hash of the bitstream) | | 0x040 | FENCE (accesses the fence blocked; must stay 0) |
-| 0x010–0x024 | CODE/STACK/CSTACK/GLOBALS/TABLE/MEM_MAX (pool sizes) | | 0x044 | SWITCHES |
+| 0x010–0x024 | CODE/STACK/CSTACK/GLOBALS/TABLE/MEM_MAX (pool sizes; MEM_MAX: DDR window below the code area) | | 0x044 | SWITCHES |
 | 0x028/02C | CYCLES lo/hi | | 0x048 | FILL_BUSY (bytes left) |
 | | | | 0x04C | NDBG: breakpoints [15:0], watchpoints [31:16] |
 | 0x050 | DDR_BASE (physical, 64-byte aligned, rw) | | 0x054 | DDR_SIZE (bytes, rw; 0 = no DDR) |
-| 0x058 | MCACHE: read [0] idle, [31:16] AXI errors; write 1 = invalidate | | 0x05C | MEM_WIN (2^`MEM_AW`) |
+| 0x058 | MCACHE: read [0] idle, [31:16] AXI errors; write 1 = invalidate both caches | | 0x05C | MEM_WIN (2^`MEM_AW`) |
+| 0x060 | ICACHE: read [0] idle, [31:16] AXI errors | | 0x064 | IC_FILLS (lines read from DDR) |
 | 0x100 + 16·i | breakpoint i: CTRL (bit 0 enable, [11:8] context), +4 PC | | 0x180 + 16·i | watchpoint i: CTRL (bit 0 loads, bit 1 stores, [11:8] context), +4 LO, +8 HI (inclusive bytes) |
 
 **Context registers** at `0x1000 + 0x100·c`:
@@ -398,13 +423,13 @@ Board pools (Ultra96-v2, 216 BRAM36, no URAM), NCTX = 8:
 
 | Pool | Parameter | Size | Per context, carved 8 ways | BRAM36 |
 |---|---|---|---|---|
-| code | `CODE_AW` 19 | 512 KiB (R1: a C or Rust wasip1 program converts to 130–360 KB) | 64 KiB | 128 |
+| code | `CODE_AW` 23 | 8 MiB area in DDR (a C or Rust wasip1 program converts to 130–360 KB) | any | 16 (64 KiB instruction cache, `IC_AW` 10) + tags |
 | operand stack | `STACK_AW` 14 | 16 K slots (128 KiB) | 2 K slots | 32 |
 | call stack | `CSTACK_AW` 10 | 1 K frames | 128 | 2 |
 | globals | `GLOBALS_AW` 10 | 1 K | 128 | 2 |
 | table | `TABLE_AW` 12 | 4 K entries | 512 | 8 |
-| linear memory | `MEM_AW` 26 | 64 MiB window in DDR (PYNQ CMA buffer) | any | 16 (64 KiB cache) + tags |
-| **total** | | | | **~189** |
+| linear memory | `MEM_AW` 26 | 64 MiB window in DDR (PYNQ CMA buffer), 56 MiB below the code area | any | 16 (64 KiB cache) + tags |
+| **total** | | | | **~78** (was ~189 with the code in block RAM) |
 
 The demo programs are linked for one page (`-Wl,-z,stack-size=8192
 -Wl,--initial-memory=65536 -Wl,--max-memory=65536`), so eight fit side by side.

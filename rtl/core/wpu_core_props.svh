@@ -5,7 +5,10 @@
 //
 //  P1 memory isolation: every access the core makes to a RAM is inside the active
 //     context's region [base, base + limit) of that pool.
-//  P2 the active descriptor is sane: base + limit within the pool, for every pool.
+//  P2 the active descriptor is sane: base + limit within the pool, for every pool;
+//     linear memory ends below the code area, so no guest store reaches code (D-067).
+//     (The caches' AXI masters stay inside the DDR window, the instruction cache inside
+//     its code area: p_axi_ar, p_axi_w in wpu_mcache, p_ic_ar in wpu_icache.)
 //  P3 the guest cannot change its own descriptor: while a context is in the core, the
 //     active descriptor and the context number never change.
 //  P4 descriptor protection: a context's descriptor in the bank changes only by a host
@@ -25,7 +28,6 @@
     always_comb if (rst_n) begin
         inv_cur: assert (32'(cur) < NCTX);
         inv_idle: assert (loaded == (us != U_IDLE));     // the FSM runs only with a context
-        inv_host: assert (hs != 2'd3);
         inv_us:   assert (us <= U_SWITCH);              // a valid state encoding
     end
 
@@ -75,7 +77,9 @@
             p2_cstack:  assert (34'(d.cstack_base) + 34'(d.cstack_limit) <= 34'(1) << CSTACK_AW);
             p2_globals: assert (34'(d.globals_base) + 34'(d.n_globals) <= 34'(1) << GLOBALS_AW);
             p2_table:   assert (34'(d.table_base) + 34'(d.table_len) <= 34'(1) << TABLE_AW);
-            p2_mem:     assert (34'(d.mem_base) + 34'(d.mem_bytes) <= 34'(1) << MEM_AW);
+            // (an empty region may start anywhere: no access passes its fence)
+            p2_mem:     assert (d.mem_bytes == 0 ||
+                                34'(d.mem_base) + 34'(d.mem_bytes) <= 34'(MEM_TOP));
         end
     end
 

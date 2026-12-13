@@ -16,6 +16,10 @@
 // Port b (host port, fill engine): lower priority than the core; hold b_req until
 // b_done. It goes through the same cache, so it is coherent with the core.
 //
+// The core's word is kept (a_q) until the core's next read resolves: the instruction
+// cache may hold the core after this cache has answered, and the host may use port b
+// meanwhile (D-067).
+//
 // DDR window (second barrier, set by the manager): only [ddr_base, ddr_base +
 // ddr_size) is ever addressed on the AXI master. A request outside it does not reach
 // DDR (reads return zero, writes are dropped) and counts in axi_err. ddr_size resets
@@ -47,6 +51,7 @@ module wpu_mcache #(
     input  wire  [32:0]         ddr_size,   // bytes, a multiple of 64
     input  wire                 inv_req,    // invalidate every line (pulse)
     output logic                idle,       // nothing pending, DDR current
+    output logic                drained,    // every write so far is in DDR (instruction cache)
     output logic [15:0]         axi_err,    // AXI error responses and window misses
     // AXI4 master, 128-bit
     output logic [31:0]         m_araddr,
@@ -144,7 +149,7 @@ module wpu_mcache #(
     wire         w_hs  = m_wvalid && m_wready;
     wire         wb_pop = wb_cnt != 0 &&
                           ((!wb_inwin) || ((aw_sent || aw_hs) && (w_sent || w_hs)));
-    wire         drained = wb_cnt == 0 && b_out == 0;
+    assign       drained = wb_cnt == 0 && b_out == 0;
 
     assign m_awaddr  = ddr_base + wb_off[31:0];
     assign m_awvalid = wb_cnt != 0 && wb_inwin && !aw_sent;
@@ -178,7 +183,9 @@ module wpu_mcache #(
 
     assign a_stall = (p_v && !p_host && !resolve) || (a_en && !acc_a);
     wire [31:0] p_rd = cap_v ? cap : rd_byp;
-    assign a_rdata = p_rd;
+    logic [31:0] a_q;                       // the core's last word
+    wire a_res = resolve && !p_host && !p_wr;
+    assign a_rdata = a_res ? p_rd : a_q;
     assign b_rdata = p_rd;
     assign b_done  = resolve && p_host;
     assign idle    = cs == C_RUN && !p_v && drained && !b_taken;
@@ -238,6 +245,7 @@ module wpu_mcache #(
             if (m_bvalid && m_bresp != 2'b00) axi_err <= axi_err + 1'b1;
 
             // ---- resolve p
+            if (a_res) a_q <= p_rd;
             if (resolve) begin
                 p_v   <= 0;
                 cap_v <= 0;

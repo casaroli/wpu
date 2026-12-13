@@ -36,6 +36,8 @@ pub mod g {
     pub const DDR_SIZE: u32 = 0x054;
     pub const MCACHE: u32 = 0x058;
     pub const MEM_WIN: u32 = 0x05c;
+    pub const ICACHE: u32 = 0x060;
+    pub const IC_FILLS: u32 = 0x064;
 }
 
 pub const CTX_REGS: u32 = 0x1000;
@@ -104,7 +106,7 @@ pub const CTRL_FUEL: u32 = 2;
 pub const CTRL_STOP: u32 = 4;
 pub const CTRL_YIELD: u32 = 8;
 pub const CORE_ID: u32 = 0x57505531;
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
 
 /// trap codes (sw/wpu/isa.py Trap)
 pub mod trap {

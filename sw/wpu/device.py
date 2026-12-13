@@ -45,7 +45,8 @@ G = dict(ID=0x000, VERSION=0x004, NCTX=0x008, BUILD=0x00C, CODE_MAX=0x010, STACK
          CSTACK_MAX=0x018, GLOBALS_MAX=0x01C, TABLE_MAX=0x020, MEM_MAX=0x024, CYC_LO=0x028,
          CYC_HI=0x02C, QUANTUM=0x030, CUR=0x034, STATES0=0x038, STATES1=0x03C,
          FENCE=0x040, SWITCHES=0x044, FILL_BUSY=0x048, NDBG=0x04C, DDR_BASE=0x050,
-         DDR_SIZE=0x054, MCACHE=0x058, MEM_WIN=0x05C)
+         DDR_SIZE=0x054, MCACHE=0x058, MEM_WIN=0x05C,
+         ICACHE=0x060, IC_FILLS=0x064)
 BP, WP = 0x100, 0x180           # + 16*i: breakpoint / watchpoint registers
 # per-context registers: 0x1000 + 0x100*c + offset
 CTX_REGS = 0x1000
@@ -64,7 +65,7 @@ CTRL_STEP, CTRL_FUEL, CTRL_STOP, CTRL_YIELD = 1, 2, 4, 8
 DBG_NAMES = {1: "BRK", 2: "STEP", 3: "STOP", 4: "HALT", 5: "BREAKPOINT", 6: "WATCHPOINT",
              7: "ENTRY"}
 CORE_ID = 0x57505531
-VERSION = 5
+VERSION = 6
 CAPS = ("CODE_MAX", "STACK_MAX", "CSTACK_MAX", "GLOBALS_MAX", "TABLE_MAX", "MEM_MAX")
 # pool -> (region address, bytes per unit, base register, limit register)
 POOLS = {"CODE_MAX": (CODE, 1, "CODE_BASE", "CODE_LEN"),

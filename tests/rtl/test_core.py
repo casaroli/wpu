@@ -87,6 +87,23 @@ async def _wpu(t, carve: bool = False):
     return (await run_jobs([f]))[0]
 
 
+def _dump_caches(dut):
+    """Log the caches' and the arbiter's state (a context that never finishes)."""
+    c = dut.u_core
+    names = {"ic": c.u_code, "mc": c.u_mem, "arb": c.u_rd_arb}
+    for k, h in names.items():
+        try:
+            vals = {s: int(getattr(h, s).value) for s in
+                    ("cs", "p_v", "own", "drained", "f_line", "bv", "half", "beat",
+                     "wb_cnt", "b_out", "inv_all_p") if hasattr(h, s)}
+        except Exception as e:  # noqa: BLE001 - diagnostics only
+            vals = {"error": str(e)}
+        dut._log.error(f"{k}: {vals}")
+    for s in ("m_stall", "i_stall", "us", "cur", "hs"):
+        if hasattr(c, s):
+            dut._log.error(f"core.{s} = {getattr(c, s).value}")
+
+
 async def _lanes(dut, demux, wpu, items, job):
     """Run job(dev, item, stats, trace) for every item on WPU_LANES contexts side by
     side (item i on lane i % lanes); returns the summed stats."""
@@ -104,7 +121,11 @@ async def _lanes(dut, demux, wpu, items, job):
                 if k == 0 and i % 25 == 0:
                     dut._log.info(f"lane 0: {i}/{len(mine)} items, {stats[k].calls} calls")
         return f
-    await run_jobs([lane(k) for k in range(n)])
+    try:
+        await run_jobs([lane(k) for k in range(n)])
+    except BaseException:
+        _dump_caches(dut)
+        raise
     total = ReplayStats()
     for s in stats:
         total.add(s)
@@ -125,7 +146,8 @@ async def registers(dut):
         assert info["ID"] == CORE_ID and info["VERSION"] == VERSION, info
         assert info["NCTX"] == PARAMS["NCTX"], info
         assert wpu.caps["STACK_MAX"] == 1 << PARAMS["STACK_AW"]
-        assert wpu.caps["MEM_MAX"] == 1 << PARAMS["MEM_AW"]
+        # linear memory is the window below the code area (D-067)
+        assert wpu.caps["MEM_MAX"] == (1 << PARAMS["MEM_AW"]) - (1 << PARAMS["CODE_AW"])
         d0, d1 = wpu.contexts[0], wpu.contexts[1]
         assert d1.reg("CTX") == 1
         d0.set("ENTRY", 0x1111)                             # registers are per context
@@ -717,7 +739,8 @@ def test_core_verilator():
     runner = get_runner("verilator")
     runner.build(
         sources=[ROOT / "rtl/core/wpu_isa_pkg.sv", ROOT / "rtl/core/wpu_ram2.sv",
-                 ROOT / "rtl/core/wpu_mcache.sv", ROOT / "rtl/core/wpu_fpu.sv",
+                 ROOT / "rtl/core/wpu_mcache.sv", ROOT / "rtl/core/wpu_icache.sv",
+                 ROOT / "rtl/core/wpu_fpu.sv",
                  ROOT / "rtl/core/wpu_core.sv",
                  ROOT / "tests/rtl/wpu_ddr_sim.sv", ROOT / "tests/rtl/wpu_core_tb.sv"],
         hdl_toplevel="wpu_core_tb",

@@ -48,6 +48,7 @@ module wpu_core
     parameter int TABLE_AW   = 10,
     parameter int MEM_AW     = 20,   // linear-memory window in DDR: bytes = 2**MEM_AW
     parameter int CACHE_AW   = 10,   // memory cache lines (64 bytes each)
+    parameter int IC_AW      = 10,   // instruction cache lines (64 bytes each)
     parameter int NBP        = 4,    // hardware breakpoints
     parameter int NWP        = 2,    // hardware watchpoints
     parameter logic [31:0] BUILD_ID = 32'h0  // git hash of the build (BUILD register)
@@ -116,7 +117,11 @@ module wpu_core
         G_MEM_MAX = 12'h024, G_CYC_LO = 12'h028, G_CYC_HI = 12'h02C, G_QUANTUM = 12'h030,
         G_CUR = 12'h034, G_STATES0 = 12'h038, G_STATES1 = 12'h03C, G_FENCE = 12'h040,
         G_SWITCHES = 12'h044, G_FILL_BUSY = 12'h048, G_NDBG = 12'h04C,
-        G_DDR_BASE = 12'h050, G_DDR_SIZE = 12'h054, G_MCACHE = 12'h058, G_MEM_WIN = 12'h05C;
+        G_DDR_BASE = 12'h050, G_DDR_SIZE = 12'h054, G_MCACHE = 12'h058, G_MEM_WIN = 12'h05C,
+        G_ICACHE = 12'h060, G_IC_FILLS = 12'h064;
+    // the code area is the top 2**CODE_AW bytes of the DDR window; linear memory is
+    // below it (D-067)
+    localparam logic [32:0] MEM_TOP = (33'd1 << MEM_AW) - (33'd1 << CODE_AW);
     // breakpoints at 0x100 + 16*i (CTRL: bit 0 enable, [11:8] context; +4 PC)
     // watchpoints at 0x180 + 16*i (CTRL: bit 0 loads, bit 1 stores, [11:8] context;
     //                              +4 LO, +8 HI: inclusive byte range of linear memory)
@@ -326,58 +331,71 @@ module wpu_core
     wire [MEM_AW-1:0]     mm_phys   = d.mem_base + MEM_AW'(ma_off);
 
     logic            m_stall;           // the memory cache holds the core this cycle
-    // While the memory cache holds the core (m_stall) no other RAM is accessed: their
-    // outputs keep what the frozen state is using (U_X executes from code_rdata and
-    // stk_rdata while it fetches the next ones), and the requests go out in the cycle
-    // that proceeds.
-    wire             code0_a_en = ca0_req && ca0_ok && !m_stall;
-    wire             code1_a_en = ca1_req && ca1_ok && !m_stall;
+    logic            i_stall;           // the instruction cache holds the core
+    wire             stall = m_stall || i_stall;
+    // While a cache holds the core (stall) no other RAM is accessed: their outputs keep
+    // what the frozen state is using (U_X executes from code_rdata and stk_rdata while
+    // it fetches the next ones), and the requests go out in the cycle that proceeds.
+    // Each cache takes requests only when the other one does not hold the core.
+    wire             code0_a_en = ca0_req && ca0_ok;
+    wire             code1_a_en = ca1_req && ca1_ok;
     // stack: the core reads on port A and writes on port B (the host uses port B when
     // the core does not write), so U_X can write and read for the next instruction at once
-    wire             stk_a_en  = ((sa_req && !sa_we && sa_ok) || (sr_req && sr_ok)) && !m_stall;
-    wire             stk_w_en  = sa_req && sa_we && sa_ok && !m_stall;
-    wire             cs_a_en   = ka_req && ka_ok && !m_stall;
-    wire             gl_a_en   = ga_req && ga_ok && !m_stall;
-    wire             tb_a_en   = ta_req && ta_ok && !m_stall;
-    wire             mm_a_en   = ma_req && ma_ok;
+    wire             stk_a_en  = ((sa_req && !sa_we && sa_ok) || (sr_req && sr_ok)) && !stall;
+    wire             stk_w_en  = sa_req && sa_we && sa_ok && !stall;
+    wire             cs_a_en   = ka_req && ka_ok && !stall;
+    wire             gl_a_en   = ga_req && ga_ok && !stall;
+    wire             tb_a_en   = ta_req && ta_ok && !stall;
+    wire             mm_a_en   = ma_req && ma_ok && !i_stall;
     logic [63:0]     code_rdata;    // {word at cf_off + 4, word at cf_off}
     logic [31:0]     mm_rdata;
     logic            mm_b_done;
     logic [31:0]     ddr_base;          // DDR window (manager; second barrier)
     logic [32:0]     ddr_size;
-    logic            mc_inv, mc_idle;
+    logic            mc_inv, mc_idle, mc_drained;
     logic [15:0]     mc_err;
+    logic            ic_idle, ic_inv_req, ic_inv_ack;
+    logic [15:0]     ic_err;
+    logic [31:0]     ic_fills;
     logic [63:0]     stk_rdata, cs_rdata, gl_rdata, tb_rdata;
 
     // host side (port B)
     logic            hq_we;         // the pending host access (host port, below)
     logic [31:0]     hq_addr, hq_wdata;
-    logic            code_b_en; logic [3:0] code_b_we; logic [CODE_AW-4:0] code_b_addr;
     logic            stk_b_en;  logic [7:0] stk_b_we;  logic [STACK_AW-1:0] stk_b_addr;
     logic            cs_b_en;   logic [7:0] cs_b_we;   logic [CSTACK_AW-1:0] cs_b_addr;
     logic            gl_b_en;   logic [7:0] gl_b_we;   logic [GLOBALS_AW-1:0] gl_b_addr;
     logic            tb_b_en;   logic [7:0] tb_b_we;   logic [TABLE_AW-1:0] tb_b_addr;
     logic            mm_b_en;   logic [3:0] mm_b_we;   logic [MEM_AW-3:0] mm_b_addr;
-    logic [31:0]     b_wdata32, code_b_rdata, mm_b_rdata;
+    logic [31:0]     b_wdata32, mm_b_rdata;
     logic [63:0]     stk_b_rdata, cs_b_rdata, gl_b_rdata, tb_b_rdata;
 
-    // even (bank 0) and odd (bank 1) words; word 0 of a fetch goes to bank code_phys0[2]
-    wire             c_sw = code_phys0[2];
-    logic            c_sw_r;
-    logic [31:0]     ce_rdata, co_rdata, ce_b_rdata, co_b_rdata;
-    always_ff @(posedge clk) if (cf_req && !m_stall) c_sw_r <= c_sw;
-    assign code_rdata = c_sw_r ? {ce_rdata, co_rdata} : {co_rdata, ce_rdata};
-    assign code_b_rdata = hq_addr[2] ? co_b_rdata : ce_b_rdata;
-    wpu_ram2 #(.W(32), .AW(CODE_AW - 3)) u_code_e (.clk,
-        .a_en(c_sw ? code1_a_en : code0_a_en), .a_we(4'b0),
-        .a_addr(c_sw ? code_phys1[CODE_AW-1:3] : code_phys0[CODE_AW-1:3]), .a_wdata(32'b0),
-        .a_rdata(ce_rdata), .b_en(code_b_en && !hq_addr[2]), .b_we(code_b_we),
-        .b_addr(code_b_addr), .b_wdata(b_wdata32), .b_rdata(ce_b_rdata));
-    wpu_ram2 #(.W(32), .AW(CODE_AW - 3)) u_code_o (.clk,
-        .a_en(c_sw ? code0_a_en : code1_a_en), .a_we(4'b0),
-        .a_addr(c_sw ? code_phys0[CODE_AW-1:3] : code_phys1[CODE_AW-1:3]), .a_wdata(32'b0),
-        .a_rdata(co_rdata), .b_en(code_b_en && hq_addr[2]), .b_we(code_b_we),
-        .b_addr(code_b_addr), .b_wdata(b_wdata32), .b_rdata(co_b_rdata));
+    // code: the code area of the DDR window behind the instruction cache (D-067); a
+    // fetch of word 1 is enabled only inside the region, like word 0
+    logic [31:0]     ic_araddr, mc_araddr;
+    logic            ic_arvalid, ic_arready, ic_rvalid, ic_rready;
+    logic            mc_arvalid, mc_arready, mc_rvalid, mc_rready;
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire             unused_cphys1 = ^code_phys1;
+    /* verilator lint_on UNUSEDSIGNAL */
+    // the cache never covers the whole code area (a tag needs at least one bit)
+    localparam int IC_LINES_AW = IC_AW < CODE_AW - 7 ? IC_AW : CODE_AW - 7;
+    wpu_icache #(.CODE_AW(CODE_AW), .MEM_AW(MEM_AW), .IC_AW(IC_LINES_AW)) u_code (.clk, .rst_n,
+        .en0(code0_a_en), .en1(code1_a_en), .hold(m_stall), .addr(code_phys0[CODE_AW-1:2]),
+        .rdata(code_rdata), .stall(i_stall),
+        .drained(mc_drained), .inv_all(mc_inv), .inv_req(ic_inv_req),
+        .inv_line(hq_addr[CODE_AW-1:6]), .inv_ack(ic_inv_ack),
+        .ddr_base, .ddr_size, .idle(ic_idle), .axi_err(ic_err), .fills(ic_fills),
+        .m_araddr(ic_araddr), .m_arvalid(ic_arvalid), .m_arready(ic_arready),
+        .m_rdata(m_axi_rdata), .m_rresp(m_axi_rresp), .m_rlast(m_axi_rlast),
+        .m_rvalid(ic_rvalid), .m_rready(ic_rready));
+    wpu_rd_arb u_rd_arb (.clk, .rst_n,
+        .s0_araddr(mc_araddr), .s1_araddr(ic_araddr), .s0_arvalid(mc_arvalid),
+        .s1_arvalid(ic_arvalid), .s0_arready(mc_arready), .s1_arready(ic_arready),
+        .s0_rvalid(mc_rvalid), .s1_rvalid(ic_rvalid), .s0_rready(mc_rready),
+        .s1_rready(ic_rready), .m_araddr(m_axi_araddr), .m_arvalid(m_axi_arvalid),
+        .m_arready(m_axi_arready), .m_rvalid(m_axi_rvalid), .m_rlast(m_axi_rlast),
+        .m_rready(m_axi_rready));
     wpu_ram2 #(.W(64), .AW(STACK_AW)) u_stack (.clk,
         .a_en(stk_a_en), .a_we(8'b0), .a_addr(sr_req ? stk_rphys : stk_phys), .a_wdata(64'b0),
         .a_rdata(stk_rdata), .b_en(stk_w_en || stk_b_en), .b_we(stk_w_en ? 8'hFF : stk_b_we),
@@ -401,10 +419,11 @@ module wpu_core
         .a_rdata(mm_rdata), .a_stall(m_stall),
         .b_req(mm_b_en), .b_we(mm_b_we), .b_addr(mm_b_addr), .b_wdata(b_wdata32),
         .b_done(mm_b_done), .b_rdata(mm_b_rdata),
-        .ddr_base, .ddr_size, .inv_req(mc_inv), .idle(mc_idle), .axi_err(mc_err),
-        .m_araddr(m_axi_araddr), .m_arvalid(m_axi_arvalid), .m_arready(m_axi_arready),
+        .ddr_base, .ddr_size, .inv_req(mc_inv), .idle(mc_idle), .drained(mc_drained),
+        .axi_err(mc_err),
+        .m_araddr(mc_araddr), .m_arvalid(mc_arvalid), .m_arready(mc_arready),
         .m_rdata(m_axi_rdata), .m_rresp(m_axi_rresp), .m_rlast(m_axi_rlast),
-        .m_rvalid(m_axi_rvalid), .m_rready(m_axi_rready),
+        .m_rvalid(mc_rvalid), .m_rready(mc_rready),
         .m_awaddr(m_axi_awaddr), .m_awvalid(m_axi_awvalid), .m_awready(m_axi_awready),
         .m_wdata(m_axi_wdata), .m_wstrb(m_axi_wstrb), .m_wvalid(m_axi_wvalid),
         .m_wready(m_axi_wready), .m_bresp(m_axi_bresp), .m_bvalid(m_axi_bvalid),
@@ -427,6 +446,13 @@ module wpu_core
         return (33'(v) > room) ? room : 33'(v);
     endfunction
 
+    // limit for a linear-memory region at `base`: below the code area
+    function automatic logic [32:0] mem_lim(input logic [31:0] v, input logic [31:0] base);
+        logic [32:0] room;
+        room = (33'(base) >= MEM_TOP) ? 33'd0 : MEM_TOP - 33'(base);
+        return (33'(v) > room) ? room : 33'(v);
+    endfunction
+
     // The descriptor as the core uses it: every limit within its pool from its base,
     // whatever the bank holds (a LUT RAM is not reset).
     function automatic desc_t sanitize(input desc_t x);
@@ -439,8 +465,8 @@ module wpu_core
         y.n_globals    = 32'(lim(x.n_globals, GLOBALS_AW, 32'(x.globals_base)));
         y.table_len    = 32'(lim(x.table_len, TABLE_AW, 32'(x.table_base)));
         y.mem_base     = {x.mem_base[MEM_AW-1:2], 2'b00};
-        y.mem_bytes    = (x.mem_bytes > lim(32'hFFFF_FFFF, MEM_AW, 32'(y.mem_base)))
-                         ? lim(32'hFFFF_FFFF, MEM_AW, 32'(y.mem_base)) : x.mem_bytes;
+        y.mem_bytes    = (x.mem_bytes > mem_lim(32'hFFFF_FFFF, 32'(y.mem_base)))
+                         ? mem_lim(32'hFFFF_FFFF, 32'(y.mem_base)) : x.mem_bytes;
         return y;
     endfunction
 
@@ -553,6 +579,14 @@ module wpu_core
 
     wpu_fpu u_fpu (.clk, .rst_n, .start(fp_go), .cv(fp_cv), .op(fp_op), .a(fp_a), .b(fp_b),
                    .done(fp_done), .y(fp_y), .trap(fp_trap));
+    // done is one cycle; a cache may hold the core in that cycle, so keep it until the
+    // next start (y and trap stay until then)
+    logic fp_got;
+    wire  fp_fin = fp_done || (fp_got && !fp_go);  // not the last result while starting
+    always_ff @(posedge clk) begin
+        if (!rst_n || fp_go) fp_got <= 0;
+        else if (fp_done) fp_got <= 1;
+    end
 
     // Commit signature: folds one commit-log line into a 64-bit hash (sw/wpu/model.py
     // commit_sig computes the same from the model's state).
@@ -622,7 +656,7 @@ module wpu_core
     endfunction
 
     // ------------------------------------------------------------ host port
-    logic [1:0]  hs;                 // 0 idle, 1 RAM access, 2 RAM data
+    logic [1:0]  hs;                 // 0 idle, 1 RAM access, 2 RAM data, 3 code line invalidation
     // linear memory has the upper half of the window (128 MiB), the others 16 MiB each
     function automatic logic [3:0] region(input logic [31:0] x);
         return x[27] ? 4'h8 : {1'b0, x[26:24]};
@@ -718,7 +752,7 @@ module wpu_core
             R_TABLE_BASE:   begin y.table_base = TABLE_AW'(v); y.table_len = '0; end
             R_TABLE_LEN:    y.table_len = 32'(lim(v, TABLE_AW, 32'(x.table_base)));
             R_MEM_BASE:     begin y.mem_base = {v[MEM_AW-1:2], 2'b00}; y.mem_bytes = '0; end
-            R_MEM_LO:       y.mem_bytes = lim(v, MEM_AW, 32'(x.mem_base));
+            R_MEM_LO:       y.mem_bytes = mem_lim(v, 32'(x.mem_base));
             R_CAP_LO:       y.import_cap[31:0] = v;
             R_CAP_HI:       y.import_cap[63:32] = v;
             R_DEBUG:        y.debug_en = v[0];
@@ -786,7 +820,7 @@ module wpu_core
         for (int c = 0; c < NCTX; c++) states[4*c +: 4] = {1'b0, st_b[c]};
         case (o)
             G_ID:          return 32'h5750_5531;          // "WPU1"
-            G_VERSION:     return 32'd5;                  // R1: memory in DDR
+            G_VERSION:     return 32'd6;                  // R1: memory and code in DDR
             G_NCTX:        return 32'(NCTX);
             G_BUILD:       return BUILD_ID;
             G_CODE_MAX:    return 32'(1) << CODE_AW;
@@ -794,12 +828,13 @@ module wpu_core
             G_CSTACK_MAX:  return 32'(1) << CSTACK_AW;
             G_GLOBALS_MAX: return 32'(1) << GLOBALS_AW;
             G_TABLE_MAX:   return 32'(1) << TABLE_AW;
-            G_MEM_MAX:     return (34'(ddr_size) < (34'(1) << MEM_AW)) ? 32'(ddr_size)
-                                                                  : 32'(1) << MEM_AW;
+            G_MEM_MAX:     return (ddr_size < MEM_TOP) ? 32'(ddr_size) : 32'(MEM_TOP);
             G_MEM_WIN:     return 32'(1) << MEM_AW;
             G_DDR_BASE:    return ddr_base;
             G_DDR_SIZE:    return 32'(ddr_size);
             G_MCACHE:      return {mc_err, 15'd0, mc_idle};
+            G_ICACHE:      return {ic_err, 15'd0, ic_idle};
+            G_IC_FILLS:    return ic_fills;
             G_CYC_LO:      return cycles[31:0];
             G_CYC_HI:      return cycles[63:32];
             G_QUANTUM:     return quantum;
@@ -1024,7 +1059,7 @@ module wpu_core
                 pv = (dv_rem ? (dv_negr ? ~dv_r + 1 : dv_r) : (dv_negq ? ~dv_q + 1 : dv_q)) & mask;
             end
             U_SEL: begin pv_go = 1; pv = (p0[31:0] != 0) ? stk_rdata : p1; end
-            U_FPU: begin pv_go = fp_done && fp_trap == 0; pv = fp_y; end
+            U_FPU: begin pv_go = fp_fin && fp_trap == 0; pv = fp_y; end
             default: ;
         endcase
     end
@@ -1154,17 +1189,19 @@ module wpu_core
     // host side: the pending host RAM access, or the fill engine on linear memory
     always_comb begin
         b_wdata32 = hq_wdata;
-        code_b_en = 0; code_b_we = '0; code_b_addr = hq_addr[CODE_AW-1:3];
         stk_b_en = 0;  stk_b_we = '0;  stk_b_addr = hq_addr[STACK_AW+2:3];
         cs_b_en = 0;   cs_b_we = '0;   cs_b_addr = hq_addr[CSTACK_AW+2:3];
         gl_b_en = 0;   gl_b_we = '0;   gl_b_addr = hq_addr[GLOBALS_AW+2:3];
         tb_b_en = 0;   tb_b_we = '0;   tb_b_addr = hq_addr[TABLE_AW+2:3];
         mm_b_en = 0;   mm_b_we = '0;   mm_b_addr = hq_addr[MEM_AW-1:2];
+        // code region: the code area at the top of the window
+        if (hq_region == 4'h1) mm_b_addr = (MEM_AW-2)'(MEM_TOP >> 2) + (MEM_AW-2)'(hq_addr[CODE_AW-1:2]);
+        ic_inv_req = hs == 2'd3;
         if (f_len != 0) begin
             mm_b_en = 1; mm_b_we = 4'hF; mm_b_addr = f_addr[MEM_AW-1:2]; b_wdata32 = '0;
         end else if (hs == 2'd1) begin
             case (hq_region)
-                4'h1: begin code_b_en = 1; code_b_we = {4{hq_we}}; end
+                4'h1: begin mm_b_en = 1;  mm_b_we = {4{hq_we}}; end
                 4'h2: if (!stk_w_en) begin
                     stk_b_en = 1; stk_b_we = hq_we ? (hq_addr[2] ? 8'hF0 : 8'h0F) : 8'h00;
                 end
@@ -1493,22 +1530,25 @@ module wpu_core
                     hs <= 2'd1;
                 end
             end else if (hs == 2'd1) begin
-                if (hq_region == 4'h8) begin                 // linear memory: through the cache
+                if (hq_region == 4'h8 || hq_region == 4'h1) begin  // DDR: through the cache
                     if (mm_b_done) begin
                         h_rdata <= mm_b_rdata;
-                        h_ready <= 1;
-                        hs      <= 2'd0;
+                        // a code write: then drop the line from the instruction cache
+                        if (hq_region == 4'h1 && hq_we) hs <= 2'd3;
+                        else begin h_ready <= 1; hs <= 2'd0; end
                     end
                 end else if (!(hq_region == 4'h2 && stk_w_en)) hs <= 2'd2;   // the core writes the stack: wait
             end else if (hs == 2'd2) begin
                 case (hq_region)
-                    4'h1: h_rdata <= code_b_rdata;
                     4'h2: h_rdata <= hq_addr[2] ? stk_b_rdata[63:32] : stk_b_rdata[31:0];
                     4'h3: h_rdata <= hq_addr[2] ? cs_b_rdata[63:32] : cs_b_rdata[31:0];
                     4'h4: h_rdata <= hq_addr[2] ? gl_b_rdata[63:32] : gl_b_rdata[31:0];
                     4'h5: h_rdata <= hq_addr[2] ? tb_b_rdata[63:32] : tb_b_rdata[31:0];
                     default: h_rdata <= 32'd0;
                 endcase
+                h_ready <= 1;
+                hs <= 2'd0;
+            end else if (hs == 2'd3 && ic_inv_ack) begin      // the code line is dropped
                 h_ready <= 1;
                 hs <= 2'd0;
             end
@@ -1518,8 +1558,8 @@ module wpu_core
             // fold the last commit into the signature (U_SWITCH saves sig_f directly)
             if (cr_v) begin a.sig <= sig_f; cr_v <= 0; end
             fp_go <= 0;
-            // the memory cache holds the core: the cycle repeats (its requests too)
-            if (!m_stall) case (us)
+            // a cache holds the core: the cycle repeats (its requests too)
+            if (!stall) case (us)
                 U_IDLE: if (nxt_v) load(nxt);
 
                 // the active context stopped, or its quantum ended: save it (bank write
@@ -1731,7 +1771,7 @@ module wpu_core
 
                 // ---------------------------------------- slow paths that push and retire
                 U_SEL: push_retire(pv, RT_F);
-                U_FPU: if (fp_done) begin
+                U_FPU: if (fp_fin) begin
                     if (fp_trap == 2'd1) trap(TRAP_BAD_CONVERSION);
                     else if (fp_trap != 0) trap(TRAP_INT_OVERFLOW);
                     else push_retire(pv, RT_F);
