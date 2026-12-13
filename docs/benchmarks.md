@@ -189,3 +189,15 @@ Cost of the unit:
 
 The R1 demo passes with this build; the C and Rust tenants now compute their floats
 on the core.
+
+## R1: the native manager on the board (2026-12-13, BUILD 0eb06366)
+
+`make board-mgr`: `wpu-mgr bench` (same programs as `hostcall_cost.py`):
+
+| | Python manager | Native manager (Rust, direct DDR access) |
+|---|---|---|
+| `writes`: 2,000 `fd_write`, wall | 611 ms | 26.6 ms |
+| per host call | 305 µs | 13.1 µs (11.4 µs in the manager) |
+
+The native R1 demo: seven tenants at once, all PASS, the same instruction counts as
+with the Python manager; every host call reached memory directly (`docs/mgr.md`).

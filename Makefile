@@ -13,6 +13,7 @@
 #   make board-notebook M4: install the demo notebook in the board's Jupyter and execute it
 #   make wasi-progs    R1: build the WASI demo programs (wasi-sdk, cargo)
 #   make board-wasi    R1: run unmodified WASI programs, several tenants at once, on the board
+#   make board-mgr     R1: the same demo, and the host-call benchmark, under the native manager
 #   make clean         remove build/
 
 SHELL      := /bin/bash
@@ -113,7 +114,7 @@ $(BOARD_DIR)/%_demo.wasm: tests/programs/%_demo.wat
 # R1: unmodified WASI preview 1 programs (wasi-sdk for C, cargo for Rust), default flags
 WASI_SDK   ?= /opt/wasi-sdk
 CARGO      ?= $(HOME)/.cargo/bin/cargo
-WASI_PROGS := $(foreach p,hello snoop spin textstats primes,$(BOARD_DIR)/wasi/$(p).wasm)
+WASI_PROGS := $(foreach p,hello snoop spin textstats primes files,$(BOARD_DIR)/wasi/$(p).wasm)
 
 $(BOARD_DIR)/wasi/%.wasm: tests/wasi/%.wat
 	@mkdir -p $(@D)
@@ -131,6 +132,33 @@ $(BOARD_DIR)/wasi/primes.wasm: tests/wasi/primes/Cargo.toml tests/wasi/primes/sr
 
 wasi-progs: $(WASI_PROGS)
 .PHONY: wasi-progs
+
+# R1: the native manager (sw/wpu-mgr, D-065) and the programs it loads (converted here)
+CARGO_BIN  ?= $(HOME)/.cargo/bin/cargo
+MGR_BIN    := sw/wpu-mgr/target/aarch64-unknown-linux-musl/release/wpu-mgr
+MGR_SRC    := $(wildcard sw/wpu-mgr/src/*.rs) sw/wpu-mgr/Cargo.toml
+WPU_IMAGES := $(patsubst $(BOARD_DIR)/wasi/%.wasm,$(BOARD_DIR)/wpu/%.wpu,$(WASI_PROGS)) \
+              $(foreach p,isum fsum writes,$(BOARD_DIR)/wpu/bench/$(p).wpu)
+
+$(MGR_BIN): $(MGR_SRC)
+	cd sw/wpu-mgr && $(CARGO_BIN) build --release --target aarch64-unknown-linux-musl
+
+$(BOARD_DIR)/wpu/%.wpu: $(BOARD_DIR)/wasi/%.wasm sw/wpu/convert.py
+	.venv/bin/python tools/wpu_convert.py $< -o $@ >/dev/null
+
+$(BOARD_DIR)/wasi/bench/%.wasm: tests/wasi/bench/%.wat
+	@mkdir -p $(@D)
+	wasm-tools parse $< -o $@
+
+wpu-mgr: $(MGR_BIN) $(WPU_IMAGES)
+
+# The R1 demo and the host-call benchmark under the native manager, on the board
+board-mgr: $(WPU_OUT)/wpu.bit $(MGR_BIN) $(WPU_IMAGES)
+	ssh $(BOARD) 'mkdir -p wpu/mgr'
+	rsync -a $(WPU_OUT)/wpu.bit $(WPU_OUT)/wpu.hwh tools/board/load_bit.py $(MGR_BIN) $(BOARD):wpu/mgr/
+	rsync -a $(BOARD_DIR)/wpu/ $(BOARD):wpu/mgr/wpu/
+	ssh $(BOARD) "cd wpu/mgr && sudo bash -c 'source /etc/profile.d/pynq_venv.sh && source /etc/profile.d/xrt_setup.sh && python3 load_bit.py' && sudo ./wpu-mgr demo wpu && sudo ./wpu-mgr bench wpu/bench && sudo rm -rf data && sudo mkdir data && sudo chown 61000:61000 data && sudo ./wpu-mgr run --stats --dir data::/data wpu/files.wpu"
+.PHONY: wpu-mgr board-mgr
 
 # Copy the overlay, the manager (sw/wpu), the corpus and the programs to the board
 board-files: $(WPU_OUT)/wpu.bit $(PROGS) $(TENANTS) $(BOARD_DIR)/debug_demo.wasm $(BOARD_DIR)/poke_demo.wasm

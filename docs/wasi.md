@@ -25,7 +25,7 @@ The same path works on the reference model, on the simulated core and on the boa
 |---|---|---|
 | args, environment | `args_*`, `environ_*` | given per instance |
 | stdio | `fd_write`, `fd_read`, `fd_fdstat_get`, `fd_filestat_get`, `fd_close`, `fd_seek`, `fd_tell`, `fd_sync`, `fd_fdstat_set_flags` | fds 0–2 only; others answer BADF |
-| file system | `fd_prestat_*`, `path_*`, `fd_readdir` | no preopened directories yet: BADF / NOTCAPABLE |
+| file system | `fd_prestat_*`, `path_*`, `fd_readdir`, `fd_pread`/`pwrite`/`seek`/`filestat_*`, ... | native manager, in the tenant's sandboxed worker (`docs/mgr.md`): preopened directories (`--dir`, `--dir-ro`); the Python manager has none (BADF / NOTCAPABLE) |
 | time, random | `clock_time_get`, `clock_res_get`, `random_get` | can be replaced by deterministic sources (tests) |
 | scheduling, exit | `sched_yield`, `poll_oneoff` (clock subscriptions only), `proc_exit`, `proc_raise` (NOSYS) | |
 

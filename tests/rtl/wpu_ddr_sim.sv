@@ -32,7 +32,7 @@ module wpu_ddr_sim #(
     output logic         bvalid,
     input  wire          bready
 );
-    logic [127:0] mem [2**(AW-4)];
+    logic [127:0] mem [2**(AW-4)] /* verilator public_flat_rw */;  // backdoor: tests/rtl/test_mgr.py
     initial for (int i = 0; i < 2**(AW-4); i++) mem[i] = '0;
 
     logic [31:0] lfsr;

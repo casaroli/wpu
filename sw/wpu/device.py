@@ -212,10 +212,17 @@ class Wpu:
     def __init__(self, t: Transport, clock_hz: float = 100e6):
         self.t = t
         self.clock_hz = clock_hz
-        if self.g("DDR_SIZE") == 0:          # linear memory: set the DDR window once
+        # linear memory: point the DDR window at this manager's buffer. Another manager
+        # (the native one, an earlier process) may have left it on a buffer that went
+        # back to the kernel; then drop the cache's lines of the old buffer too.
+        try:
             base, size = t.ddr_window(self.g("MEM_WIN"))
+        except (NotImplementedError, RuntimeError):
+            base = None
+        if base is not None and (self.g("DDR_BASE"), self.g("DDR_SIZE")) != (base, size):
             self.gset("DDR_BASE", base)
             self.gset("DDR_SIZE", size)
+            self.gset("MCACHE", 1)
         self.caps = {k: self.g(k) for k in CAPS}
         self.nctx = self.g("NCTX")
         nd = self.g("NDBG")

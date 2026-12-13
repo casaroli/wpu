@@ -1,0 +1,138 @@
+# The native manager (R1, D-065)
+
+`sw/wpu-mgr` is the manager in Rust: it runs on the board's A53 as a static binary,
+loads converted programs into hardware contexts, serves their host calls and runs
+WASI preview 1 for them. The Python manager (`sw/wpu`) stays as the reference and
+drives the simulation; the converter stays in Python and runs offline
+(`tools/wpu_convert.py`, `.wasm` → `.wpu`).
+
+```
+make wpu-mgr                                  # the board binary and the .wpu programs
+make board-mgr BOARD=xilinx@192.168.0.188     # R1 demo + host-call benchmark on the board
+sudo ./wpu-mgr info                           # on the board, after load_bit.py
+sudo ./wpu-mgr run [--env K=V] [--stdin F|-] [--pages N] [--fuel N] [--stats] prog.wpu args...
+.venv/bin/pytest -q tests/rtl/test_mgr.py     # against the simulated shell
+```
+
+## Pieces
+
+| File | What |
+|---|---|
+| `src/regs.rs` | the host-port map, **generated** from `sw/wpu/device.py` by `tools/gen_mgr_regs.py` (a test checks it is current) |
+| `src/image.rs` | the `.wpu` format (`sw/wpu/image.py`) |
+| `src/transport.rs` | `Board` (registers through `/dev/mem`, linear memory in a CMA buffer from zocl) and `Sim` (a socket to cocotb) |
+| `src/wpu.rs` | pools, shared code regions, instantiation, calls, the host-call loop, linear-memory access |
+| `src/wasi.rs` | WASI preview 1, a port of `sw/wpu/wasi.py` (no file system yet), over any `GuestMem` |
+| `src/broker.rs`, `src/mbox.rs` | the broker's side of a tenant's worker; the shared mailbox |
+| `src/worker.rs` | the worker process: WASI for one tenant, its sandbox, its view of memory |
+| `src/main.rs` | `info`, `run`, `demo` (the R1 demo), `bench`; `--inproc` keeps WASI in the manager |
+
+## Linear memory, directly
+
+The Python manager reaches a tenant's memory 32 bits at a time through the host port.
+The native manager reads and writes it in place in the DDR buffer:
+
+1. **Buffer:** at start it allocates 64 MiB from zocl (`DRM_IOCTL_ZOCL_CREATE_BO`
+   with the CMA flag, the same allocator PYNQ uses), maps it non-cacheable, and points
+   the WPU's DDR window at it. It then invalidates the cache, which may hold lines of
+   an earlier manager's buffer. The Python manager now does the same when it opens
+   the WPU, so a window never points at a buffer that went back to the kernel.
+2. **Before the first access in a host call:** wait until no zero fill is running
+   (`FILL_BUSY`) and the write buffer has drained (`MCACHE.idle`). The stopped
+   context's last stores are then in DDR. The wait is bounded in WPU cycles
+   (200,000); if other tenants keep the buffer busy that long, the call uses the host
+   port instead (counted, `--stats`).
+3. **After writing:** complete the writes (`dsb sy`) and invalidate the cache before
+   RESUME. A pending invalidate blocks new requests until it starts, so the resumed
+   context cannot hit a stale line. An invalidate walks the 1,024 lines (about 10 µs,
+   all contexts wait); a ranged invalidate would be cheaper.
+
+`WPU_MGR_PORT_ONLY=1` forces the host-port path (the tests run both).
+
+## Bitstream
+
+The manager does not load bitstreams yet: `tools/board/load_bit.py` loads it with
+PYNQ (which also sets the clocks from the `.hwh`), then the manager takes the WPU
+over. On start it halts what an earlier manager left running and clears every
+context's capabilities.
+
+## Results on the board (2026-12-13, BUILD 0eb06366)
+
+- The R1 demo passes: seven tenants at once, the same instruction counts as under the
+  Python manager; fence 0, DDR window errors 0, no host call fell back to the port.
+- `fd_write`: 13.1 µs per host call (11.4 µs of it in the manager) against 305 µs with
+  the Python manager. Most of what remains is about 30 register accesses per call
+  through `/dev/mem`.
+- With WASI in sandboxed workers: the demo passes the same way; `fd_write` takes
+  19.8 µs per host call.
+
+## Broker and workers (D-066)
+
+The manager process is the **broker**: it owns the WPU registers and the DDR buffer,
+loads programs, sets their bases, limits and capabilities, and serves memory.grow.
+Every tenant's WASI runs in a **worker**, the same binary started as `wpu-mgr worker`
+with the mailbox on fd 3 and its setup (arguments, environment, stdin, imports, its
+memory slice, its uid) on stdin.
+
+- **Mailbox** (`mbox.rs`): a memfd both map. A state word moves the turn (CALL,
+  MEMOP, MEMDONE, DONE, QUIT) with release/acquire ordering and a futex; each side
+  spins briefly before sleeping. The broker notices a dead worker (`waitid`
+  WNOWAIT) and fails the call.
+- **Memory:** the worker maps its tenant's region (64 KiB-aligned in the buffer) from
+  `/dev/mem` and closes it. The mapping is device memory, so it copies with aligned
+  accesses. The broker tells it per call whether DDR is current (the drain check
+  above); if not, or in simulation, the worker asks the broker for each read and
+  write through the mailbox (64 KiB data area). The worker reports whether it wrote,
+  and the broker invalidates the cache before RESUME.
+- **Sandbox**, once the slice is mapped:
+  - new mount, network, IPC and UTS namespaces; `chroot` to the empty
+    `/run/wpu-mgr/empty`;
+  - rlimits: 8 files, no core, no file size;
+  - its own uid and gid (61000 + context), no supplementary groups, `no_new_privs`;
+  - seccomp allowlist: write, futex, clocks, sleep, memory management (`mmap` of
+    anonymous memory only), signals for `abort`, `getrandom`, `close`, exit.
+  - The worker dies with the broker (`PR_SET_PDEATHSIG`).
+- **Checked on the board** during the demo, from `/proc`: each worker has its own uid,
+  no groups, `NoNewPrivs 1`, `Seccomp 2`, root `/run/wpu-mgr/empty`, fds 1, 2, 3 only,
+  its own mount and network namespaces, and exactly one `/dev/mem` mapping of 4 MiB,
+  its own tenant's memory.
+- **Cost:** `fd_write` takes 19.8 µs per host call with a worker against 13.0 µs with
+  WASI in the manager (`--inproc`), about 7 µs for the two hand-offs. A worker's first
+  call also waits for it to start (about 3 ms).
+
+## File system (in workers only)
+
+`wpu-mgr run --dir HOST[::GUEST] --dir-ro HOST[::GUEST] ...` preopens directories, as
+wasmtime does. `src/fs.rs` implements the preview 1 file functions: path_open, read,
+write, pread, pwrite, seek, tell, close, renumber, sync, fdstat, filestat (get, set
+size, set times), readdir, create and remove directories, unlink, rename, link,
+symlink, readlink, and prestat for the preopens.
+
+Three layers keep a tenant inside its directories:
+
+1. **Path resolution:** every path is resolved from its directory fd by
+   `openat2(RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS)`. Absolute paths, `..` past the
+   directory and escaping symlinks fail with `EPERM`, as in wasmtime. Operations on a
+   name open the parent that way and act on the last component only.
+2. **Mount namespace:** the worker's root is its own tmpfs, read-only, holding only the
+   tenant's preopened directories as bind mounts (nosuid, nodev, noexec; `--dir-ro`
+   read-only).
+3. **The tenant's uid:** the directories are opened after the worker drops to it, so
+   the kernel checks the tenant's own permissions.
+
+seccomp allows `openat2` but not `openat`. A worker running hostile code is still
+held by layers 2 and 3.
+
+**Checked on the board** (2026-12-13): `tests/wasi/files.c` (wasi-sdk) in a sandboxed
+worker prints exactly what it prints under wasmtime and leaves the directory empty.
+It covers files, seek, append, pread, fstat, rename, hard and symbolic links,
+readlink, listing, truncate, cleanup, and three escapes: `../`, an absolute path, a
+symlink to `../..`. With `--dir-ro` every write fails with "Read-only file system".
+
+Found on the way:
+- `openat2` refuses a mode unless it creates the file, and `O_TMPFILE` includes the
+  `O_DIRECTORY` bit.
+- seccomp needs `renameat` (38) on this aarch64 musl, not only `renameat2`; the
+  kernel's audit log names the syscall that was refused.
+
+`WPU_MGR_TRACE=1` prints every host call with its arguments and result to stderr.

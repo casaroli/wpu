@@ -35,3 +35,4 @@ __pycache__/
 *.result.xml
 __pycache__/
 *.egg-info/
+sw/wpu-mgr/target/

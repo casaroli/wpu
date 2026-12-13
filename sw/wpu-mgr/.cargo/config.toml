@@ -1,0 +1,5 @@
+# The board (Ultra96, PYNQ image): a static binary, linked by the rust-lld that ships
+# with Rust, so no cross toolchain is needed:
+#   cargo build --release --target aarch64-unknown-linux-musl
+[target.aarch64-unknown-linux-musl]
+linker = "rust-lld"

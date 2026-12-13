@@ -152,3 +152,11 @@ def test_isa_sv_package_is_current():
     root = Path(__file__).resolve().parents[2]
     r = subprocess.run([sys.executable, str(root / "tools" / "gen_isa_sv.py"), "--check"])
     assert r.returncode == 0, "run tools/gen_isa_sv.py"
+
+
+def test_mgr_regs_are_current():
+    """sw/wpu-mgr/src/regs.rs (the native manager's map) is generated from device.py."""
+    import subprocess
+    root = Path(__file__).resolve().parents[2]
+    r = subprocess.run([sys.executable, str(root / "tools" / "gen_mgr_regs.py"), "--check"])
+    assert r.returncode == 0, "run tools/gen_mgr_regs.py"

@@ -1,0 +1,274 @@
+"""The native manager (sw/wpu-mgr, D-065) on the simulated shell.
+
+cocotb serves the manager's transport protocol on a local socket (sw/wpu-mgr/src/
+transport.rs, `Sim`): register reads and writes through the AXI-Lite shell, and
+direct DDR access through a backdoor into tests/rtl/wpu_ddr_sim.sv. That is the
+access the board's manager makes in the CMA buffer, so the cache protocol (drain,
+then invalidate) runs here as on the board.
+
+- wasi_programs: each WASI program under the native manager prints and exits exactly
+  as under the Python model (wpu.wasi.run_model), in three modes: WASI in a worker
+  process (D-066; in simulation without the sandbox, every memory access through
+  the broker), WASI in the manager (`--inproc`, direct DDR access), and a worker
+  with the host port forced (`WPU_MGR_PORT_ONLY`).
+- file_system: tests/wasi/files.c in a worker with a preopened directory prints
+  exactly what it prints under wasmtime with the same directory preopened, and
+  leaves the directory empty (escape attempts included).
+- demo: the R1 demo, small (`demo --quick`): seven tenants at once.
+
+    .venv/bin/pytest -q tests/rtl/test_mgr.py
+"""
+
+from __future__ import annotations
+
+import os
+import socket
+import struct
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path[:0] = [str(ROOT / "sw"), str(ROOT / "tests"), str(Path(__file__).parent)]
+
+import cocotb  # noqa: E402
+from cocotb.handle import Immediate  # noqa: E402
+from cocotb.task import bridge, resume  # noqa: E402
+
+from test_shell import BOARD, BUILD_ID, _setup  # noqa: E402
+
+BUILD = ROOT / "build" / "sim" / "mgr"
+MGR_DIR = ROOT / "sw" / "wpu-mgr"
+MGR = MGR_DIR / "target" / "release" / "wpu-mgr"
+PROGS = ROOT / "build" / "board" / "wasi"
+IMAGES = BUILD / "wpu"
+
+TEXT = b"to be or not to be that is the question whether tis nobler in the mind\n"
+# program, argv, stdin
+CASES = [
+    ("hello", ["hello", "a1"], b"stdin line\n"),
+    ("textstats", ["textstats"], TEXT),
+    ("primes", ["primes", "1500"], b""),
+    ("snoop", ["snoop"], b""),
+]
+
+
+class Server:
+    """The manager's transport protocol, served from a bridge thread."""
+
+    def __init__(self, dut, t):
+        self.dut, self.t = dut, t
+        self.mem = dut.u_ddr.mem
+        self.sock = socket.create_server(("127.0.0.1", 0))
+        self.port = self.sock.getsockname()[1]
+        self.requests = 0
+
+    # DDR backdoor: 16-byte entries
+    async def _ddr_read(self, off: int, n: int) -> bytes:
+        a, b = off >> 4, (off + n + 15) >> 4
+        raw = b"".join(int(self.mem[i].value).to_bytes(16, "little") for i in range(a, b))
+        return raw[off - 16 * a:off - 16 * a + n]
+
+    async def _ddr_write(self, off: int, data: bytes) -> None:
+        a, b = off >> 4, (off + len(data) + 15) >> 4
+        raw = bytearray(b"".join(int(self.mem[i].value).to_bytes(16, "little") for i in range(a, b)))
+        raw[off - 16 * a:off - 16 * a + len(data)] = data
+        # immediate: a deferred write would be lost by the next read-modify-write of the
+        # same 16-byte entry (two 4-byte values side by side in one host call)
+        for k, i in enumerate(range(a, b)):
+            self.mem[i].value = Immediate(int.from_bytes(raw[16 * k:16 * k + 16], "little"))
+
+    def serve(self) -> None:
+        self.sock.settimeout(30)                 # the manager failed before connecting
+        try:
+            conn, _ = self.sock.accept()
+        except TimeoutError:
+            self.sock.close()
+            return
+        conn.settimeout(None)
+        conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        f = conn.makefile("rwb")
+        t = self.t
+
+        def get(fmt):
+            n = struct.calcsize(fmt)
+            b = f.read(n)
+            if len(b) < n:
+                raise EOFError
+            return struct.unpack("<" + fmt, b)
+
+        try:
+            while True:
+                op = f.read(1)
+                if not op:
+                    break
+                self.requests += 1
+                if op == b"I":
+                    f.write(struct.pack("<QQ", *t.ddr_window(1 << BOARD["MEM_AW"])))
+                elif op == b"R":
+                    f.write(struct.pack("<I", t.read(get("I")[0])))
+                elif op == b"W":
+                    a, v = get("II")
+                    t.write(a, v)
+                    f.write(b"k")
+                elif op == b"B":
+                    a, n = get("II")
+                    f.write(struct.pack(f"<{n}I", *t.read_block(a, n)))
+                elif op == b"K":
+                    a, n = get("II")
+                    t.write_block(a, list(get(f"{n}I")))
+                    f.write(b"k")
+                elif op == b"D":
+                    off, n = get("QI")
+                    f.write(resume(self._ddr_read)(off, n))
+                elif op == b"E":
+                    off, n = get("QI")
+                    resume(self._ddr_write)(off, f.read(n))
+                    f.write(b"k")
+                elif op == b"S":
+                    ctx, ms = get("II")
+                    f.write(bytes([t.wait_stop(ctx, ms / 1000)]))
+                else:
+                    raise ValueError(f"bad request {op!r}")
+                f.flush()
+        except (EOFError, BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            conn.close()
+            self.sock.close()
+
+
+def _run_mgr(dut, t, args, env=None, opts=()):
+    """Run wpu-mgr against the simulation; returns (exit code, stdout, stderr)."""
+    srv = Server(dut, t)
+    p = subprocess.Popen([str(MGR), "--sim", f"127.0.0.1:{srv.port}", *opts, *args],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         env={**os.environ, **(env or {})})
+    srv.serve()
+    out, err = p.communicate(timeout=60)
+    return p.returncode, out, err, srv.requests
+
+
+def _model(prog: str, argv, stdin: bytes):
+    """The same program under the Python model: (status or trap name, output)."""
+    from wpu.model import TrapError
+    from wpu.wasi import Wasi, run_model
+    out: list[bytes] = []
+    w = Wasi(args=argv, stdin=stdin, stdout=out.append, stderr=out.append,
+             clock=lambda: 1_800_000_000 * 10**9,
+             random=lambda n: bytes((37 * i + 11) & 255 for i in range(n)))
+    try:
+        r = run_model((PROGS / f"{prog}.wasm").read_bytes(), w, max_pages=64)
+    except TrapError as e:
+        return e.code.name, b"".join(out)
+    return r, b"".join(out)
+
+
+@cocotb.test()
+async def wasi_programs(dut):
+    t = await _setup(dut)
+
+    def body():
+        bad = []
+        for mode, opts, env in (("worker", (), {}), ("inproc", ("--inproc",), {}),
+                                ("port", (), {"WPU_MGR_PORT_ONLY": "1"})):
+            for prog, argv, stdin in CASES:
+                (BUILD / "stdin").write_bytes(stdin)
+                code, out, err, nreq = _run_mgr(
+                    dut, t, ["run", "--fixed", "--stats", "--stdin", str(BUILD / "stdin"),
+                             str(IMAGES / f"{prog}.wpu"), *argv[1:]], env, opts)
+                want, want_out = _model(prog, argv, stdin)
+                stats = err.decode().strip().splitlines()
+                dut._log.info(f"{mode} {prog}: exit {code}, "
+                              f"{nreq} requests; {stats[-1] if stats else ''}")
+                if isinstance(want, int):
+                    if (code, out) != (want, want_out):
+                        bad.append((mode, prog, code, out[:300], want_out[:300], err[-300:]))
+                elif not (code == 128 and want in err.decode()):   # a trap: exit 128, its name
+                    bad.append((mode, prog, code, err[-300:]))
+                if mode != "port" and "0 through the host port" not in err.decode():
+                    bad.append((mode, prog, "fell back to the host port", err[-300:]))
+        for b in bad:
+            dut._log.error(repr(b))
+        assert not bad
+
+    await bridge(body)()
+
+
+def _wasmtime_files(d: Path) -> bytes:
+    import wasmtime
+    eng = wasmtime.Engine()
+    store = wasmtime.Store(eng)
+    cfg = wasmtime.WasiConfig()
+    cfg.argv = ["files"]
+    cfg.preopen_dir(str(d), "/data")
+    out = BUILD / "files-wasmtime.txt"
+    cfg.stdout_file = cfg.stderr_file = str(out)
+    store.set_wasi(cfg)
+    linker = wasmtime.Linker(eng)
+    linker.define_wasi()
+    inst = linker.instantiate(store, wasmtime.Module.from_file(eng, str(PROGS / "files.wasm")))
+    try:
+        inst.exports(store)["_start"](store)
+    except wasmtime.ExitTrap:
+        pass
+    return out.read_bytes()
+
+
+@cocotb.test()
+async def file_system(dut):
+    import shutil
+    t = await _setup(dut)
+
+    def body():
+        d = BUILD / "fsdata"
+        shutil.rmtree(d, ignore_errors=True)
+        d.mkdir()
+        want = _wasmtime_files(d)
+        assert not any(d.iterdir())
+        code, out, err, nreq = _run_mgr(dut, t, ["run", "--stats", "--dir", f"{d}::/data",
+                                                 str(IMAGES / "files.wpu")])
+        dut._log.info(f"files: exit {code}, {nreq} requests; {err.decode().strip()[-200:]}")
+        assert (code, out) == (0, want), (code, out.decode()[-600:], err.decode()[-400:])
+        assert not any(d.iterdir()), list(d.iterdir())
+
+    await bridge(body)()
+
+
+@cocotb.test()
+async def demo(dut):
+    t = await _setup(dut)
+
+    def body():
+        code, out, err, nreq = _run_mgr(dut, t, ["demo", "--quick", str(IMAGES)])
+        for ln in out.decode().splitlines():
+            dut._log.info(ln)
+        assert code == 0 and b"R1 DEMO (native manager) PASS" in out, err[-800:]
+
+    await bridge(body)()
+
+
+def test_mgr_verilator():
+    from cocotb_tools.runner import get_runner
+    BUILD.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["make", "-s", "wasi-progs"], cwd=ROOT, check=True)
+    subprocess.run([sys.executable, str(ROOT / "tools" / "wpu_convert.py"),
+                    *[str(PROGS / f"{p}.wasm") for p in ("hello", "textstats", "primes", "snoop", "spin", "files")],
+                    "-o", str(IMAGES)], check=True, stdout=subprocess.DEVNULL)
+    cargo = os.environ.get("CARGO", str(Path.home() / ".cargo" / "bin" / "cargo"))
+    subprocess.run([cargo, "build", "-q", "--release"], cwd=MGR_DIR, check=True)
+    runner = get_runner("verilator")
+    runner.build(
+        sources=[ROOT / "rtl/core/wpu_isa_pkg.sv", ROOT / "rtl/core/wpu_ram2.sv",
+                 ROOT / "rtl/core/wpu_mcache.sv", ROOT / "rtl/core/wpu_fpu.sv",
+                 ROOT / "rtl/core/wpu_core.sv", ROOT / "rtl/shell/axi/axil_wpu.sv",
+                 ROOT / "tests/rtl/wpu_ddr_sim.sv", ROOT / "tests/rtl/wpu_shell_tb.sv"],
+        hdl_toplevel="wpu_shell_tb",
+        parameters=dict(BOARD, BUILD_ID=BUILD_ID),
+        build_args=["-Wall", "-Wno-DECLFILENAME", "--assert", "-O3", "--timing",
+                    "--timescale", "1ns/1ps", "--x-assign", "unique", "--x-initial", "unique"],
+        build_dir=BUILD,
+        always=True,
+    )
+    runner.test(hdl_toplevel="wpu_shell_tb", test_module="test_mgr", test_dir=Path(__file__).parent,
+                build_dir=BUILD, testcase=os.environ.get("WPU_TESTCASE") or None)

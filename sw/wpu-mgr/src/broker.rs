@@ -1,0 +1,141 @@
+//! The broker's side of a tenant's worker (D-066): start it, hand each host call to
+//! it through the mailbox, serve its memory requests, collect the answer.
+
+use std::io::Write;
+use std::os::unix::process::CommandExt;
+use std::process::{Child, Command, Stdio};
+
+use crate::guest::GuestMem;
+use crate::mbox::{self, Shared};
+use crate::regs::trap;
+use crate::worker::{EMPTY_ROOT, Setup};
+use crate::wpu::{Host, HostResult, Mem};
+
+pub struct WorkerHost {
+    child: Child,
+    mb: Shared,
+    mbfd: i32,
+    has_slice: bool,
+    pub memops: u64,
+}
+
+/// Each tenant's worker runs as its own user: UID_BASE + context.
+pub const UID_BASE: u32 = 61000;
+
+impl WorkerHost {
+    pub fn spawn(setup: &Setup, stdout: Stdio, stderr: Stdio) -> Result<WorkerHost, String> {
+        if setup.sandbox {
+            std::fs::create_dir_all(EMPTY_ROOT).map_err(|e| format!("{EMPTY_ROOT}: {e}"))?;
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(EMPTY_ROOT, std::fs::Permissions::from_mode(0o555)).ok();
+        }
+        let (mb, fd) = Shared::create("wpu-mailbox")?;
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let mut cmd = Command::new(exe);
+        cmd.arg("worker").env_clear().stdin(Stdio::piped()).stdout(stdout).stderr(stderr);
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::dup2(fd, 3) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL); // dies with the broker
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().map_err(|e| format!("start the worker: {e}"))?;
+        child.stdin.take().unwrap().write_all(&setup.encode()).map_err(|e| format!("worker setup: {e}"))?;
+        Ok(WorkerHost { child, mb, mbfd: fd, has_slice: setup.slice.1 > 0, memops: 0 })
+    }
+
+    fn alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    fn died(&mut self) -> HostResult {
+        let st = self.child.try_wait().ok().flatten();
+        HostResult::Fail(format!("its worker ended ({st:?})"))
+    }
+}
+
+impl Host for WorkerHost {
+    fn call(&mut self, idx: u32, args: &[u64], mem: &mut Mem) -> HostResult {
+        if args.len() > mbox::MAX_ARGS {
+            return HostResult::Trap(trap::IMPORT_DENIED);
+        }
+        {
+            let m = self.mb.m();
+            m.idx = idx;
+            m.nargs = args.len() as u32;
+            m.args[..args.len()].copy_from_slice(args);
+            m.mem_size = mem.size();
+            m.direct = (self.has_slice && mem.direct()) as u32;
+            m.dirty = 0;
+        }
+        self.mb.post(mbox::CALL);
+        loop {
+            let pid = self.child.id() as i32;
+            let alive = move || unsafe {
+                // exited (even unreaped)? WNOWAIT leaves it for `Child::wait`
+                let mut si: libc::siginfo_t = std::mem::zeroed();
+                libc::waitid(libc::P_PID, pid as libc::id_t, &mut si,
+                             libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) == 0 && si.si_pid() == 0
+            };
+            match self.mb.wait(&[mbox::MEMOP, mbox::DONE], &alive) {
+                None => return self.died(),
+                Some(mbox::DONE) => break,
+                Some(_) => {
+                    // a memory request: within the call's memory, at most the data area
+                    self.memops += 1;
+                    let m = self.mb.m();
+                    let (a, n) = (m.m_addr, (m.m_len as usize).min(mbox::DATA));
+                    let ok = if m.m_op == mbox::M_READ {
+                        match mem.read(a, n) {
+                            Ok(v) => {
+                                m.data[..n].copy_from_slice(&v);
+                                true
+                            }
+                            Err(_) => false,
+                        }
+                    } else {
+                        mem.write(a, &m.data[..n]).is_ok()
+                    };
+                    m.m_fault = !ok as u32;
+                    self.mb.post(mbox::MEMDONE);
+                }
+            }
+        }
+        if !self.alive() {
+            return self.died();
+        }
+        let m = self.mb.m();
+        if m.dirty != 0 {
+            mem.mark_dirty();
+        }
+        let r = match m.status {
+            mbox::R_OK => HostResult::Ok(m.results[..(m.nres as usize).min(mbox::MAX_RESULTS)].to_vec()),
+            mbox::R_EXIT => HostResult::Exit(m.code),
+            _ => HostResult::Trap(m.code),
+        };
+        m.state.store(mbox::IDLE, std::sync::atomic::Ordering::Release);
+        r
+    }
+}
+
+impl Drop for WorkerHost {
+    fn drop(&mut self) {
+        self.mb.post(mbox::QUIT);
+        let t0 = std::time::Instant::now();
+        while matches!(self.child.try_wait(), Ok(None)) {
+            if t0.elapsed().as_millis() > 200 {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                break;
+            }
+            std::thread::yield_now();
+        }
+        unsafe {
+            libc::munmap(self.mb.0 as *mut _, mbox::SIZE);
+            libc::close(self.mbfd);
+        }
+    }
+}
