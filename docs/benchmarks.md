@@ -168,3 +168,24 @@ A float operation through the manager costs about 4,000 times what a hardware un
 would (3–5 cycles), so floats go into the core next (see `roadmap.md`). WASI calls
 cost 150–300 µs each, almost all of it in Python and per-word MMIO. The native
 manager and direct DDR access are what reduce that.
+
+## R1: the float unit on the board (2026-12-13, BUILD 0eb06366, 100 MHz)
+
+The same `fsum` (4,000 f64 operations), now as native float instructions run by
+`wpu_fpu` (D-064):
+
+| | Through the manager | On the core |
+|---|---|---|
+| `fsum` wall time | 614 ms | 1.6 ms |
+| core time | 0.66 ms | 0.90 ms (90,000 cycles) |
+| per float operation | 153 µs | about 0.2 µs, loop included |
+
+Cost of the unit:
+- **Area:** +4,708 LUTs (23,639 → 28,347, 40 % of the xczu3eg), +1,483 registers,
+  19 DSPs in all, no block RAM.
+- **Timing:** WNS falls from +0.096 ns to +0.013 ns at 100 MHz. The critical path is
+  not in the FPU: it runs from the code RAM to the fetch enable (23 levels). The
+  extra logic made placement tighter.
+
+The R1 demo passes with this build; the C and Rust tenants now compute their floats
+on the core.

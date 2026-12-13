@@ -133,6 +133,13 @@ file system yet. An unmodified C program (wasi-sdk 35, `-O2`, libc, malloc, qsor
 printf of floats) and a Rust program (1.100, `wasm32-wasip1`, std, HashMap, f64) give
 Wasmtime's output.
 
+**Floats in hardware (2026-12-13, D-064).** The core's float unit runs every f32/f64
+operation; the manager's float import stays as an option (`host_float=True`). On the
+board (BUILD 0eb06366, WNS +0.013 ns, 28,347 LUTs) the R1 demo passes and 4,000 f64
+operations take 1.6 ms instead of 614 ms (`benchmarks.md`). Next: the native manager
+in Rust (D-065), privilege-separated into a broker and one sandboxed worker per
+tenant (D-066), then the file system in the workers.
+
 **On the board (2026-12-13, BUILD 07a86583, 100 MHz, WNS +0.096 ns, 23,639 LUTs,
 13,793 FFs, 188.5 of 216 BRAM36).** `make board-wasi`: seven tenants at once, one per
 hardware context:
