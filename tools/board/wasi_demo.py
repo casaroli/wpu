@@ -47,7 +47,8 @@ class Run:
         self.out: list[bytes] = []
         self.wasi = Wasi(args=self.argv, env={"USER": "wpu"}, stdin=self.stdin,
                          stdout=self.out.append, stderr=self.out.append,
-                         clock=lambda: 1_800_000_000 * 10**9, random=lambda n: bytes(n))
+                         clock=lambda: 1_800_000_000 * 10**9,
+                         random=lambda n: bytes((37 * i + 11) & 255 for i in range(n)))
         self.result = None
         self.seconds = 0.0
         self.p = None

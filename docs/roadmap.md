@@ -133,6 +133,19 @@ file system yet. An unmodified C program (wasi-sdk 35, `-O2`, libc, malloc, qsor
 printf of floats) and a Rust program (1.100, `wasm32-wasip1`, std, HashMap, f64) give
 Wasmtime's output.
 
+**On the board (2026-12-13, BUILD 07a86583, 100 MHz, WNS +0.096 ns, 23,639 LUTs,
+13,793 FFs, 188.5 of 216 BRAM36).** `make board-wasi`: seven tenants at once, one per
+hardware context:
+- the C program twice and the Rust program twice (unmodified, wasi-sdk 35 / Rust 1.100);
+- the hand-written `hello.wat`;
+- `snoop`, which walks out of its memory: trapped `OOB_MEMORY`;
+- `spin`, which never stops: stopped by its fuel (200 M instructions, 4.0 s).
+
+Every well-behaved tenant printed exactly what it prints alone. Fence blocks 0, DDR
+window errors 0. The 512 KiB code pool needed `cascade_height = 2` on the block RAMs
+(eight-deep cascades missed timing by 0.96 ns). **Still open for R1:** file system,
+exact replay of WASI, direct DDR access for the manager, the native manager.
+
 ## 5. R1 to R3: core features
 
 ### 5.1 Profile v1: what toolchains emit by default (D-057)
