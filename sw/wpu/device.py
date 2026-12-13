@@ -66,6 +66,8 @@ DBG_NAMES = {1: "BRK", 2: "STEP", 3: "STOP", 4: "HALT", 5: "BREAKPOINT", 6: "WAT
              7: "ENTRY"}
 CORE_ID = 0x57505531
 VERSION = 6
+IC_SPREAD = 64 << 10      # carve(): spread code bases over an instruction cache this size
+
 CAPS = ("CODE_MAX", "STACK_MAX", "CSTACK_MAX", "GLOBALS_MAX", "TABLE_MAX", "MEM_MAX")
 # pool -> (region address, bytes per unit, base register, limit register)
 POOLS = {"CODE_MAX": (CODE, 1, "CODE_BASE", "CODE_LEN"),
@@ -266,8 +268,13 @@ class Wpu:
         Keyword limits (e.g. STACK_MAX=2048) cap a context's share of that pool."""
         n = n or self.nctx
         out = []
+        share = {k: min(limit.get(k, 1 << 62), self.caps[k] // n) for k in CAPS}
+        # code shares a multiple of the instruction cache (64 KiB) apart would put every
+        # context's code on the same cache lines: shorten them so the bases spread over it
+        if n > 1 and share["CODE_MAX"] > IC_SPREAD:
+            share["CODE_MAX"] -= (-(-IC_SPREAD // n) + 3) & ~3
         for d in self.contexts[:n]:
-            d.allocate({k: min(limit.get(k, 1 << 62), self.caps[k] // n) for k in CAPS})
+            d.allocate(dict(share))
             out.append(d)
         return out
 

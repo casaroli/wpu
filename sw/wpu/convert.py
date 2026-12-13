@@ -418,35 +418,53 @@ def _elem_segment(s: Reader, m: Module, permissive: bool) -> None:
 
 
 def _const_expr(s: Reader, vt: int, m: Module) -> int:
-    op = s.byte()
-    if op == 0x41:
-        v, t = s.s32() & 0xFFFF_FFFF, I32
-    elif op == 0x42:
-        v, t = s.s64() & 0xFFFF_FFFF_FFFF_FFFF, I64
-    elif op == 0x23:
-        raise Unsupported("global.get in a constant expression needs imported globals, "
-                          "which are not in profile v0")
-    elif op in (0xD0, 0xD2):
-        if op == 0xD0:
-            s.byte()                           # heap type
+    """A constant expression (Wasm 3.0, with extended constants): i32/i64/f32/f64
+    constants, i32/i64 add, sub and mul, and global.get of an immutable global defined
+    before this point (there are no imported globals). Reference constants are opaque
+    in permissive (test) mode."""
+    M = {I32: 0xFFFF_FFFF, I64: 0xFFFF_FFFF_FFFF_FFFF}
+    arith = {0x6A: (I32, "add"), 0x6B: (I32, "sub"), 0x6C: (I32, "mul"),
+             0x7C: (I64, "add"), 0x7D: (I64, "sub"), 0x7E: (I64, "mul")}
+    st: list[tuple[int, int]] = []
+    while True:
+        op = s.byte()
+        if op == 0x0B:
+            break
+        if op == 0x41:
+            st.append((s.s32() & M[I32], I32))
+        elif op == 0x42:
+            st.append((s.s64() & M[I64], I64))
+        elif op in (0x43, 0x44):
+            n = 4 if op == 0x43 else 8
+            st.append((int.from_bytes(s.bytes(n), "little"), F32 if op == 0x43 else F64))
+        elif op == 0x23:
+            idx = s.u32()
+            if idx >= len(m.globals):
+                raise InvalidModule(f"unknown global {idx} in a constant expression")
+            g = m.globals[idx]
+            if g.mutable:
+                raise InvalidModule("constant expression reads a mutable global")
+            st.append((g.init, g.valtype))
+        elif op in arith:
+            t, what = arith[op]
+            if len(st) < 2 or st[-1][1] != t or st[-2][1] != t:
+                raise InvalidModule("type mismatch in constant expression")
+            (a, _), (b, _) = st[-2], st[-1]
+            v = a + b if what == "add" else a - b if what == "sub" else a * b
+            st[-2:] = [(v & M[t], t)]
+        elif op in (0xD0, 0xD2):
+            if op == 0xD0:
+                s.byte()                           # heap type
+            else:
+                s.u32()                            # function index
+            if not s.permissive:
+                raise Unsupported("reference constants (reference types) are not in profile v0")
+            st.append((0, vt))                     # opaque in permissive (test) mode
         else:
-            s.u32()                            # function index
-        if not s.permissive:
-            raise Unsupported("reference constants (reference types) are not in profile v0")
-        v, t = 0, vt                           # opaque in permissive (test) mode
-    elif op in (0x43, 0x44):
-        n = 4 if op == 0x43 else 8
-        v, t = int.from_bytes(s.bytes(n), "little"), (F32 if op == 0x43 else F64)
-    else:
-        raise InvalidModule(f"bad constant expression opcode {op:#x}")
-    nxt = s.byte()
-    if nxt != 0x0B:
-        if nxt in (0x23, 0x41, 0x42, 0x6A, 0x6B, 0x6C, 0x7C, 0x7D, 0x7E):
-            raise Unsupported("extended constant expressions are not in profile v0")
-        raise InvalidModule("constant expression must end after one constant")
-    if t != vt:
+            raise InvalidModule(f"bad constant expression opcode {op:#x}")
+    if len(st) != 1 or st[0][1] != vt:
         raise InvalidModule("type mismatch in constant expression")
-    return v
+    return st[0][0]
 
 
 # ============================================================================ emitter
