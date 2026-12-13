@@ -1,0 +1,56 @@
+#!/bin/bash
+# wpu-usbnet: the Ultra96's USB device port as a point-to-point link to the host.
+# Installed by boards/ultra96v2/os/install.sh; usbgadget.service runs it at boot
+# (in place of PYNQ's usbgadget, which flips between RNDIS and ECM across boots and
+# gives the link new MAC addresses every time).
+#
+# One NCM network function (Linux's cdc_ncm on the host) with fixed, locally
+# administered MAC addresses, so the host sees the same interface every boot, and a
+# serial port (ACM). The board is 192.168.3.1/24; the host profile
+# (boards/ultra96v2/os/host-usbnet.sh) is 192.168.3.2. No gateway on this link: the
+# board's default route stays on Wi-Fi (LAN).
+#
+# It binds the gadget once, at boot. Never unbind or rebind it on a running board:
+# that wedges the controller; power-cycle instead.
+set -eu
+
+BOARD_MAC=02:57:50:55:00:01     # usb0 on the board
+HOST_MAC=02:57:50:55:00:02      # the host's side (its NetworkManager profile matches it)
+ADDR=192.168.3.1/24
+
+G=/sys/kernel/config/usb_gadget/g
+mountpoint -q /sys/kernel/config || mount -t configfs none /sys/kernel/config
+if [ -e "$G/UDC" ] && [ -n "$(cat "$G/UDC")" ]; then
+    echo "wpu-usbnet: gadget already bound; leaving it" >&2
+else
+    mkdir -p "$G"
+    cd "$G"
+    echo 0x03FD > idVendor            # Xilinx
+    echo 0x010E > idProduct
+    echo 0x0100 > bcdDevice
+    echo 0x0200 > bcdUSB
+    echo 0xEF > bDeviceClass          # composite with interface associations
+    echo 0x02 > bDeviceSubClass
+    echo 0x01 > bDeviceProtocol
+    mkdir -p strings/0x409
+    echo "0000"              > strings/0x409/serialnumber
+    echo "Xilinx Inc."       > strings/0x409/manufacturer
+    echo "Ultra96 WPU link"  > strings/0x409/product
+
+    mkdir -p functions/ncm.usb0 functions/acm.usb0
+    echo "$BOARD_MAC" > functions/ncm.usb0/dev_addr
+    echo "$HOST_MAC"  > functions/ncm.usb0/host_addr
+
+    mkdir -p configs/c.1/strings/0x409
+    echo "NCM + serial" > configs/c.1/strings/0x409/configuration
+    echo 250 > configs/c.1/MaxPower
+    [ -e configs/c.1/ncm.usb0 ] || ln -s functions/ncm.usb0 configs/c.1/
+    [ -e configs/c.1/acm.usb0 ] || ln -s functions/acm.usb0 configs/c.1/
+
+    udevadm settle -t 5 || :
+    ls /sys/class/udc/ | head -n1 > UDC
+fi
+
+IF=$(cat "$G/functions/ncm.usb0/ifname")
+ip addr replace "$ADDR" dev "$IF"
+ip link set "$IF" up
