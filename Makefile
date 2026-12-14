@@ -11,7 +11,7 @@
 #   make wpu           M4: build the 8-context overlay for the Ultra96-v2 (Vivado, batch)
 #   make board-test    M4: copy the overlay and tests to the board and run them there
 #   make board-notebook M4: install the demo notebook in the board's Jupyter and execute it
-#   make wasi-progs    R1: build the WASI demo programs (wasi-sdk, cargo)
+#   make wasi-progs    R1/R2: build the WASI demo programs (wasi-sdk, cargo), threaded ones too
 #   make board-wasi    R1: run unmodified WASI programs, several tenants at once, on the board
 #   make board-mgr     R1: the same demo, and the host-call benchmark, under the native manager
 #   make board-mgrd    R1: install wpu-mgrd, wpu-run and binfmt_misc: ./prog.wasm on the board
@@ -134,7 +134,20 @@ $(BOARD_DIR)/wasi/primes.wasm: tests/wasi/primes/Cargo.toml tests/wasi/primes/sr
 	      --target-dir build/wasi-cargo
 	cp build/wasi-cargo/wasm32-wasip1/release/primes.wasm $@
 
-wasi-progs: $(WASI_PROGS)
+# R2: threaded programs (wasm32-wasip1-threads, D-074); not in WASI_PROGS until the
+# WPU runs threads, so the R1 board targets leave them out
+THREAD_PROGS := $(BOARD_DIR)/wasi/pthreads.wasm $(BOARD_DIR)/wasi/threads.wasm
+$(BOARD_DIR)/wasi/pthreads.wasm: tests/wasi/pthreads.c
+	@mkdir -p $(@D)
+	$(WASI_SDK)/bin/clang --target=wasm32-wasip1-threads -pthread -O2 \
+	      -Wl,--max-memory=67108864 -o $@ $<
+$(BOARD_DIR)/wasi/threads.wasm: tests/wasi/threads/Cargo.toml tests/wasi/threads/src/main.rs
+	@mkdir -p $(@D)
+	$(CARGO) build -q --release --target wasm32-wasip1-threads --manifest-path $< \
+	      --target-dir build/wasi-cargo
+	cp build/wasi-cargo/wasm32-wasip1-threads/release/threads.wasm $@
+
+wasi-progs: $(WASI_PROGS) $(THREAD_PROGS)
 .PHONY: wasi-progs
 
 # R1: the native manager (sw/wpu-mgr, D-065) and the programs it loads (converted here)

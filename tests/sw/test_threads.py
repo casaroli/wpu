@@ -1,0 +1,198 @@
+"""Threads on the reference model (R2, D-074..D-077): wait/notify semantics, the
+scheduler, and unmodified threaded C and Rust programs (wasm32-wasip1-threads).
+
+The atomic instructions themselves are covered by the threads spec tests
+(build/spec/json/threads-*, tests/sw/test_spec.py)."""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+import wasmtime
+
+from wpu.convert import convert
+from wpu.isa import Trap
+from wpu.model import TrapError
+from wpu.threads import Deadlock, Threads
+from wpu.wasi import Wasi
+
+ROOT = Path(__file__).resolve().parents[2]
+WASI_SDK = Path("/opt/wasi-sdk")
+PAGE = 65536
+
+
+def _threads(wat: str, **kw) -> Threads:
+    img = convert(wasmtime.wat2wasm(wat))
+    return Threads(img, Wasi(args=["t"]), **kw)
+
+
+def _u32s(th: Threads, addr: int, n: int) -> list[int]:
+    return [int.from_bytes(th.memory[addr + 4 * i:addr + 4 * i + 4], "little")
+            for i in range(n)]
+
+
+# Three threads wait on address 0; main wakes them one notify at a time.
+# Memory: [0] the futex word, [4] threads that arrived, [8] wake counter, [12] done,
+# [16..] each thread's wait result, [32..] the order it was woken in.
+WAKE = """
+(module
+  (import "wasi" "thread-spawn" (func $spawn (param i32) (result i32)))
+  (memory (export "memory") 1 1 shared)
+  (func (export "wasi_thread_start") (param $tid i32) (param $i i32)
+    (local $r i32)
+    ;; arrive, in order: thread i waits until i threads have arrived
+    (block $go (loop $l
+      (br_if $go (i32.eq (i32.atomic.load (i32.const 4)) (local.get $i)))
+      (br $l)))
+    (drop (i32.atomic.rmw.add (i32.const 4) (i32.const 1)))
+    (local.set $r (memory.atomic.wait32 (i32.const 0) (i32.const 0) (i64.const -1)))
+    (i32.store (i32.add (i32.const 16) (i32.shl (local.get $i) (i32.const 2))) (local.get $r))
+    (i32.store (i32.add (i32.const 32) (i32.shl (local.get $i) (i32.const 2)))
+               (i32.atomic.rmw.add (i32.const 8) (i32.const 1)))
+    (drop (i32.atomic.rmw.add (i32.const 12) (i32.const 1))))         ;; done
+  (func (export "_start")
+    (local $woken i32)
+    (drop (call $spawn (i32.const 0)))
+    (drop (call $spawn (i32.const 1)))
+    (drop (call $spawn (i32.const 2)))
+    (block $done (loop $l
+      (local.set $woken (i32.add (local.get $woken)
+                                 (memory.atomic.notify (i32.const 0) (i32.const 1))))
+      (br_if $done (i32.eq (local.get $woken) (i32.const 3)))
+      (br $l)))
+    ;; wait until every thread has recorded its result
+    (block $all (loop $l
+      (br_if $all (i32.eq (i32.atomic.load (i32.const 12)) (i32.const 3)))
+      (br $l))))
+)
+"""
+
+
+def test_wait_notify_wakes_oldest_first():
+    th = _threads(WAKE, quantum=16)
+    assert th.run() == 0
+    assert _u32s(th, 16, 3) == [0, 0, 0]          # every wait returned "ok"
+    assert _u32s(th, 32, 3) == [0, 1, 2]          # woken in the order they waited
+    assert th.waits == 3 and th.woken == 3
+
+
+TIMED = """
+(module
+  (memory (export "memory") 1 1 shared)
+  (func (export "_start")
+    (i32.store (i32.const 16) (memory.atomic.wait32 (i32.const 0) (i32.const 0)
+                                                    (i64.const 1000000)))     ;; 1 ms
+    (i32.store (i32.const 20) (memory.atomic.wait64 (i32.const 8) (i64.const 1)
+                                                    (i64.const -1)))          ;; not equal
+    (i32.store (i32.const 24) (memory.atomic.wait32 (i32.const 0) (i32.const 0)
+                                                    (i64.const 0))))          ;; no wait
+)
+"""
+
+
+def test_wait_results():
+    th = _threads(TIMED)
+    assert th.run() == 0
+    assert _u32s(th, 16, 3) == [2, 1, 2]           # timed out, not-equal, timed out
+    assert th.timeouts == 1
+
+
+def test_deadlock_is_reported():
+    th = _threads("""(module (memory 1 1 shared)
+      (func (export "_start")
+        (drop (memory.atomic.wait32 (i32.const 0) (i32.const 0) (i64.const -1)))))""")
+    with pytest.raises(Deadlock):
+        th.run()
+
+
+def test_wait_on_unshared_memory_traps():
+    th = _threads("""(module (memory 1 1)
+      (func (export "_start")
+        (drop (memory.atomic.wait32 (i32.const 0) (i32.const 1) (i64.const 0)))))""")
+    with pytest.raises(TrapError) as e:
+        th.run()
+    assert e.value.code == Trap.UNREACHABLE
+
+
+def test_unaligned_atomic_traps_before_bounds():
+    th = _threads("""(module (memory 1 1 shared)
+      (func (export "_start") (drop (i32.atomic.load (i32.const 65535)))))""")
+    with pytest.raises(TrapError) as e:
+        th.run()
+    assert e.value.code == Trap.UNALIGNED_ATOMIC
+
+
+# ---------------------------------------------------------------- real programs
+def _work(i: int) -> int:
+    x = i
+    for _ in range(16):
+        x = (x * 6364136223846793005 + 1442695040888963407) & (1 << 64) - 1
+    return x >> 40
+
+
+def _run(wasm: bytes, args: list[str], **kw) -> tuple[int, str, Threads]:
+    out = bytearray()
+    w = Wasi(args=["prog", *args], stdout=out.extend, stderr=out.extend)
+    th = Threads(convert(wasm), w, max_pages=4096, **kw)
+    return th.run(), out.decode(), th
+
+
+@pytest.fixture(scope="module")
+def pthreads(tmp_path_factory) -> bytes:
+    if not (WASI_SDK / "share/wasi-sysroot/lib/wasm32-wasip1-threads").exists():
+        pytest.skip("wasi-sdk with the wasm32-wasip1-threads sysroot is needed")
+    dst = tmp_path_factory.mktemp("threads") / "pthreads.wasm"
+    subprocess.run([str(WASI_SDK / "bin/clang"), "--target=wasm32-wasip1-threads", "-pthread",
+                    "-O2", "-Wl,--max-memory=67108864", "-o", str(dst),
+                    str(ROOT / "tests/wasi/pthreads.c")], check=True)
+    return dst.read_bytes()
+
+
+@pytest.mark.parametrize("t,n", [(1, 300), (4, 1000), (8, 1000)])
+def test_pthreads(pthreads, t, n):
+    code, out, th = _run(pthreads, [str(t), str(n)])
+    total = sum(_work(i) for i in range(n))
+    assert code == 0
+    assert out == f"{t} threads, {n} items ({n} by the workers): sum {total}, correct\n"
+    assert th.max_live == t + 1
+    if t > 1:
+        assert th.waits > 0                         # the mutex was contended
+
+
+def test_pthreads_is_deterministic(pthreads):
+    a = _run(pthreads, ["4", "500"], trace_switches=True)[2]
+    b = _run(pthreads, ["4", "500"], trace_switches=True)[2]
+    assert a.log == b.log and a.waits == b.waits
+
+
+def test_rust_threads():
+    wasm = ROOT / "build/board/wasi/threads.wasm"
+    if not wasm.exists():
+        pytest.skip("make build/board/wasi/threads.wasm first (Rust wasm32-wasip1-threads)")
+    code, out, th = _run(wasm.read_bytes(), ["8", "1000"])
+    assert code == 0
+    assert out == f"8 threads, 1000 items: sum {sum(_work(i) for i in range(1000))}, correct\n"
+    assert th.max_live == 9
+
+
+SPAWN3 = """
+(module
+  (import "wasi" "thread-spawn" (func $spawn (param i32) (result i32)))
+  (memory (export "memory") 1 1 shared)
+  (func (export "wasi_thread_start") (param i32 i32))
+  (func (export "_start")
+    (i32.store (i32.const 0) (call $spawn (i32.const 0)))
+    (i32.store (i32.const 4) (call $spawn (i32.const 0)))
+    (i32.store (i32.const 8) (call $spawn (i32.const 0))))
+)
+"""
+
+
+def test_thread_limit():
+    """thread-spawn returns ids from 1, and a negative number past the limit."""
+    th = _threads(SPAWN3, max_threads=3)          # main and two more
+    assert th.run() == 0
+    assert _u32s(th, 0, 3) == [1, 2, 0xFFFF_FFFF]

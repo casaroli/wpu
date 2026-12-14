@@ -132,6 +132,23 @@ The `if` instruction becomes `BR_UNLESS`; `else` becomes a `BR` to the end.
 `ea + size ≤ mem_bytes`. A is the alignment hint and is ignored.
 `MEMORY_GROW` is host-assisted: the manager decides, and the result is logged.
 
+### Atomics (R2, D-075)
+Classes `ATOM` and `RMW` access memory like `LOAD` and `STORE` (A = alignment hint,
+B = offset) with two differences: the effective address must be a multiple of the
+access size, or the instruction traps `UNALIGNED_ATOMIC`, and this is checked
+**before** the bounds. Atomic loads zero-extend. A read-modify-write and `CMPXCHG`
+push the old value; `CMPXCHG` compares it with the expected operand wrapped to the
+access size. On one core every instruction is atomic, because contexts switch only
+between instructions; `ATOMIC_FENCE` does nothing.
+
+`MEMORY_ATOMIC_WAIT32/64` (operands: address, expected, timeout in ns, signed):
+result 1 if the value differs, 2 if it is equal and the timeout is 0; otherwise the
+instruction retires with result 0 and the context waits on the address until a
+`MEMORY_ATOMIC_NOTIFY` on it wakes it (a timeout is the host's: it writes 2 over
+the result). `NOTIFY` (address, count) wakes up to `count` waiters on the address,
+oldest first, and pushes how many it woke. The converter turns a wait on a memory
+that is not shared into `UNREACHABLE` (the spec traps there).
+
 ### Instantiation (manager, D-033)
 The image's table starts all-null. Active **element segments** are applied
 first, then **data segments**, then the start function runs: the Wasm 2.0 order.
@@ -391,6 +408,83 @@ traffic around `i32.add` is the classic stack-machine overhead.
 | 24 | `0x188` | `I64_TRUNC_SAT_F64_S` | WPU only | – | −1 +1 |
 | 25 | `0x198` | `I64_TRUNC_SAT_F64_U` | WPU only | – | −1 +1 |
 
+**ATOM** (class 9)
+
+| op | opcode (bits 11:2) | name | from Wasm | fields | stack |
+|---|---|---|---|---|---|
+| 0 | `0x009` | `I32_ATOMIC_LOAD8_U` | `0xFE12` | AB | −1 +1 |
+| 1 | `0x019` | `I32_ATOMIC_LOAD16_U` | `0xFE13` | AB | −1 +1 |
+| 2 | `0x029` | `I32_ATOMIC_LOAD` | `0xFE10` | AB | −1 +1 |
+| 4 | `0x049` | `I64_ATOMIC_LOAD8_U` | `0xFE14` | AB | −1 +1 |
+| 5 | `0x059` | `I64_ATOMIC_LOAD16_U` | `0xFE15` | AB | −1 +1 |
+| 6 | `0x069` | `I64_ATOMIC_LOAD32_U` | `0xFE16` | AB | −1 +1 |
+| 7 | `0x079` | `I64_ATOMIC_LOAD` | `0xFE11` | AB | −1 +1 |
+| 8 | `0x089` | `I32_ATOMIC_STORE8` | `0xFE19` | AB | −2 +0 |
+| 9 | `0x099` | `I32_ATOMIC_STORE16` | `0xFE1A` | AB | −2 +0 |
+| 10 | `0x0A9` | `I32_ATOMIC_STORE` | `0xFE17` | AB | −2 +0 |
+| 12 | `0x0C9` | `I64_ATOMIC_STORE8` | `0xFE1B` | AB | −2 +0 |
+| 13 | `0x0D9` | `I64_ATOMIC_STORE16` | `0xFE1C` | AB | −2 +0 |
+| 14 | `0x0E9` | `I64_ATOMIC_STORE32` | `0xFE1D` | AB | −2 +0 |
+| 15 | `0x0F9` | `I64_ATOMIC_STORE` | `0xFE18` | AB | −2 +0 |
+| 16 | `0x109` | `I32_ATOMIC_RMW8_CMPXCHG_U` | `0xFE4A` | AB | −3 +1 |
+| 17 | `0x119` | `I32_ATOMIC_RMW16_CMPXCHG_U` | `0xFE4B` | AB | −3 +1 |
+| 18 | `0x129` | `I32_ATOMIC_RMW_CMPXCHG` | `0xFE48` | AB | −3 +1 |
+| 20 | `0x149` | `I64_ATOMIC_RMW8_CMPXCHG_U` | `0xFE4C` | AB | −3 +1 |
+| 21 | `0x159` | `I64_ATOMIC_RMW16_CMPXCHG_U` | `0xFE4D` | AB | −3 +1 |
+| 22 | `0x169` | `I64_ATOMIC_RMW32_CMPXCHG_U` | `0xFE4E` | AB | −3 +1 |
+| 23 | `0x179` | `I64_ATOMIC_RMW_CMPXCHG` | `0xFE49` | AB | −3 +1 |
+| 26 | `0x1A9` | `MEMORY_ATOMIC_WAIT32` | `0xFE01` | AB | −3 +1 |
+| 31 | `0x1F9` | `MEMORY_ATOMIC_WAIT64` | `0xFE02` | AB | −3 +1 |
+| 34 | `0x229` | `MEMORY_ATOMIC_NOTIFY` | `0xFE00` | AB | −2 +1 |
+| 40 | `0x289` | `ATOMIC_FENCE` | `0xFE03` | – | −0 +0 |
+
+**RMW** (class 10)
+
+| op | opcode (bits 11:2) | name | from Wasm | fields | stack |
+|---|---|---|---|---|---|
+| 0 | `0x00A` | `I32_ATOMIC_RMW8_ADD_U` | `0xFE20` | AB | −2 +1 |
+| 1 | `0x01A` | `I32_ATOMIC_RMW16_ADD_U` | `0xFE21` | AB | −2 +1 |
+| 2 | `0x02A` | `I32_ATOMIC_RMW_ADD` | `0xFE1E` | AB | −2 +1 |
+| 4 | `0x04A` | `I64_ATOMIC_RMW8_ADD_U` | `0xFE22` | AB | −2 +1 |
+| 5 | `0x05A` | `I64_ATOMIC_RMW16_ADD_U` | `0xFE23` | AB | −2 +1 |
+| 6 | `0x06A` | `I64_ATOMIC_RMW32_ADD_U` | `0xFE24` | AB | −2 +1 |
+| 7 | `0x07A` | `I64_ATOMIC_RMW_ADD` | `0xFE1F` | AB | −2 +1 |
+| 8 | `0x08A` | `I32_ATOMIC_RMW8_SUB_U` | `0xFE27` | AB | −2 +1 |
+| 9 | `0x09A` | `I32_ATOMIC_RMW16_SUB_U` | `0xFE28` | AB | −2 +1 |
+| 10 | `0x0AA` | `I32_ATOMIC_RMW_SUB` | `0xFE25` | AB | −2 +1 |
+| 12 | `0x0CA` | `I64_ATOMIC_RMW8_SUB_U` | `0xFE29` | AB | −2 +1 |
+| 13 | `0x0DA` | `I64_ATOMIC_RMW16_SUB_U` | `0xFE2A` | AB | −2 +1 |
+| 14 | `0x0EA` | `I64_ATOMIC_RMW32_SUB_U` | `0xFE2B` | AB | −2 +1 |
+| 15 | `0x0FA` | `I64_ATOMIC_RMW_SUB` | `0xFE26` | AB | −2 +1 |
+| 16 | `0x10A` | `I32_ATOMIC_RMW8_AND_U` | `0xFE2E` | AB | −2 +1 |
+| 17 | `0x11A` | `I32_ATOMIC_RMW16_AND_U` | `0xFE2F` | AB | −2 +1 |
+| 18 | `0x12A` | `I32_ATOMIC_RMW_AND` | `0xFE2C` | AB | −2 +1 |
+| 20 | `0x14A` | `I64_ATOMIC_RMW8_AND_U` | `0xFE30` | AB | −2 +1 |
+| 21 | `0x15A` | `I64_ATOMIC_RMW16_AND_U` | `0xFE31` | AB | −2 +1 |
+| 22 | `0x16A` | `I64_ATOMIC_RMW32_AND_U` | `0xFE32` | AB | −2 +1 |
+| 23 | `0x17A` | `I64_ATOMIC_RMW_AND` | `0xFE2D` | AB | −2 +1 |
+| 24 | `0x18A` | `I32_ATOMIC_RMW8_OR_U` | `0xFE35` | AB | −2 +1 |
+| 25 | `0x19A` | `I32_ATOMIC_RMW16_OR_U` | `0xFE36` | AB | −2 +1 |
+| 26 | `0x1AA` | `I32_ATOMIC_RMW_OR` | `0xFE33` | AB | −2 +1 |
+| 28 | `0x1CA` | `I64_ATOMIC_RMW8_OR_U` | `0xFE37` | AB | −2 +1 |
+| 29 | `0x1DA` | `I64_ATOMIC_RMW16_OR_U` | `0xFE38` | AB | −2 +1 |
+| 30 | `0x1EA` | `I64_ATOMIC_RMW32_OR_U` | `0xFE39` | AB | −2 +1 |
+| 31 | `0x1FA` | `I64_ATOMIC_RMW_OR` | `0xFE34` | AB | −2 +1 |
+| 32 | `0x20A` | `I32_ATOMIC_RMW8_XOR_U` | `0xFE3C` | AB | −2 +1 |
+| 33 | `0x21A` | `I32_ATOMIC_RMW16_XOR_U` | `0xFE3D` | AB | −2 +1 |
+| 34 | `0x22A` | `I32_ATOMIC_RMW_XOR` | `0xFE3A` | AB | −2 +1 |
+| 36 | `0x24A` | `I64_ATOMIC_RMW8_XOR_U` | `0xFE3E` | AB | −2 +1 |
+| 37 | `0x25A` | `I64_ATOMIC_RMW16_XOR_U` | `0xFE3F` | AB | −2 +1 |
+| 38 | `0x26A` | `I64_ATOMIC_RMW32_XOR_U` | `0xFE40` | AB | −2 +1 |
+| 39 | `0x27A` | `I64_ATOMIC_RMW_XOR` | `0xFE3B` | AB | −2 +1 |
+| 40 | `0x28A` | `I32_ATOMIC_RMW8_XCHG_U` | `0xFE43` | AB | −2 +1 |
+| 41 | `0x29A` | `I32_ATOMIC_RMW16_XCHG_U` | `0xFE44` | AB | −2 +1 |
+| 42 | `0x2AA` | `I32_ATOMIC_RMW_XCHG` | `0xFE41` | AB | −2 +1 |
+| 44 | `0x2CA` | `I64_ATOMIC_RMW8_XCHG_U` | `0xFE45` | AB | −2 +1 |
+| 45 | `0x2DA` | `I64_ATOMIC_RMW16_XCHG_U` | `0xFE46` | AB | −2 +1 |
+| 46 | `0x2EA` | `I64_ATOMIC_RMW32_XCHG_U` | `0xFE47` | AB | −2 +1 |
+| 47 | `0x2FA` | `I64_ATOMIC_RMW_XCHG` | `0xFE42` | AB | −2 +1 |
+
 **Trap codes**
 
 | code | name |
@@ -414,4 +508,5 @@ traffic around `i32.add` is the classic stack-machine overhead.
 | 16 | `IMPORT_DENIED` |
 | 17 | `CODE_OOB` |
 | 18 | `ILLEGAL_OP` |
+| 19 | `UNALIGNED_ATOMIC` |
 <!-- END GENERATED: opcodes -->

@@ -16,7 +16,10 @@ from wpu.image import I32, I64, NULL_PC, DataSegment, Func, FuncType, Global, Im
 
 from .record import Call, Record
 
-OPS = sorted(isa.OPS.values(), key=lambda o: o.code)
+# ATOM/RMW (R2) join when the core executes them (R2 phase 2); until then the hardware
+# traps them ILLEGAL_OP while the model runs them
+OPS = sorted((o for o in isa.OPS.values() if o.cls not in (isa.Cls.ATOM, isa.Cls.RMW)),
+             key=lambda o: o.code)
 
 
 def _small(rng: random.Random, hi: int) -> int:

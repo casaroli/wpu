@@ -242,7 +242,7 @@ def test_unreachable_and_start():
     ('(module (table 1 funcref) (table 1 funcref))', "more than one table"),
     ('(module (table 1 externref))', "externref tables"),
     ('(module (func (result i32) ref.null extern ref.is_null))', "externref"),
-    ('(module (import "a" "b" (memory 1)))', "memory imports"),
+    ('(module (import "a" "b" (table 1 funcref)))', "table imports"),
 ])
 def test_unsupported_features_are_rejected_clearly(src, msg):
     with pytest.raises(Unsupported, match=msg):

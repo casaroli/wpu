@@ -29,6 +29,7 @@ TRAP_TEXT = {
     "indirect call type mismatch": {"INDIRECT_TYPE"},
     "call stack exhausted": {"STACK_OVERFLOW", "CALL_DEPTH"},
     "invalid conversion to integer": {"BAD_CONVERSION"},
+    "unaligned atomic": {"UNALIGNED_ATOMIC"},
 }
 INT_TYPES = {"i32", "i64", "f32", "f64", "funcref"}   # the value types of profile v1
 NULL_REF = 0xFFFF_FFFF_FFFF            # image.NULL_REF: a null funcref
@@ -74,6 +75,8 @@ class Result:
 
 def _spectest_hosts(img: Image) -> dict[int, object] | None:
     """spectest.print* are the only imports the suite uses that we can satisfy."""
+    if img.memory_import is not None:
+        return None                     # spectest.memory: no linking to host memory
     hosts = {}
     for im in img.imports:
         if im.module == FLOAT_MODULE:

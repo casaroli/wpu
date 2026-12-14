@@ -44,6 +44,16 @@ class Halted(Exception):
     """The context stopped for the debugger (BRK)."""
 
 
+class Waiting(Exception):
+    """WAIT found the expected value and the timeout is not 0 (R2, D-076). The
+    instruction has retired with the result 0 on the stack; the context is WAITING.
+    `notify` wakes it (resume() as is); a timeout replaces the result with 2."""
+
+    def __init__(self, ea: int, timeout: int):
+        super().__init__(f"waiting on {ea:#x}")
+        self.ea, self.timeout = ea, timeout
+
+
 class Preempted(Exception):
     """Fuel ran out with `fuel_yield`: add fuel and `resume()` (hardware state PREEMPTED)."""
 
@@ -138,6 +148,7 @@ class Context:
     sign: bool = False                 # keep `signature` (commit_sig over every commit)
     debug: bool = True                 # debug capability: without it BRK traps ILLEGAL_OP
     fuel_yield: bool = False           # fuel exhausted: stop resumably instead of trapping
+    memory: bytearray | None = None    # a shared memory to use (a thread of a program, R2)
 
     def __post_init__(self):
         img = self.image
@@ -172,7 +183,12 @@ class Context:
             self.mem_max_pages = min(mx if mx is not None else 65536, self.max_pages)
             if mn > self.mem_max_pages:
                 raise ValueError(f"module needs {mn} pages; the manager allows {self.mem_max_pages}")
-            self.mem = bytearray(mn * PAGE)
+            if self.memory is not None:                   # another thread's memory (R2)
+                if len(self.memory) < mn * PAGE:
+                    raise ValueError("the shared memory is smaller than the module's minimum")
+                self.mem = self.memory
+            else:
+                self.mem = bytearray(mn * PAGE)
         else:
             self.mem_max_pages = 0
             self.mem = bytearray()
@@ -195,6 +211,11 @@ class Context:
         return self.call_index(e.index, args)
 
     def call_index(self, wasm_index: int, args: list[int]) -> list[int]:
+        self.prepare(wasm_index, args)
+        return self.resume()
+
+    def prepare(self, wasm_index: int, args: list[int]) -> None:
+        """Set up a call without running it; resume() runs it (a thread, R2)."""
         f = self.image.func_by_wasm_index(wasm_index)
         entry = f.stub_pc if isinstance(f, Import) else f.entry_pc
         ftype = self.image.types[f.type_id]
@@ -209,7 +230,6 @@ class Context:
         self.pc = -1
         self._results = ftype.results
         self._call(entry, HOST_RETURN)
-        return self.resume()
 
     def resume(self) -> list[int]:
         """Continue the current call (after Preempted, or Halted once the BRK is gone)."""
@@ -323,6 +343,8 @@ class Context:
             if self.trace or self.sign:
                 self._commit(pc, insn)
             if done:
+                if isinstance(done, tuple):                 # WAIT blocked (R2)
+                    raise Waiting(done[1], done[2])
                 return
 
     def _commit(self, pc: int, insn: isa.Insn):
@@ -412,6 +434,8 @@ class Context:
             self.mem[ea:ea + size] = (v & ((1 << 8 * size) - 1)).to_bytes(size, "little")
             if self.trace or self.sign:
                 self._last_store = (ea, size, v & ((1 << 8 * size) - 1))
+        elif cls in (isa.Cls.ATOM, isa.Cls.RMW):
+            return self._atomic(i, pc, nxt)
         elif cls == isa.Cls.CONV:
             v = self._pop()
             r = (v & M32,                       # i32.wrap_i64
@@ -437,6 +461,74 @@ class Context:
             self._trap(Trap.ILLEGAL_OP)
         self.pc = nxt
         return False
+
+    def _atomic_ea(self, addr: int, offset: int, size: int) -> int:
+        """Alignment first, then bounds (the reference interpreter's order)."""
+        ea = (addr & M32) + offset
+        if ea % size:
+            self._trap(Trap.UNALIGNED_ATOMIC)
+        if ea + size > len(self.mem):
+            self._trap(Trap.OOB_MEMORY)
+        return ea
+
+    # Called by notify: (ea, count) -> how many waiters it woke. Set by the scheduler
+    # that runs the threads (wpu.threads); alone, a context has nobody to wake.
+    notifier: Callable[[int, int], int] | None = None
+
+    def _atomic(self, i: isa.Insn, pc: int, nxt: int) -> bool:
+        op = i.info.op
+        size, wide = 1 << (op & 3), (op >> 2) & 1
+        smask = (1 << 8 * size) - 1
+        kind = op >> 3
+        if i.info.cls == isa.Cls.RMW:
+            v = self._pop()
+            ea = self._atomic_ea(self._pop(), i.b, size)
+            old = int.from_bytes(self.mem[ea:ea + size], "little")
+            new = (old + v, old - v, old & v, old | v, old ^ v, v)[kind] & smask
+            self._store(ea, size, new)
+            self._push(old)
+        elif kind == isa.ATOM_LOAD:
+            ea = self._atomic_ea(self._pop(), i.b, size)
+            self._push(int.from_bytes(self.mem[ea:ea + size], "little"))
+        elif kind == isa.ATOM_STORE:
+            v = self._pop()
+            ea = self._atomic_ea(self._pop(), i.b, size)
+            self._store(ea, size, v & smask)
+        elif kind == isa.ATOM_CMPXCHG:
+            rep = self._pop()
+            exp = self._pop()
+            ea = self._atomic_ea(self._pop(), i.b, size)
+            old = int.from_bytes(self.mem[ea:ea + size], "little")
+            if old == exp & smask:
+                self._store(ea, size, rep & smask)
+            self._push(old)
+        elif kind == isa.ATOM_WAIT:
+            timeout = _sx(self._pop() & M64, 64)
+            exp = self._pop() & smask
+            ea = self._atomic_ea(self._pop(), i.b, size)
+            if int.from_bytes(self.mem[ea:ea + size], "little") != exp:
+                self._push(1)                               # "not-equal"
+            elif timeout == 0:
+                self._push(2)                               # "timed-out"
+            else:
+                self._push(0)                               # "ok", once woken
+                self.pc = nxt
+                return "wait", ea, timeout
+        elif kind == isa.ATOM_NOTIFY:
+            count = self._pop() & M32
+            ea = self._atomic_ea(self._pop(), i.b, 4)
+            self._push(self.notifier(ea, count) & M32 if self.notifier else 0)
+        elif kind == isa.ATOM_FENCE:
+            pass                                            # one core: already ordered
+        else:
+            self._trap(Trap.ILLEGAL_OP)
+        self.pc = nxt
+        return False
+
+    def _store(self, ea: int, size: int, v: int):
+        self.mem[ea:ea + size] = v.to_bytes(size, "little")
+        if self.trace or self.sign:
+            self._last_store = (ea, size, v)
 
     def _alu(self, name: str, a: int, b: int, bits: int, mask: int) -> int:
         if name == "ADD":

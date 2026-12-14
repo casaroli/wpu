@@ -128,6 +128,8 @@ class Image:
     table_max: int | None = None
     elems: list[ElemSegment] = field(default_factory=list)       # applied at instantiation
     memory: tuple[int, int | None] | None = None                 # (min pages, max pages)
+    memory_shared: bool = False                 # a shared memory (threads, R2)
+    memory_import: tuple[str, str] | None = None   # the memory is imported: (module, name)
     globals: list[Global] = field(default_factory=list)
     data: list[DataSegment] = field(default_factory=list)
     # every data segment by Wasm index, for memory.init; active segments are empty here
@@ -194,6 +196,10 @@ class Image:
         if self.memory is not None:
             w = _W()
             w.u32(self.memory[0]); w.u32(NULL_PC if self.memory[1] is None else self.memory[1])
+            if self.memory_shared or self.memory_import:     # R2; older readers skip it
+                w.u8(int(self.memory_shared))
+                mod, nm = self.memory_import or ("", "")
+                w.str(mod); w.str(nm)
             secs.append((S_MEMORY, w.get()))
         w = _W()
         w.u32(len(self.globals))
@@ -280,6 +286,10 @@ class Image:
             elif sid == S_MEMORY:
                 mn, mx = s.u32(), s.u32()
                 img.memory = (mn, None if mx == NULL_PC else mx)
+                if s.pos < len(s.data):                      # R2: shared, imported
+                    img.memory_shared = bool(s.u8())
+                    mod, nm = s.str(), s.str()
+                    img.memory_import = (mod, nm) if mod or nm else None
             elif sid == S_GLOBALS:
                 for _ in range(s.u32()):
                     img.globals.append(Global(s.u8(), bool(s.u8()), s.u64()))

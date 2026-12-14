@@ -48,7 +48,9 @@ class Cls(enum.IntEnum):
     CONV = 6     # integer width conversions and sign extension
     FLT = 7      # float arithmetic and comparisons (op bit 5 = f64), D-064
     FCV = 8      # float conversions (trapping and saturating), D-064
-    # 9..15 reserved: fused operations, extensions
+    ATOM = 9     # atomic loads/stores, cmpxchg, wait, notify, fence (R2, D-075)
+    RMW = 10     # atomic read-modify-write (R2, D-075)
+    # 11..15 reserved: fused operations, extensions
 
 
 class Trap(enum.IntEnum):
@@ -71,6 +73,7 @@ class Trap(enum.IntEnum):
     IMPORT_DENIED = 16
     CODE_OOB = 17           # fetch outside the code region, or misaligned
     ILLEGAL_OP = 18
+    UNALIGNED_ATOMIC = 19   # an atomic access that is not naturally aligned (R2)
 
 
 @dataclass(frozen=True)
@@ -203,6 +206,34 @@ for _i, (_n, _wasm) in enumerate(FCV_OPS):
     FLT_KEY[_n] = _wasm
 BY_FLT_KEY = {k: OPS[n] for n, k in FLT_KEY.items()}
 
+# --- ATOM and RMW (R2, D-075): the 0xFE instructions, keyed by 0xFE00 + n ------------
+# ATOM: op = {kind[5:3], i64[2], log2 size[1:0]}; kind 0 load (zero-extending), 1 store,
+# 2 cmpxchg, 3 wait (i64 = wait64), 4 notify, 5 fence. RMW: op = {fn[5:3], i64[2], log2
+# size[1:0]}; fn 0 add, 1 sub, 2 and, 3 or, 4 xor, 5 xchg. A = the alignment hint,
+# B = the offset, as for LOAD and STORE.
+ATOM_LOAD, ATOM_STORE, ATOM_CMPXCHG, ATOM_WAIT, ATOM_NOTIFY, ATOM_FENCE = range(6)
+RMW_FNS = ("ADD", "SUB", "AND", "OR", "XOR", "XCHG")
+# Wasm order of the sized variants in every group: (i64, log2 size, name part)
+_ASIZES = ((0, 2, "I32_ATOMIC", ""), (1, 3, "I64_ATOMIC", ""), (0, 0, "I32_ATOMIC", "8"),
+           (0, 1, "I32_ATOMIC", "16"), (1, 0, "I64_ATOMIC", "8"), (1, 1, "I64_ATOMIC", "16"),
+           (1, 2, "I64_ATOMIC", "32"))
+_op("MEMORY_ATOMIC_NOTIFY", Cls.ATOM, ATOM_NOTIFY << 3 | 2, 0xFE00, "AB", pops=2, pushes=1)
+_op("MEMORY_ATOMIC_WAIT32", Cls.ATOM, ATOM_WAIT << 3 | 2, 0xFE01, "AB", pops=3, pushes=1)
+_op("MEMORY_ATOMIC_WAIT64", Cls.ATOM, ATOM_WAIT << 3 | 4 | 3, 0xFE02, "AB", pops=3, pushes=1)
+_op("ATOMIC_FENCE", Cls.ATOM, ATOM_FENCE << 3, 0xFE03)
+for _j, (_x, _asz, _at, _bits) in enumerate(_ASIZES):
+    _u = "_U" if _bits else ""
+    _op(f"{_at}_LOAD{_bits}{_u}", Cls.ATOM, ATOM_LOAD << 3 | _x << 2 | _asz, 0xFE10 + _j,
+        "AB", pops=1, pushes=1)
+    _op(f"{_at}_STORE{_bits}", Cls.ATOM, ATOM_STORE << 3 | _x << 2 | _asz, 0xFE17 + _j,
+        "AB", pops=2)
+    for _f, _fn in enumerate(RMW_FNS):
+        _op(f"{_at}_RMW{_bits}_{_fn}{_u}", Cls.RMW, _f << 3 | _x << 2 | _asz,
+            0xFE1E + 7 * _f + _j, "AB", pops=2, pushes=1)
+    _op(f"{_at}_RMW{_bits}_CMPXCHG{_u}", Cls.ATOM, ATOM_CMPXCHG << 3 | _x << 2 | _asz,
+        0xFE48 + _j, "AB", pops=3, pushes=1)
+del _j, _x, _asz, _at, _bits, _u, _f, _fn
+
 del _name, _wasm, _i64, _sgn, _sz, _w, _base_cmp, _base_alu, _t, _i, _n, _ba, _bc
 
 
@@ -292,7 +323,8 @@ def disasm_insn(i: Insn) -> str:
     if n == "I32_CONST":
         v = i.b - (1 << 32) if i.b >> 31 else i.b
         return f"{n:<14}{v}"
-    if i.info.cls in (Cls.LOAD, Cls.STORE):
+    if i.info.cls in (Cls.LOAD, Cls.STORE, Cls.RMW) or (
+            i.info.cls == Cls.ATOM and n != "ATOMIC_FENCE"):
         return f"{n:<14}offset={i.b}"
     if "B" in f:
         return f"{n:<14}{i.b}"

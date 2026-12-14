@@ -133,6 +133,7 @@ pub mod trap {
     pub const IMPORT_DENIED: u32 = 16;
     pub const CODE_OOB: u32 = 17;
     pub const ILLEGAL_OP: u32 = 18;
+    pub const UNALIGNED_ATOMIC: u32 = 19;
 }
 
 pub fn trap_name(code: u32) -> &'static str {
@@ -156,6 +157,7 @@ pub fn trap_name(code: u32) -> &'static str {
         16 => "IMPORT_DENIED",
         17 => "CODE_OOB",
         18 => "ILLEGAL_OP",
+        19 => "UNALIGNED_ATOMIC",
         _ => "?",
     }
 }

@@ -136,15 +136,23 @@ class Reader:
                               f"(offset {self.pos - 1:#x})")
         raise InvalidModule(f"bad value type {b:#x} at offset {self.pos - 1:#x}")
 
+    shared = False          # the last limits() read were shared (threads, R2)
+
     def limits(self, what: str) -> tuple[int, int | None]:
         flag = self.byte()
+        self.shared = False
         if flag == 0:
             return self.u32(), None
         if flag == 1:
             mn, mx = self.u32(), self.u32()
             return mn, mx
         if flag in (2, 3):
-            raise Unsupported(f"shared {what} (threads) is not in profile v0")
+            if what != "memory":
+                raise InvalidModule(f"a {what} cannot be shared")
+            if flag == 2:
+                raise InvalidModule("shared memory must have maximum")
+            self.shared = True
+            return self.u32(), self.u32()
         if flag in (4, 5, 6, 7):
             raise Unsupported(f"64-bit {what} (memory64) is not in profile v0")
         raise InvalidModule(f"bad limits flag {flag:#x}")
@@ -167,6 +175,8 @@ class Module:
     funcs: list[int] = field(default_factory=list)                     # typeidx of defined funcs
     table: tuple[int, int | None] | None = None
     memory: tuple[int, int | None] | None = None
+    memory_shared: bool = False                        # threads (R2)
+    memory_import: tuple[str, str] | None = None       # the memory is imported (R2)
     globals: list[Global] = field(default_factory=list)
     exports: list[Export] = field(default_factory=list)
     start: int | None = None
@@ -249,6 +259,17 @@ def parse(data: bytes, permissive: bool = False) -> Module:
                     if ti >= len(m.types):
                         raise InvalidModule(f"import {mod}.{nm}: unknown type {ti}")
                     m.imports.append((mod, nm, ti))
+                elif kind == 2:                       # memory (threads: env.memory, R2)
+                    if m.memory is not None:
+                        raise Unsupported("more than one memory (multi-memory) is not in "
+                                          "profile v0")
+                    mn, mx = s.limits("memory")
+                    if mn > MAX_PAGES or (mx is not None and mx > MAX_PAGES):
+                        raise InvalidModule("memory size must be at most 65536 pages (4 GiB)")
+                    if mx is not None and mx < mn:
+                        raise InvalidModule("memory size minimum must not be greater than "
+                                            "maximum")
+                    m.memory, m.memory_shared, m.memory_import = (mn, mx), s.shared, (mod, nm)
                 else:
                     what = {1: "table", 2: "memory", 3: "global", 4: "tag"}.get(kind)
                     if kind in (0x7E, 0x7F):
@@ -287,10 +308,11 @@ def parse(data: bytes, permissive: bool = False) -> Module:
                 m.table = (mn, mx)
         elif sid == 5:
             n = s.u32()
-            if n > 1:
+            if n + (m.memory is not None) > 1:
                 raise Unsupported("more than one memory (multi-memory) is not in profile v0")
             for _ in range(n):
                 mn, mx = s.limits("memory")
+                m.memory_shared = s.shared
                 if mn > MAX_PAGES or (mx is not None and mx > MAX_PAGES):
                     raise InvalidModule("memory size must be at most 65536 pages (4 GiB)")
                 if mx is not None and mx < mn:
@@ -543,7 +565,7 @@ UNSUPPORTED_OPS = {
     0x19: "catch_all", 0x1F: "try_table",
     0xD3: "ref.eq", 0xD4: "ref.as_non_null",
     0xD5: "br_on_null", 0xD6: "br_on_non_null",
-    0xFB: "GC instructions", 0xFD: "SIMD", 0xFE: "threads/atomics",
+    0xFB: "GC instructions", 0xFD: "SIMD",
 }
 FC_UNSUPPORTED: dict[int, str] = {}
 
@@ -962,6 +984,8 @@ class FuncConverter:
                                       f"{FC_UNSUPPORTED[sub]} is not in profile v1")
                 else:
                     raise self.err(f"unknown opcode 0xfc {sub}", off)
+            elif op == 0xFE:                                  # threads (R2, D-075)
+                self.atomic(r.u32(), r, off)
             elif op in (0x25, 0x26):                          # table.get / table.set
                 self.table_index(r, off)
                 if op == 0x25:
@@ -1115,6 +1139,49 @@ class FuncConverter:
             self.table_index(r, off)
             self.pop_vals((I32, FUNCREF, I32), off)
             self.table_call(BULK_TABLE_FILL, 0, 3, 0, off)
+
+    def atomic(self, sub: int, r, off: int) -> None:
+        """0xFE sub: atomic memory access, wait, notify, fence (threads, R2)."""
+        m = self.c.m
+        if sub == 3:                                          # atomic.fence
+            if r.byte() != 0:
+                raise self.err("atomic.fence: expected a zero byte", off)
+            self.emit("ATOMIC_FENCE", off)
+            return
+        info = isa.BY_WASM.get(0xFE00 + sub)
+        if info is None or info.cls not in (isa.Cls.ATOM, isa.Cls.RMW):
+            raise self.err(f"unknown opcode 0xfe {sub}", off)
+        align = r.u32()
+        if align >= 64:
+            raise Unsupported("multi-memory memarg is not in profile v0")
+        offset = r.u32()
+        if m.memory is None:
+            raise self.err("unknown memory", off)
+        if align != info.op & 3:
+            raise self.err("atomic alignment must be natural", off)
+        t = I64 if info.op >> 2 & 1 else I32
+        kind = info.op >> 3
+        if info.cls == isa.Cls.RMW:
+            self.pop_vals((I32, t), off)
+            self.push(t)
+        elif kind == isa.ATOM_LOAD:
+            self.pop(I32, off)
+            self.push(t)
+        elif kind == isa.ATOM_STORE:
+            self.pop_vals((I32, t), off)
+        elif kind == isa.ATOM_CMPXCHG:
+            self.pop_vals((I32, t, t), off)
+            self.push(t)
+        elif kind == isa.ATOM_WAIT:
+            self.pop_vals((I32, t, I64), off)
+            self.push(I32)
+            if not m.memory_shared:              # waiting on an unshared memory traps
+                self.emit("UNREACHABLE", off)
+                return
+        elif kind == isa.ATOM_NOTIFY:
+            self.pop_vals((I32, I32), off)
+            self.push(I32)
+        self.emit(info.name, off, a=align, b=offset)
 
     def data_op(self, sub: int, r: Reader, off: int) -> None:
         """memory.init x / data.drop x: a call of the manager's bulk import (D-068),
@@ -1412,6 +1479,7 @@ class Converter:
         img.pcmap = e.pcmap
         img.types = self.types
         img.memory = m.memory
+        img.memory_shared, img.memory_import = m.memory_shared, m.memory_import
         img.globals = m.globals
         img.data = [DataSegment(off, d) for off, d in m.datas]
         img.exports = m.exports
