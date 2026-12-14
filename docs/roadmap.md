@@ -26,7 +26,7 @@ timeline
          : code in DDR, tables, tail calls
   14 Dec : ./prog.wasm through wpu-mgrd
          : Ctrl-Z, a buffer per program, swapping
-         : daemon without root, host calls 26 -> 16 us
+         : daemon without root, host calls 26 to 16 us
 ```
 
 | Milestone | What it gave | Status |
