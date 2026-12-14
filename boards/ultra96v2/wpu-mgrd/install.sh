@@ -6,6 +6,9 @@
 set -e
 cd "$(dirname "$0")"
 L=/usr/local/lib/wpu
+# the user wpu-mgrd runs as once it has opened the WPU (it starts as root)
+id -u wpu >/dev/null 2>&1 || useradd --system --no-create-home --home-dir /nonexistent \
+    --shell /usr/sbin/nologin wpu
 mkdir -p $L/sw/wpu $L/tools
 install -m 755 wpu-mgr /usr/local/bin/wpu-mgr
 ln -sf wpu-mgr /usr/local/bin/wpu-run

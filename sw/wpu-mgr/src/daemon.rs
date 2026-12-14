@@ -239,6 +239,63 @@ struct ClientHost {
     who: String,
 }
 
+/// The user the daemon becomes once it has opened the WPU (`--user`; `-`: stay).
+const USER: &str = "wpu";
+
+/// Become `user` for good (all threads), if running as root: no groups, no way back,
+/// no new privileges, and not dumpable, so no process of that user can ptrace the
+/// daemon or read its memory (the register window). Returns the user it became.
+fn drop_root(user: &str) -> Result<Option<String>, String> {
+    if unsafe { libc::geteuid() } != 0 {
+        return Ok(None);
+    }
+    let name = std::ffi::CString::new(user).map_err(|_| "--user: bad name")?;
+    let pw = unsafe { libc::getpwnam(name.as_ptr()) };
+    if pw.is_null() {
+        return Err(format!("user {user} does not exist (install.sh creates it; --user - keeps root)"));
+    }
+    let (uid, gid) = unsafe { ((*pw).pw_uid, (*pw).pw_gid) };
+    if uid == 0 {
+        return Err(format!("user {user} is root"));
+    }
+    let err = |what: &str| format!("{what}: {}", std::io::Error::last_os_error());
+    unsafe {
+        // not dumpable first: from setuid on, a process of that user must not attach
+        if libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) != 0 {
+            return Err(err("PR_SET_DUMPABLE"));
+        }
+        if libc::setgroups(0, std::ptr::null()) != 0 {
+            return Err(err("setgroups"));
+        }
+        // the C library applies these to every thread (the interrupt thread too)
+        if libc::setresgid(gid, gid, gid) != 0 {
+            return Err(err("setresgid"));
+        }
+        if libc::setresuid(uid, uid, uid) != 0 {
+            return Err(err("setresuid"));
+        }
+        if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+            return Err(err("PR_SET_NO_NEW_PRIVS"));
+        }
+        // a change of ids resets the flag to fs.suid_dumpable: set it again
+        libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+        if libc::setuid(0) == 0 {
+            return Err("still able to become root".into());
+        }
+    }
+    // every thread, not just this one
+    for t in std::fs::read_dir("/proc/self/task").map_err(|e| e.to_string())? {
+        let st = std::fs::read_to_string(t.map_err(|e| e.to_string())?.path().join("status"))
+            .map_err(|e| e.to_string())?;
+        let ids = |k: &str| st.lines().find(|l| l.starts_with(k)).map(|l| l.split_whitespace().skip(1)
+            .map(|x| x.parse::<u32>().unwrap_or(0)).collect::<Vec<_>>()).unwrap_or_default();
+        if ids("Uid:").iter().any(|&x| x != uid) || ids("Gid:").iter().any(|&x| x != gid) {
+            return Err(format!("a thread kept its ids: {:?} {:?}", ids("Uid:"), ids("Gid:")));
+        }
+    }
+    Ok(Some(user.to_string()))
+}
+
 /// Free CMA in bytes (/proc/meminfo CmaFree), if the kernel says.
 fn cma_free() -> Option<u64> {
     let m = std::fs::read_to_string("/proc/meminfo").ok()?;
@@ -318,6 +375,7 @@ pub fn main(wpu: Arc<Wpu>, mut a: Vec<String>) -> Result<u8, String> {
     let mut spin_us = 100u64;
     let mut nctx = wpu.nctx;
     let mut alive: Option<u32> = None;
+    let mut user = Some(USER.to_string());
     while let Some(f) = a.first().cloned() {
         a.remove(0);
         let mut val = || if a.is_empty() { Err(format!("{f} needs a value")) } else { Ok(a.remove(0)) };
@@ -327,6 +385,7 @@ pub fn main(wpu: Arc<Wpu>, mut a: Vec<String>) -> Result<u8, String> {
             "--no-irq" => uio = None,
             "--contexts" => nctx = val()?.parse::<u32>().map_err(|_| "--contexts N")?.clamp(1, wpu.nctx),
             "--alive" => alive = Some(val()?.parse::<u32>().map_err(|_| "--alive N")?.max(1)),
+            "--user" => user = Some(val()?).filter(|u| u != "-"),
             _ => return Err(format!("daemon: unknown option {f}")),
         }
     }
@@ -343,6 +402,12 @@ pub fn main(wpu: Arc<Wpu>, mut a: Vec<String>) -> Result<u8, String> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).map_err(|e| e.to_string())?;
     }
+    // everything that needs root is open (the register window, the zocl device, the
+    // interrupt, the socket): from here on the daemon runs as an unprivileged user
+    let ran_as = match &user {
+        Some(u) => drop_root(u)?,
+        None => None,
+    };
     // live programs: twice the contexts by default (the rest are swapped out, D-072)
     let alive = alive.unwrap_or(2 * nctx);
     // a program's memory, unless it asks (--pages): an equal share of what is there
@@ -361,9 +426,10 @@ pub fn main(wpu: Arc<Wpu>, mut a: Vec<String>) -> Result<u8, String> {
     notify_ready();
     let slots = Arc::new(Slots::new(nctx, alive as usize));
     eprintln!("wpu-mgrd: {nctx} contexts, {alive} live programs, {share} pages (64 KiB) of memory each by default, \
-               {} memory, socket {path}, {}",
+               {} memory, socket {path}, {}, {}",
               if wpu.t.code_area().is_some() { "own buffer per program (dma-buf)" } else { "carved" },
-              if wpu.irq.get().is_some() { format!("stop interrupt (spin {spin_us} us)") } else { "polling".into() });
+              if wpu.irq.get().is_some() { format!("stop interrupt (spin {spin_us} us)") } else { "polling".into() },
+              match &ran_as { Some(u) => format!("running as {u}"), None => format!("uid {}", unsafe { libc::geteuid() }) });
     for c in l.incoming() {
         let Ok(s) = c else { continue };
         let (wpu, slots) = (wpu.clone(), slots.clone());

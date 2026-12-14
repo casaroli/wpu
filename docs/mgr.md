@@ -177,6 +177,13 @@ sudo systemctl stop wpu-mgrd                  # give the WPU back to the tests a
   the mailbox for the stopped client. Logged as `paused` / `continued`. Other
   signals reach no Wasm program before R3 (WASI p1 has none); a fatal one ends
   wpu-run, which ends the program as above.
+- **Privileges:** wpu-mgrd starts as root to open what needs it (the register
+  window through `/dev/mem`, the zocl render node, the UIO interrupt, the socket),
+  then becomes the system user `wpu` (`--user`; install.sh creates it) for good:
+  every thread, no groups, no capabilities, `NoNewPrivs 1`, and not dumpable, so no
+  process of that user can ptrace the daemon or read `/proc/<pid>/mem` (the register
+  window is in its memory). It reads clients' `/proc/<pid>/stat`, which needs no
+  privilege. Not started as root (the simulation), it stays as it is.
 - **Stop interrupt:** after resuming a context the daemon spins on its STATE for
   100 µs (`--spin-us`), then enables the context's IRQ_EN bit and sleeps. One thread
   takes the interrupt (the PYNQ image's `fabric` UIO device, GIC SPI 89) and wakes
