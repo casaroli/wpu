@@ -115,11 +115,15 @@ module wpu_top #(
     output wire          m_axi_bready,
 
     output wire        running,        // some context is in the core
-    output wire [7:0]  run             // context c is RUNNING (LEDs / ILA)
+    output wire [7:0]  run,            // context c is RUNNING (LEDs / ILA)
+    // a context stopped (D-069): to the PS (pl_ps_irq0), a UIO interrupt for the manager
+    (* X_INTERFACE_INFO = "xilinx.com:signal:interrupt:1.0 irq INTERRUPT" *)
+    (* X_INTERFACE_PARAMETER = "SENSITIVITY LEVEL_HIGH" *)
+    output wire        irq
 );
     // Board pools (Ultra96-v2, 216 BRAM36), shared by 8 contexts: 512 KiB code (the BRAM linear memory freed),
     // 16 K stack slots, 1 K frames, 1 K globals, 4 K table entries. Linear memory: a
-    // 64 MiB window in DDR (the manager sets its base), behind a 64 KiB cache.
+    // 128 MiB window in DDR (D-069; the host port reaches 128 MiB) (the manager sets its base), behind a 64 KiB cache.
     assign m_axi_arlen = 8'd3;    assign m_axi_arsize = 3'd4;  assign m_axi_arburst = 2'b01;
     assign m_axi_arcache = 4'b0011; assign m_axi_arprot = 3'b000;
     assign m_axi_awlen = 8'd0;    assign m_axi_awsize = 3'd4;  assign m_axi_awburst = 2'b01;
@@ -133,7 +137,7 @@ module wpu_top #(
         .CSTACK_AW  (10),
         .GLOBALS_AW (10),
         .TABLE_AW   (12),
-        .MEM_AW     (26),
+        .MEM_AW     (27),
         .BUILD_ID   (BUILD_ID)
     ) u_wpu (
         .clk            (clk),
@@ -174,6 +178,7 @@ module wpu_top #(
         .m_axi_bvalid   (m_axi_bvalid),
         .m_axi_bready   (m_axi_bready),
         .o_running      (running),
-        .o_run          (run)
+        .o_run          (run),
+        .o_irq          (irq)
     );
 endmodule

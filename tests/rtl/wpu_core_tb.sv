@@ -14,6 +14,7 @@ module wpu_core_tb #(
     output logic [31:0] h_rdata,
     output logic        o_running,
     output logic [NCTX-1:0] o_run,
+    output logic        o_irq,
     output logic        clk
 );
     initial clk = 1'b0;

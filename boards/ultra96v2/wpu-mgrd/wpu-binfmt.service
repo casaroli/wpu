@@ -1,0 +1,15 @@
+# binfmt_misc for Wasm (D-069): the PYNQ kernel leaves CONFIG_BINFMT_MISC unset, so
+# the module is built on the board (boards/ultra96v2/binfmt_misc) and its file system
+# is mounted at /run/binfmt_misc (there is no /proc/sys/fs/binfmt_misc).
+[Unit]
+Description=Run Wasm modules and WPU images with wpu-run (binfmt_misc)
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/lib/wpu/binfmt.sh start
+ExecStop=/usr/local/lib/wpu/binfmt.sh stop
+
+[Install]
+WantedBy=multi-user.target

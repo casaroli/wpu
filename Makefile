@@ -36,7 +36,7 @@ WPU_RTL    := rtl/core/wpu_isa_pkg.sv rtl/core/wpu_ram2.sv rtl/core/wpu_mcache.s
 
 FUZZ_COUNT ?= 2000
 
-.PHONY: test-rtl test-sw spec fuzz corpus mutate formal isa-doc hello hello-board wpu board-files board-test board-notebook board-bench board-wasi clean
+.PHONY: test-rtl test-sw spec fuzz corpus mutate formal isa-doc hello hello-board wpu board-files board-test board-notebook board-bench board-wasi clean board-mgrd
 
 test-rtl:
 	.venv/bin/pytest -q tests/rtl
@@ -154,11 +154,31 @@ wpu-mgr: $(MGR_BIN) $(WPU_IMAGES)
 
 # The R1 demo and the host-call benchmark under the native manager, on the board
 board-mgr: $(WPU_OUT)/wpu.bit $(MGR_BIN) $(WPU_IMAGES)
+	ssh $(BOARD) 'sudo systemctl stop wpu-mgrd 2>/dev/null; true'   # the daemon owns the WPU (D-069)
 	ssh $(BOARD) 'mkdir -p wpu/mgr'
 	rsync -a $(WPU_OUT)/wpu.bit $(WPU_OUT)/wpu.hwh tools/board/load_bit.py $(MGR_BIN) $(BOARD):wpu/mgr/
 	rsync -a $(BOARD_DIR)/wpu/ $(BOARD):wpu/mgr/wpu/
 	ssh $(BOARD) "cd wpu/mgr && sudo bash -c 'source /etc/profile.d/pynq_venv.sh && source /etc/profile.d/xrt_setup.sh && python3 load_bit.py' && sudo ./wpu-mgr demo wpu && sudo ./wpu-mgr bench wpu/bench && sudo rm -rf data && sudo mkdir data && sudo chown 61000:61000 data && sudo ./wpu-mgr run --stats --dir data::/data wpu/files.wpu"
 .PHONY: wpu-mgr board-mgr
+
+# D-069: install wpu-mgrd, wpu-run, the converter and binfmt_misc on the board, so
+# that ./prog.wasm runs on the WPU (boards/ultra96v2/wpu-mgrd/install.sh); then run
+# a program that way. `sudo systemctl stop wpu-mgrd` gives the WPU back to the tests.
+MGRD_STAGE := build/mgrd-stage
+MGRD_DEMO  := $(WASI_PROGS)
+board-mgrd: $(WPU_OUT)/wpu.bit $(MGR_BIN) $(MGRD_DEMO)
+	mkdir -p $(MGRD_STAGE)/sw/wpu $(MGRD_STAGE)/tools
+	cp $(WPU_OUT)/wpu.bit $(WPU_OUT)/wpu.hwh tools/board/load_bit.py $(MGR_BIN) boards/ultra96v2/wpu-mgrd/* $(MGRD_STAGE)/
+	cp sw/wpu/*.py $(MGRD_STAGE)/sw/wpu/
+	cp tools/wpu_convert.py $(MGRD_STAGE)/tools/
+	ssh $(BOARD) 'mkdir -p wpu/binfmt_misc wpu/mgrd/demo'
+	rsync -a boards/ultra96v2/binfmt_misc/ $(BOARD):wpu/binfmt_misc/
+	ssh $(BOARD) 'cd wpu/binfmt_misc && make -s -C /lib/modules/$$(uname -r)/build M=$$PWD modules'
+	rsync -a $(MGRD_STAGE)/ $(BOARD):wpu/mgrd/
+	ssh $(BOARD) 'cp wpu/binfmt_misc/binfmt_misc.ko wpu/mgrd/ && sudo wpu/mgrd/install.sh'
+	rsync -a --chmod=F755 $(MGRD_DEMO) $(BOARD):wpu/mgrd/demo/
+	ssh $(BOARD) 'cd wpu/mgrd/demo && ./hello.wasm'
+.PHONY: board-mgrd
 
 # Copy the overlay, the manager (sw/wpu), the corpus and the programs to the board
 board-files: $(WPU_OUT)/wpu.bit $(PROGS) $(TENANTS) $(BOARD_DIR)/debug_demo.wasm $(BOARD_DIR)/poke_demo.wasm
@@ -172,12 +192,14 @@ board-files: $(WPU_OUT)/wpu.bit $(PROGS) $(TENANTS) $(BOARD_DIR)/debug_demo.wasm
 
 # Run the M4 checks on the board (EVERY=n: every n-th corpus record; BOARD_ARGS=--skip ...)
 board-test: board-files
+	ssh $(BOARD) 'sudo systemctl stop wpu-mgrd 2>/dev/null; true'   # the daemon owns the WPU (D-069)
 	ssh $(BOARD) "cd wpu/m4 && sudo bash -c 'source /etc/profile.d/pynq_venv.sh && source /etc/profile.d/xrt_setup.sh && python3 wpu_board.py wpu.bit $$(cat $(WPU_OUT)/build_id) --every $(EVERY) $(BOARD_ARGS)'" \
 	  | tee $(WPU_OUT)/board-test.log
 	scp -q $(BOARD):wpu/m4/board-results.json $(WPU_OUT)/
 
 # R1 demo on the board: unmodified WASI programs, several tenants at once (docs/wasi.md)
 board-wasi: $(WPU_OUT)/wpu.bit $(WASI_PROGS)
+	ssh $(BOARD) 'sudo systemctl stop wpu-mgrd 2>/dev/null; true'   # the daemon owns the WPU (D-069)
 	ssh $(BOARD) 'mkdir -p wpu/r1'
 	rsync -a --exclude __pycache__ sw/wpu/ $(BOARD):wpu/r1/wpu/
 	rsync -a $(WPU_OUT)/wpu.bit $(WPU_OUT)/wpu.hwh tools/board/wasi_demo.py tools/wasi_run.py \
@@ -187,6 +209,7 @@ board-wasi: $(WPU_OUT)/wpu.bit $(WASI_PROGS)
 
 # Install the demo notebook in the board's Jupyter (http://192.168.3.1:9090) and execute it
 board-notebook: board-files
+	ssh $(BOARD) 'sudo systemctl stop wpu-mgrd 2>/dev/null; true'   # the daemon owns the WPU (D-069)
 	ssh $(BOARD) 'mkdir -p jupyter_notebooks/wpu'
 	scp -q notebooks/wpu_m4.ipynb $(BOARD):jupyter_notebooks/wpu/
 	ssh $(BOARD) "cd jupyter_notebooks/wpu && sudo bash -c 'source /etc/profile.d/pynq_venv.sh && source /etc/profile.d/xrt_setup.sh && jupyter nbconvert --to notebook --execute --output wpu_m4.ipynb wpu_m4.ipynb'"
@@ -204,6 +227,7 @@ $(TP)/wasm3:
 	git clone -q --depth 1 -b $(WASM3_TAG) https://github.com/wasm3/wasm3 $@
 
 board-bench: $(WPU_OUT)/wpu.bit $(PROGS) $(TP)/wamr $(TP)/wasm3
+	ssh $(BOARD) 'sudo systemctl stop wpu-mgrd 2>/dev/null; true'   # the daemon owns the WPU (D-069)
 	ssh $(BOARD) 'mkdir -p wpu/bench/src/wamr wpu/bench/src/wasm3 wpu/bench/bin'
 	rsync -a $(TP)/wamr/core $(TP)/wamr/build-scripts $(BOARD):wpu/bench/src/wamr/
 	rsync -a $(TP)/wasm3/source $(BOARD):wpu/bench/src/wasm3/

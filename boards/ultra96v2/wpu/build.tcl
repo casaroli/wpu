@@ -45,6 +45,7 @@ set_property -dict [list \
     CONFIG.PSU__USE__S_AXI_GP2 1 \
     CONFIG.PSU__SAXIGP2__DATA_WIDTH 128 \
     CONFIG.PSU__FPGA_PL0_ENABLE 1 \
+    CONFIG.PSU__USE__IRQ0 1 \
     CONFIG.PSU__CRL_APB__PL0_REF_CTRL__FREQMHZ $mhz \
 ] $ps
 
@@ -72,6 +73,9 @@ apply_bd_automation -rule xilinx.com:bd_rule:axi4 -config [list \
 if {[llength [get_bd_nets -of_objects [get_bd_pins zynq_ps/saxihp0_fpd_aclk]]] == 0} {
     connect_bd_net [get_bd_pins zynq_ps/pl_clk0] [get_bd_pins zynq_ps/saxihp0_fpd_aclk]
 }
+
+# The stop interrupt (D-069): PL-PS IRQ0 bit 0, GIC SPI 89 (interrupt 121).
+connect_bd_net [get_bd_pins wpu_0/irq] [get_bd_pins zynq_ps/pl_ps_irq0]
 
 assign_bd_address
 set seg [get_bd_addr_segs -of_objects [get_bd_addr_spaces zynq_ps/Data] -filter {NAME =~ *wpu*}]

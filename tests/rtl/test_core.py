@@ -28,6 +28,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
 
 import cocotb  # noqa: E402
+from cocotb.triggers import RisingEdge  # noqa: E402
 
 BUILD = ROOT / "build" / "sim" / "core"
 TRACE = BUILD / "trace.log"
@@ -490,6 +491,165 @@ async def host_edited_state(dut):
         o = p.wait()
         assert o.kind == "trap" and o.trap == Trap.CODE_OOB and o.pc == pc, o
         _fence_clear(wpu)
+    await run_jobs([body])
+
+
+@cocotb.test()
+async def stop_interrupt(dut):
+    """The stop interrupt (D-069): a context leaving RUNNING (a host call, the end of
+    the call) sets its IRQ_PEND bit; the line is high while an enabled bit is pending;
+    writing 1s clears bits; a disabled context's stop is pending but keeps the line low."""
+    import wasmtime
+    from tests.common.simcore import run_jobs
+    from wpu.convert import convert
+    from wpu.device import Program, Wpu
+    t, _ = await _setup(dut)
+    img = convert(wasmtime.wat2wasm("""
+      (module (import "env" "h" (func $h (param i32) (result i32)))
+        (func (export "f") (param i32) (result i32) (call $h (local.get 0))))"""))
+    seen = []
+
+    async def watch():
+        while True:
+            await RisingEdge(dut.clk)
+            seen.append(int(dut.o_irq.value))
+    w = cocotb.start_soon(watch())
+
+    def phase1():
+        wpu = Wpu(t)
+        assert wpu.g("IRQ_EN") == 0 and wpu.g("IRQ_PEND") == 0
+        wpu.gset("IRQ_EN", 1 << 3)
+        p = Program(wpu, img, imports={"env.h": lambda a: [a[0] * 2]}, ctx=3)
+        assert p.invoke("f", 21) == [42]           # stops twice: the host call, the end
+        assert wpu.g("IRQ_PEND") == 1 << 3
+        wpu.gset("IRQ_PEND", 1 << 3)
+        assert wpu.g("IRQ_PEND") == 0
+        q = Program(wpu, img, imports={"env.h": lambda a: [a[0] + 1]}, ctx=5)
+        assert q.invoke("f", 1) == [2]
+        assert wpu.g("IRQ_PEND") == 1 << 5          # pending, but not enabled
+        _fence_clear(wpu)
+    await run_jobs([phase1])
+    assert 1 in seen, "the line never rose for an enabled context"
+    for _ in range(3):
+        await RisingEdge(dut.clk)
+    assert int(dut.o_irq.value) == 0, "a disabled context raised the line"
+
+    def phase2():
+        wpu = Wpu(t)
+        wpu.gset("IRQ_EN", (1 << 3) | (1 << 5))
+    await run_jobs([phase2])
+    for _ in range(3):
+        await RisingEdge(dut.clk)
+    assert int(dut.o_irq.value) == 1, "enabling a pending context did not raise the line"
+
+    def phase3():
+        wpu = Wpu(t)
+        wpu.gset("IRQ_PEND", 0xFF)
+        assert wpu.g("IRQ_PEND") == 0
+    await run_jobs([phase3])
+    for _ in range(3):
+        await RisingEdge(dut.clk)
+    assert int(dut.o_irq.value) == 0, "clearing did not lower the line"
+    w.cancel()
+
+
+@cocotb.test()
+async def small_window(dut):
+    """A buffer smaller than 2**MEM_AW (D-069): the code area moves to the top of the
+    buffer (DDR_SIZE), MEM_MAX shrinks to what is below it, and programs run."""
+    import wasmtime
+    from tests.common.simcore import run_jobs
+    from wpu.convert import convert
+    from wpu.device import Program, Wpu
+    t, _ = await _setup(dut)
+    img = convert(wasmtime.wat2wasm("""
+      (module (memory 1)
+        (func (export "f") (param i32) (result i32)
+          (i32.store (i32.const 100) (local.get 0))
+          (i32.add (i32.load (i32.const 100)) (i32.const 1))))"""))
+    half = 1 << (PARAMS["MEM_AW"] - 1)
+
+    class Half:
+        """The simulator's DDR buffer, but only its lower half handed to the WPU."""
+        def __getattr__(self, n):
+            return getattr(t, n)
+
+        def ddr_window(self, win):
+            b, sz = t.ddr_window(win)
+            return b, sz // 2
+
+    def body():
+        wpu = Wpu(Half())
+        assert wpu.g("DDR_SIZE") == half
+        assert wpu.caps["MEM_MAX"] == half - (1 << PARAMS["CODE_AW"])
+        for c, a in ((1, 41), (6, 99)):
+            p = Program(wpu, img, ctx=c)
+            assert p.invoke("f", a) == [a + 1]
+        assert wpu.g("ICACHE") >> 16 == 0 and wpu.g("MCACHE") >> 16 == 0, "AXI errors"
+        _fence_clear(wpu)
+        assert Wpu(t).g("DDR_SIZE") == 1 << PARAMS["MEM_AW"]     # back to the whole buffer
+    await run_jobs([body])
+
+
+@cocotb.test()
+async def code_offset(dut):
+    """CODE_OFF (D-069): the code area moved to the middle of the window; a linear-
+    memory region is clamped to the window and kept out of the code area (below it,
+    inside it, above it); programs run with code there. The window registers ignore
+    writes while a context runs."""
+    import wasmtime
+    from tests.common.simcore import run_jobs
+    from wpu.convert import convert
+    from wpu.device import CMD_HALT, CTX_REGS, REG, R, Program, Wpu
+    t, _ = await _setup(dut)
+    win, code = 1 << PARAMS["MEM_AW"], 1 << PARAMS["CODE_AW"]
+    mid = win // 2
+    img = convert(wasmtime.wat2wasm("""
+      (module (memory 1)
+        (func (export "f") (param i32) (result i32)
+          (i32.store (i32.const 64) (local.get 0))
+          (i32.mul (i32.load (i32.const 64)) (i32.const 3))))"""))
+    spin = convert(wasmtime.wat2wasm("""
+      (module (func (export "f") (loop $l (br $l))))"""))
+
+    def body():
+        wpu = Wpu(t)
+        assert wpu.g("CODE_OFF") == win - code
+        wpu.gset("CODE_OFF", mid)
+        wpu.gset("MCACHE", 1)
+        assert wpu.g("CODE_OFF") == mid and wpu.g("MEM_MAX") == mid
+        wpu.gset("CODE_OFF", win)                  # past the window: clamped
+        assert wpu.g("CODE_OFF") == win - code
+        wpu.gset("CODE_OFF", mid)
+        r = REG | CTX_REGS | 7 << 8
+
+        def region(base, n):
+            t.write(r | R["MEM_BASE"], base)
+            t.write(r | R["MEM"], n)
+            return t.read(r | R["MEM"])
+        assert region(mid - 0x1000, 0x10000) == 0x1000             # up to the code area
+        assert region(mid + 0x40, 0x1000) == 0                      # inside it
+        assert region(mid + code, 0x1000) == 0x1000                 # above it
+        assert region(win - 0x800, 0x1000) == 0x800                 # up to the window's end
+        t.write(r | R["MEM"], 0)
+        wpu2 = Wpu(t)                              # same window: CODE_OFF stays
+        assert wpu2.caps["MEM_MAX"] == mid
+        for c, a in ((2, 5), (5, 1000)):
+            assert Program(wpu2, img, ctx=c).invoke("f", a) == [3 * a]
+        # a running context locks the window
+        sp = Program(wpu2, spin, ctx=4)
+        sp.start("f")
+        size = wpu.g("DDR_SIZE")
+        wpu.gset("DDR_SIZE", size // 2)
+        wpu.gset("CODE_OFF", 0)
+        wpu.gset("DDR_BASE", 0x1000)
+        assert (wpu.g("DDR_SIZE"), wpu.g("CODE_OFF"), wpu.g("DDR_BASE")) == (size, mid, 0), "window changed"
+        sp.dev.command(CMD_HALT)
+        assert t.wait_stop(4, 1.0)
+        assert wpu.g("ICACHE") >> 16 == 0 and wpu.g("MCACHE") >> 16 == 0, "AXI errors"
+        _fence_clear(wpu)
+        wpu.gset("DDR_SIZE", size)                 # the default layout again
+        assert wpu.g("CODE_OFF") == win - code
     await run_jobs([body])
 
 

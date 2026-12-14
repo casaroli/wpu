@@ -65,6 +65,7 @@ module wpu_core
 
     output logic             o_running,      // a context is loaded in the core
     output logic [NCTX-1:0]  o_run,          // contexts in state RUNNING
+    output logic             o_irq,          // a context stopped (IRQ_PEND & IRQ_EN != 0)
 
     // linear memory in DDR: AXI4 master, 128-bit (single ID; INCR bursts)
     output logic [31:0]      m_axi_araddr,
@@ -118,10 +119,22 @@ module wpu_core
         G_CUR = 12'h034, G_STATES0 = 12'h038, G_STATES1 = 12'h03C, G_FENCE = 12'h040,
         G_SWITCHES = 12'h044, G_FILL_BUSY = 12'h048, G_NDBG = 12'h04C,
         G_DDR_BASE = 12'h050, G_DDR_SIZE = 12'h054, G_MCACHE = 12'h058, G_MEM_WIN = 12'h05C,
-        G_ICACHE = 12'h060, G_IC_FILLS = 12'h064;
-    // the code area is the top 2**CODE_AW bytes of the DDR window; linear memory is
-    // below it (D-067)
-    localparam logic [32:0] MEM_TOP = (33'd1 << MEM_AW) - (33'd1 << CODE_AW);
+        G_ICACHE = 12'h060, G_IC_FILLS = 12'h064, G_IRQ_EN = 12'h068, G_IRQ_PEND = 12'h06C,
+        G_CODE_OFF = 12'h070;
+    // The DDR window is the buffer the manager gives (DDR_SIZE, at most 2**MEM_AW):
+    // win_top. The code area is 2**CODE_AW bytes at code_off: by default the top of the
+    // window, set with DDR_SIZE; CODE_OFF moves it (D-069). Linear memory is anywhere
+    // else in the window (mem_lim). The three registers can be written only while no
+    // context is RUNNING or in the core and no fill runs, so the window never changes
+    // under a descriptor the core checked.
+    localparam logic [32:0] WIN_MAX = 33'd1 << MEM_AW;
+    localparam logic [32:0] CODE_SZ = 33'd1 << CODE_AW;
+    function automatic logic [32:0] win_of(input logic [32:0] size);
+        return size < WIN_MAX ? size : WIN_MAX;
+    endfunction
+    function automatic logic [32:0] top_of(input logic [32:0] size);
+        return win_of(size) >= CODE_SZ ? win_of(size) - CODE_SZ : 33'd0;
+    endfunction
     // breakpoints at 0x100 + 16*i (CTRL: bit 0 enable, [11:8] context; +4 PC)
     // watchpoints at 0x180 + 16*i (CTRL: bit 0 loads, bit 1 stores, [11:8] context;
     //                              +4 LO, +8 HI: inclusive byte range of linear memory)
@@ -354,6 +367,11 @@ module wpu_core
     logic            mm_b_done;
     logic [31:0]     ddr_base;          // DDR window (manager; second barrier)
     logic [32:0]     ddr_size;
+    logic [32:0]     win_top;           // win_of(ddr_size)
+    logic [32:0]     code_off;          // the code area's offset in the window
+    // linear memory below the code area ends here
+    wire  [32:0]     lo_top = code_off < win_top ? code_off : win_top;
+    wire             layout_ok;         // the window registers may be written
     logic            mc_inv, mc_idle, mc_drained;
     logic [15:0]     mc_err;
     logic            ic_idle, ic_inv_req, ic_inv_ack;
@@ -387,7 +405,7 @@ module wpu_core
         .rdata(code_rdata), .stall(i_stall),
         .drained(mc_drained), .inv_all(mc_inv), .inv_req(ic_inv_req),
         .inv_line(hq_addr[CODE_AW-1:6]), .inv_ack(ic_inv_ack),
-        .ddr_base, .ddr_size, .idle(ic_idle), .axi_err(ic_err), .fills(ic_fills),
+        .ddr_base, .ddr_size, .code_off(code_off), .idle(ic_idle), .axi_err(ic_err), .fills(ic_fills),
         .m_araddr(ic_araddr), .m_arvalid(ic_arvalid), .m_arready(ic_arready),
         .m_rdata(m_axi_rdata), .m_rresp(m_axi_rresp), .m_rlast(m_axi_rlast),
         .m_rvalid(ic_rvalid), .m_rready(ic_rready));
@@ -434,6 +452,11 @@ module wpu_core
     // ------------------------------------------------------------ helpers
     assign o_running = loaded;
     always_comb for (int c = 0; c < NCTX; c++) o_run[c] = st_b[c] == S_RUNNING;
+    assign layout_ok = !loaded && o_run == '0 && f_len == 0;
+    // Stop interrupt (D-069): a context leaving RUNNING sets its IRQ_PEND bit; the host
+    // clears bits by writing 1s; the line is high while an enabled bit is pending.
+    logic [NCTX-1:0] run_q, irq_en, irq_pend;
+    wire  [NCTX-1:0] run_fell = run_q & ~o_run;
 
     wire step_on = d.ctrl[0] && d.debug_en;
     wire fuel_en = d.ctrl[1];
@@ -448,10 +471,14 @@ module wpu_core
         return (33'(v) > room) ? room : 33'(v);
     endfunction
 
-    // limit for a linear-memory region at `base`: below the code area
+    // limit for a linear-memory region at `base`: inside the window, not into the code
+    // area (below it, or above it)
     function automatic logic [32:0] mem_lim(input logic [31:0] v, input logic [31:0] base);
         logic [32:0] room;
-        room = (33'(base) >= MEM_TOP) ? 33'd0 : MEM_TOP - 33'(base);
+        if (33'(base) < lo_top) room = lo_top - 33'(base);
+        else if (34'(base) >= 34'(code_off) + 34'(CODE_SZ) && 33'(base) < win_top)
+            room = win_top - 33'(base);
+        else room = 33'd0;
         return (33'(v) > room) ? room : 33'(v);
     endfunction
 
@@ -822,7 +849,7 @@ module wpu_core
         for (int c = 0; c < NCTX; c++) states[4*c +: 4] = {1'b0, st_b[c]};
         case (o)
             G_ID:          return 32'h5750_5531;          // "WPU1"
-            G_VERSION:     return 32'd6;                  // R1: memory and code in DDR
+            G_VERSION:     return 32'd7;                  // R1: stop interrupt (D-069)
             G_NCTX:        return 32'(NCTX);
             G_BUILD:       return BUILD_ID;
             G_CODE_MAX:    return 32'(1) << CODE_AW;
@@ -830,13 +857,16 @@ module wpu_core
             G_CSTACK_MAX:  return 32'(1) << CSTACK_AW;
             G_GLOBALS_MAX: return 32'(1) << GLOBALS_AW;
             G_TABLE_MAX:   return 32'(1) << TABLE_AW;
-            G_MEM_MAX:     return (ddr_size < MEM_TOP) ? 32'(ddr_size) : 32'(MEM_TOP);
+            G_MEM_MAX:     return 32'(lo_top);
+            G_CODE_OFF:    return 32'(code_off);
             G_MEM_WIN:     return 32'(1) << MEM_AW;
             G_DDR_BASE:    return ddr_base;
             G_DDR_SIZE:    return 32'(ddr_size);
             G_MCACHE:      return {mc_err, 15'd0, mc_idle};
             G_ICACHE:      return {ic_err, 15'd0, ic_idle};
             G_IC_FILLS:    return ic_fills;
+            G_IRQ_EN:      return 32'(irq_en);
+            G_IRQ_PEND:    return 32'(irq_pend);
             G_CYC_LO:      return cycles[31:0];
             G_CYC_HI:      return cycles[63:32];
             G_QUANTUM:     return quantum;
@@ -1200,7 +1230,7 @@ module wpu_core
         tb_b_en = 0;   tb_b_we = '0;   tb_b_addr = hq_addr[TABLE_AW+2:3];
         mm_b_en = 0;   mm_b_we = '0;   mm_b_addr = hq_addr[MEM_AW-1:2];
         // code region: the code area at the top of the window
-        if (hq_region == 4'h1) mm_b_addr = (MEM_AW-2)'(MEM_TOP >> 2) + (MEM_AW-2)'(hq_addr[CODE_AW-1:2]);
+        if (hq_region == 4'h1) mm_b_addr = (MEM_AW-2)'(code_off >> 2) + (MEM_AW-2)'(hq_addr[CODE_AW-1:2]);
         ic_inv_req = hs == 2'd3;
         if (f_len != 0) begin
             mm_b_en = 1; mm_b_we = 4'hF; mm_b_addr = f_addr[MEM_AW-1:2]; b_wdata32 = '0;
@@ -1451,13 +1481,17 @@ module wpu_core
             cur <= '0; loaded <= 0; skip_bp <= 0;
             cycles <= '0; quantum <= 32'd64; q_cnt <= '0; fence_cnt <= '0; switches <= '0;
             f_addr <= '0; f_len <= '0;
-            ddr_base <= '0; ddr_size <= '0; mc_inv <= 0;
+            ddr_base <= '0; ddr_size <= '0; win_top <= '0; code_off <= '0; mc_inv <= 0;
             next_pc <= '0;
             us <= U_IDLE; hs <= '0; h_ready <= 0; h_rdata <= '0;
             st_valid <= 0; r_done <= 0; wp_pend <= 0; c_tail <= 0;
+            run_q <= '0; irq_en <= '0; irq_pend <= '0; o_irq <= 0;
         end else begin
             cycles  <= cycles + 1;
             h_ready <= 0;
+            run_q    <= o_run;
+            irq_pend <= irq_pend | run_fell;
+            o_irq    <= |(irq_pend & irq_en);
             if (fence_hit) fence_cnt <= fence_cnt + 1;
 
             // ------------------------------------------------ fill engine
@@ -1474,8 +1508,21 @@ module wpu_core
                     h_ready <= 1;
                     if (h_we) begin
                         if (h_addr[11:0] == G_QUANTUM) quantum <= h_wdata;
-                        if (h_addr[11:0] == G_DDR_BASE) ddr_base <= {h_wdata[31:6], 6'd0};
-                        if (h_addr[11:0] == G_DDR_SIZE) ddr_size <= {1'b0, h_wdata[31:6], 6'd0};
+                        if (h_addr[11:0] == G_IRQ_EN) irq_en <= NCTX'(h_wdata);
+                        // write 1s to clear; a stop in this very cycle stays pending
+                        if (h_addr[11:0] == G_IRQ_PEND)
+                            irq_pend <= (irq_pend & ~NCTX'(h_wdata)) | run_fell;
+                        if (h_addr[11:0] == G_DDR_BASE && layout_ok) ddr_base <= {h_wdata[31:6], 6'd0};
+                        if (h_addr[11:0] == G_DDR_SIZE && layout_ok) begin
+                            ddr_size <= {1'b0, h_wdata[31:6], 6'd0};
+                            win_top  <= win_of({1'b0, h_wdata[31:6], 6'd0});
+                            code_off <= top_of({1'b0, h_wdata[31:6], 6'd0});
+                        end
+                        // 64-byte aligned, and the whole area inside 2**MEM_AW (the
+                        // host port addresses it from code_off)
+                        if (h_addr[11:0] == G_CODE_OFF && layout_ok)
+                            code_off <= (33'({h_wdata[31:6], 6'd0}) > WIN_MAX - CODE_SZ)
+                                        ? WIN_MAX - CODE_SZ : 33'({h_wdata[31:6], 6'd0});
                         if (h_addr[11:0] == G_MCACHE && h_wdata[0]) mc_inv <= 1;
                         for (int i = 0; i < NBP; i++) begin
                             if (h_addr[11:0] == 12'h100 + 12'(16 * i)) begin

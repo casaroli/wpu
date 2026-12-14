@@ -150,12 +150,12 @@ def _run_mgr(dut, t, args, env=None, opts=()):
     return p.returncode, out, err, srv.requests
 
 
-def _model(prog: str, argv, stdin: bytes):
+def _model(prog: str, argv, stdin: bytes, env: dict | None = None):
     """The same program under the Python model: (status or trap name, output)."""
     from wpu.model import TrapError
     from wpu.wasi import Wasi, run_model
     out: list[bytes] = []
-    w = Wasi(args=argv, stdin=stdin, stdout=out.append, stderr=out.append,
+    w = Wasi(args=argv, env=env, stdin=stdin, stdout=out.append, stderr=out.append,
              clock=lambda: 1_800_000_000 * 10**9,
              random=lambda n: bytes((37 * i + 11) & 255 for i in range(n)))
     try:
@@ -245,6 +245,114 @@ async def demo(dut):
         for ln in out.decode().splitlines():
             dut._log.info(ln)
         assert code == 0 and b"R1 DEMO (native manager) PASS" in out, err[-800:]
+
+    await bridge(body)()
+
+
+@cocotb.test()
+async def daemon(dut):
+    """wpu-mgrd and wpu-run (D-069): the daemon on two contexts, four programs at once
+    (two wait in its queue), one of them a .wasm converted and cached by the client;
+    each program's output and result as under the model. Then two clients killed while
+    their programs spin: the daemon halts both contexts and runs the next program."""
+    import shutil
+    import signal
+    import threading
+    import time
+    t = await _setup(dut)
+    sock = BUILD / "wpu.sock"
+    cache = BUILD / "cache"
+    shutil.rmtree(cache, ignore_errors=True)
+    sock.unlink(missing_ok=True)                 # a killed earlier run leaves it
+    env = {"PATH": os.environ["PATH"], "WPU_SOCKET": str(sock), "WPU_NO_SANDBOX": "1",
+           "XDG_CACHE_HOME": str(cache), "WPU_CONVERTER": str(ROOT / "tools" / "wpu_convert.py")}
+    runs = [  # path, args, stdin
+        (PROGS / "hello.wasm", ["a1"], b"stdin line\n"),
+        (IMAGES / "textstats.wpu", [], TEXT),
+        (IMAGES / "primes.wpu", ["300"], b""),
+        (IMAGES / "segments.wpu", [], b""),
+    ]
+
+    def client(path, args, stdin=b""):
+        return subprocess.Popen([str(MGR), "exec", "--stats", str(path), *args], stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+
+    def body():
+        srv = Server(dut, t)
+        d = subprocess.Popen([str(MGR), "--sim", f"127.0.0.1:{srv.port}", "daemon", "--no-irq",
+                              "--contexts", "2", "--socket", str(sock)],
+                             stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        bad = []
+        log: list[str] = []
+
+        def read_log():
+            for ln in d.stderr:
+                log.append(ln.rstrip())
+        threading.Thread(target=read_log, daemon=True).start()
+
+        def clients():
+            try:
+                for _ in range(600):
+                    if sock.exists():
+                        break
+                    time.sleep(0.1)
+                ps = [(r, client(r[0], r[1])) for r in runs]
+                res = {}
+
+                def talk(i, r, p):
+                    res[i] = p.communicate(r[2], timeout=1800)
+                ths = [threading.Thread(target=talk, args=(i, r, p)) for i, (r, p) in enumerate(ps)]
+                for x in ths:
+                    x.start()
+                for x in ths:
+                    x.join()
+                outs = [(r, res[i], p.returncode) for i, (r, p) in enumerate(ps)]
+                for (path, args, stdin), (out, err), code in outs:
+                    want, want_out = _model(path.stem, [path.name, *args], stdin, env)
+                    dut._log.info(f"daemon {path.name}: exit {code}; {err.decode().strip()[-160:]}")
+                    if isinstance(want, int):
+                        if (code, out) != (want, want_out):
+                            bad.append((path.name, code, out[:300], want_out[:300], err[-300:]))
+                    elif not (code == 128 and want in err.decode()):
+                        bad.append((path.name, code, err[-300:]))
+                if len(list((cache / "wpu").glob("*.wpu"))) != 1:
+                    bad.append(("cache", list(cache.iterdir())))
+                # killed clients: their contexts are halted and given back
+                spins = [client(IMAGES / "spin.wpu", []) for _ in range(2)]
+                for p in spins:
+                    p.stdin.close()
+                # both running (each in its own context), then killed
+                for _ in range(3600):
+                    if sum("started" in ln for ln in log) == len(runs) + 2:
+                        break
+                    time.sleep(0.5)
+                time.sleep(5)
+                for p in spins:
+                    p.send_signal(signal.SIGKILL)
+                    p.wait()
+                p = client(IMAGES / "primes.wpu", ["50"])
+                out, err = p.communicate(b"", timeout=1800)
+                want, want_out = _model("primes", ["primes.wpu", "50"], b"", env)
+                dut._log.info(f"daemon after the kills: exit {p.returncode}; {err.decode().strip()[-160:]}")
+                if (p.returncode, out) != (want, want_out):
+                    bad.append(("after kills", p.returncode, out[:200], err[-300:]))
+            except Exception as e:      # noqa: BLE001 - reported below
+                bad.append(("clients", repr(e)))
+            finally:
+                d.send_signal(signal.SIGTERM)
+
+        th = threading.Thread(target=clients)
+        th.start()
+        srv.serve()
+        th.join()
+        d.wait(timeout=60)
+        for ln in log:
+            dut._log.info(ln)
+        if sum("ended: kind 3" in ln for ln in log) != 2:      # K_HALTED, the killed two
+            bad.append(("halted", [ln for ln in log if "ended" in ln]))
+        for b in bad:
+            dut._log.error(repr(b))
+        assert not bad
 
     await bridge(body)()
 

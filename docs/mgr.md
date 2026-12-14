@@ -25,7 +25,10 @@ sudo ./wpu-mgr run [--env K=V] [--stdin F|-] [--pages N] [--fuel N] [--stats] pr
 | `src/wasi.rs` | WASI preview 1, a port of `sw/wpu/wasi.py` (no file system yet), over any `GuestMem` |
 | `src/broker.rs`, `src/mbox.rs` | the broker's side of a tenant's worker; the shared mailbox |
 | `src/worker.rs` | the worker process: WASI for one tenant, its sandbox, its view of memory |
-| `src/main.rs` | `info`, `run`, `demo` (the R1 demo), `bench`; `--inproc` keeps WASI in the manager |
+| `src/main.rs` | `info`, `run`, `demo` (the R1 demo), `bench`, `daemon`, `exec`; `--inproc` keeps WASI in the manager |
+| `src/daemon.rs` | wpu-mgrd (D-069): the socket, the context queue, the protocol |
+| `src/client.rs` | wpu-run (D-069): conversion cache, the request, the sandbox, serving WASI |
+| `src/irq.rs` | the stop interrupt (UIO): spin, then sleep |
 
 ## Linear memory, directly
 
@@ -136,3 +139,40 @@ Found on the way:
   kernel's audit log names the syscall that was refused.
 
 `WPU_MGR_TRACE=1` prints every host call with its arguments and result to stderr.
+
+## ./prog.wasm (D-069)
+
+```
+make board-mgrd BOARD=xilinx@192.168.3.1      # install wpu-mgrd, wpu-run, binfmt_misc; run hello.wasm
+./prog.wasm args...                           # on the board, as any user
+WPU_STATS=1 ./prog.wasm                       # + time, instructions, host calls
+sudo systemctl stop wpu-mgrd                  # give the WPU back to the tests and board-* targets
+```
+
+- **wpu-mgrd** (`wpu-mgr daemon`, systemd `wpu-mgrd.service`) loads the bitstream,
+  owns the WPU, takes the stop interrupt and listens on `/run/wpu/wpu.sock`. Each
+  connection gets a hardware context, or waits for one (at most 64 waiting). It
+  parses the image itself and bounds every memory request by the context's memory.
+- **wpu-run** (`wpu-mgr exec`, a link `/usr/local/bin/wpu-run`) is what
+  binfmt_misc starts for files beginning with `\0asm` or `WPUI`. A `.wasm` is
+  converted once (`python3 /usr/local/lib/wpu/tools/wpu_convert.py`) and cached in
+  `~/.cache/wpu/<sha256>.wpu`. The process serves the program's WASI as the
+  invoking user: arguments, environment, stdin (read whole unless a terminal),
+  stdout, stderr, and the current directory as `.` (read-write).
+- **Sandbox:** the kernel has no Landlock, so wpu-run uses what the worker uses, in
+  an unprivileged user namespace: new mount, network, IPC and UTS namespaces, a
+  read-only tmpfs root holding only the current directory, no capabilities,
+  no_new_privs and the worker's seccomp allowlist (plus `ppoll`).
+- **Ctrl-C** ends wpu-run; the daemon sees the socket close and halts the context
+  within 100 ms (or at once, if the program is in a host call).
+- **Stop interrupt:** after resuming a context the daemon spins on its STATE for
+  100 µs (`--spin-us`), then enables the context's IRQ_EN bit and sleeps. One thread
+  takes the interrupt (the PYNQ image's `fabric` UIO device, GIC SPI 89) and wakes
+  the contexts whose IRQ_PEND bits were set. A long computation costs no CPU.
+- **binfmt_misc** is not in the PYNQ kernel: `boards/ultra96v2/binfmt_misc` builds
+  Linux v5.15.19's `fs/binfmt_misc.c` as a module on the board, against the board's
+  own kernel tree. Its file system is mounted at `/run/binfmt_misc`
+  (`wpu-binfmt.service`).
+- **Memory:** wpu-run reaches the program's memory through the daemon (a mailbox
+  request per access). Mapping its slice directly needs a file descriptor for
+  exactly that slice (next step).

@@ -66,7 +66,8 @@ module axil_wpu #(
     output logic              m_axi_bready,
 
     output logic              o_running,
-    output logic [NCTX-1:0]   o_run
+    output logic [NCTX-1:0]   o_run,
+    output logic              o_irq
 );
     // ---------------------------------------------------------------- core
     logic        h_valid, h_we, h_ready;
@@ -75,7 +76,7 @@ module axil_wpu #(
     wpu_core #(.NCTX(NCTX), .CODE_AW(CODE_AW), .STACK_AW(STACK_AW), .CSTACK_AW(CSTACK_AW),
                .GLOBALS_AW(GLOBALS_AW), .TABLE_AW(TABLE_AW), .MEM_AW(MEM_AW),
                .BUILD_ID(BUILD_ID)) u_core (
-        .clk, .rst_n, .h_valid, .h_we, .h_addr, .h_wdata, .h_ready, .h_rdata, .o_running, .o_run,
+        .clk, .rst_n, .h_valid, .h_we, .h_addr, .h_wdata, .h_ready, .h_rdata, .o_running, .o_run, .o_irq,
         .m_axi_araddr, .m_axi_arvalid, .m_axi_arready, .m_axi_rdata, .m_axi_rresp, .m_axi_rlast,
         .m_axi_rvalid, .m_axi_rready, .m_axi_awaddr, .m_axi_awvalid, .m_axi_awready,
         .m_axi_wdata, .m_axi_wstrb, .m_axi_wvalid, .m_axi_wready, .m_axi_bresp, .m_axi_bvalid,

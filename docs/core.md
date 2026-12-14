@@ -66,7 +66,14 @@ block is an `$error` (`ESCAPE ...`).
 ### 1.1 Linear memory in DDR (R1, D-061)
 
 Linear memory is a window of DDR (`DDR_BASE`, `DDR_SIZE`, set once by the manager;
-2^`MEM_AW` bytes at most) behind a cache in block RAM, `wpu_mcache.sv`:
+2^`MEM_AW` bytes at most) behind a cache in block RAM, `wpu_mcache.sv`. The code
+area is the window's top 2^`CODE_AW` bytes; the top is the end of the buffer the
+manager gives (`DDR_SIZE`), not of 2^`MEM_AW`, so one bitstream works with whatever
+contiguous buffer the kernel can give (D-069; `MEM_MAX` reads what is left below the
+code area). `CODE_OFF` can move the code area anywhere in the window; a linear-memory
+region may then also lie above it, never across it (`mem_lim`, formal `p2_mem`). The
+window registers are locked while any context runs, so the window never changes under
+a descriptor the core already checked. The host port reaches 128 MiB of linear memory, so `MEM_AW` ≤ 27.
 
 - **Cache:** direct-mapped, 2^`CACHE_AW` lines of 64 bytes (board: 1024 lines,
   64 KiB), physically tagged by the offset in the window, four 32-bit data banks.
@@ -268,7 +275,7 @@ accesses wait while a FILL is in progress.
 | Offset | Register | | Offset | Register |
 |---|---|---|---|---|
 | 0x000 | ID `0x57505531` ("WPU1") | | 0x030 | QUANTUM (instructions per slice, rw) |
-| 0x004 | VERSION (6 = R1: memory and code in DDR) | | 0x034 | CUR (context in the core) |
+| 0x004 | VERSION (7 = R1: stop interrupt, D-069) | | 0x034 | CUR (context in the core) |
 | 0x008 | NCTX | | 0x038/03C | STATES0/1: 4 bits per context |
 | 0x00C | BUILD (git hash of the bitstream) | | 0x040 | FENCE (accesses the fence blocked; must stay 0) |
 | 0x010–0x024 | CODE/STACK/CSTACK/GLOBALS/TABLE/MEM_MAX (pool sizes; MEM_MAX: DDR window below the code area) | | 0x044 | SWITCHES |
@@ -277,6 +284,8 @@ accesses wait while a FILL is in progress.
 | 0x050 | DDR_BASE (physical, 64-byte aligned, rw) | | 0x054 | DDR_SIZE (bytes, rw; 0 = no DDR) |
 | 0x058 | MCACHE: read [0] idle, [31:16] AXI errors; write 1 = invalidate both caches | | 0x05C | MEM_WIN (2^`MEM_AW`) |
 | 0x060 | ICACHE: read [0] idle, [31:16] AXI errors | | 0x064 | IC_FILLS (lines read from DDR) |
+| 0x068 | IRQ_EN: bit c enables context c's stop interrupt (rw) | | 0x06C | IRQ_PEND: bit c set when context c leaves RUNNING; write 1s to clear |
+| 0x070 | CODE_OFF: the code area's offset in the window (rw, 64-byte aligned; set to the window's top by a DDR_SIZE write) | | | DDR_BASE, DDR_SIZE, CODE_OFF ignore writes while a context is RUNNING or in the core, or a fill runs |
 | 0x100 + 16·i | breakpoint i: CTRL (bit 0 enable, [11:8] context), +4 PC | | 0x180 + 16·i | watchpoint i: CTRL (bit 0 loads, bit 1 stores, [11:8] context), +4 LO, +8 HI (inclusive bytes) |
 
 **Context registers** at `0x1000 + 0x100·c`:

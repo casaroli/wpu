@@ -1,7 +1,7 @@
 // wpu_icache: code in DDR behind an instruction cache (R1, D-067; docs/core.md §1.1).
 //
-// The code area is the top 2**CODE_AW bytes of the DDR window (window offsets
-// [2**MEM_AW - 2**CODE_AW, 2**MEM_AW)); the core addresses code by its offset in the
+// The code area is the top 2**CODE_AW bytes of the DDR window (offsets [code_off,
+// code_off + 2**CODE_AW); the core sets code_off from DDR_SIZE); the core addresses code by its offset in the
 // area, as it addressed the old block-RAM code pool. The core's port is the pool's:
 // a fetch reads the word at addr and, with en1, the next one; both arrive in the cycle
 // after the request.
@@ -50,6 +50,7 @@ module wpu_icache #(
     // window and status
     input  wire  [31:0]          ddr_base,
     input  wire  [32:0]          ddr_size,
+    input  wire  [32:0]          code_off,   // the code area's offset in the window
     output logic                 idle,
     output logic [15:0]          axi_err,
     output logic [31:0]          fills,      // lines read from DDR
@@ -67,7 +68,6 @@ module wpu_icache #(
     localparam int LW   = CODE_AW - 6;            // line address bits
     localparam int TAGW = LW - IC_AW;             // tag bits
     localparam int IXW  = IC_AW + 3;              // bank index: {line, pair}
-    localparam logic [32:0] CODE_OFF = (33'd1 << MEM_AW) - (33'd1 << CODE_AW);
 
     if (TAGW < 1 || TAGW > 15 || CODE_AW > MEM_AW) begin : g_bad_params
         $error("wpu_icache: need 1 <= CODE_AW - 6 - IC_AW <= 15 and CODE_AW <= MEM_AW");
@@ -161,7 +161,7 @@ module wpu_icache #(
     logic           bv, half;           // a beat is buffered; writing its second half
     logic [127:0]   bd;
     logic           blast;
-    wire  [32:0] ar_off = CODE_OFF + 33'({f_line, 6'd0});
+    wire  [32:0] ar_off = code_off + 33'({f_line, 6'd0});
     wire         ar_in  = ar_off + 33'd64 <= win_size;
     assign m_araddr  = ddr_base + ar_off[31:0];
     assign m_arvalid = cs == C_AR && ar_in;
@@ -252,7 +252,7 @@ module wpu_icache #(
     // the AXI master addresses only whole lines of the code area inside the window
     always_comb begin
         if (rst_n && m_arvalid) begin
-            p_ic_ar: assert (34'(m_araddr) >= 34'(ddr_base) + 34'(CODE_OFF) &&
+            p_ic_ar: assert (34'(m_araddr) >= 34'(ddr_base) + 34'(code_off) &&
                              34'(m_araddr) + 34'd64 <= 34'(ddr_base) + 34'(win_size));
         end
     end

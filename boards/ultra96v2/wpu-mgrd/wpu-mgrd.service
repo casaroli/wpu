@@ -1,0 +1,16 @@
+# wpu-mgrd (D-069): loads the WPU bitstream and owns the WPU; programs started as
+# ./prog.wasm (binfmt_misc -> wpu-run) connect to /run/wpu/wpu.sock.
+[Unit]
+Description=WPU daemon (WebAssembly Processing Unit)
+After=local-fs.target
+Wants=wpu-binfmt.service
+
+[Service]
+Type=simple
+ExecStartPre=/usr/local/lib/wpu/load-bit.sh
+ExecStart=/usr/local/bin/wpu-mgr daemon
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

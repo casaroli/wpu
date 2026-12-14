@@ -113,14 +113,28 @@ pub mod board {
     const GEM_CLOSE: u64 = iow(0x09, size_of::<GemClose>());
     const ZOCL_BO_FLAGS_CMA: u32 = 1 << 28;
 
+    /// Smallest window to fall back to; CMA left for others (PYNQ, the display).
+    const MIN_WINDOW: usize = 16 << 20;
+    const CMA_SPARE: usize = 8 << 20;
+
+    /// Free CMA in bytes (/proc/meminfo), or 0 if unknown.
+    fn cma_free() -> usize {
+        std::fs::read_to_string("/proc/meminfo").ok()
+            .and_then(|m| m.lines().find(|l| l.starts_with("CmaFree:"))
+                .and_then(|l| l.split_whitespace().nth(1)?.parse::<usize>().ok()))
+            .map_or(0, |kb| kb << 10)
+    }
+
     fn err(what: &str) -> String {
         format!("{what}: {}", std::io::Error::last_os_error())
     }
 
     impl Board {
         /// `phys`/`len`: the WPU's AXI-Lite window (0xA000_0000, 256 MiB on the
-        /// Ultra96 build); `mem_bytes`: the linear-memory buffer to allocate.
-        pub fn open(phys: u64, len: usize, mem_bytes: usize) -> Result<Board, String> {
+        /// Ultra96 build); `max_bytes`: the most to allocate for the DDR window. The
+        /// buffer is the largest power of two up to the core's window (MEM_WIN) and
+        /// `max_bytes` that the free CMA holds; the code area is at its top (D-069).
+        pub fn open(phys: u64, len: usize, max_bytes: usize) -> Result<Board, String> {
             unsafe {
                 let p = CString::new("/dev/mem").unwrap();
                 let fd = libc::open(p.as_ptr(), libc::O_RDWR | libc::O_SYNC);
@@ -135,7 +149,13 @@ pub mod board {
                 }
                 let mut b = Board { regs: regs as *mut u32, regs_len: len, ddr: ptr::null_mut(),
                                     ddr_len: 0, ddr_phys: 0, drm_fd: -1, bo: 0 };
-                b.alloc_ddr(mem_bytes)?;
+                let win = std::ptr::read_volatile(b.regs.add((crate::regs::g::MEM_WIN / 4) as usize)) as usize;
+                let mut n = max_bytes.min(win.max(1 << 20));
+                let free = cma_free();
+                while n > MIN_WINDOW && n + CMA_SPARE > free {
+                    n /= 2;
+                }
+                b.alloc_ddr(n)?;
                 Ok(b)
             }
         }

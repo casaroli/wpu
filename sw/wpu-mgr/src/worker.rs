@@ -290,16 +290,24 @@ pub fn main() -> Result<u8, String> {
         crate::fix(&mut w);
     }
     w.bind_names(&s.imports);
+    serve(&mb, slice.map(|b| (b, s.slice.1)), &mut w, &|| true);
+    Ok(0)
+}
+
+/// Serve host calls from mailbox `mb` until QUIT, or until `alive` says the broker is
+/// gone. `slice`: the tenant's memory mapped here (base, bytes), used when the broker
+/// says DDR is current; otherwise memory goes through the broker.
+pub fn serve(mb: &Shared, slice: Option<(*mut u8, u64)>, w: &mut Wasi, alive: &dyn Fn() -> bool) {
     loop {
-        if mb.wait(&[mbox::CALL, mbox::QUIT], &|| true) == Some(mbox::QUIT) {
-            return Ok(0);
+        if mb.wait(&[mbox::CALL, mbox::QUIT], alive) != Some(mbox::CALL) {
+            return;
         }
         let (idx, args, size, direct) = {
             let m = mb.m();
             (m.idx, m.args[..(m.nargs as usize).min(mbox::MAX_ARGS)].to_vec(), m.mem_size, m.direct != 0)
         };
         let (r, dirty) = match slice {
-            Some(base) if direct && size as u64 <= s.slice.1 => {
+            Some((base, len)) if direct && size as u64 <= len => {
                 let mut mem = SliceMem { base, size, dirty: false };
                 let r = w.serve(idx, &args, &mut mem);
                 (r, mem.dirty)
@@ -466,9 +474,21 @@ mod nr {
 
 #[cfg(target_arch = "aarch64")]
 fn seccomp() -> Result<(), String> {
+    seccomp_with(&[])
+}
+
+/// The filter for wpu-run (client.rs): the worker's, plus ppoll (is the daemon still
+/// there?).
+#[cfg(target_arch = "aarch64")]
+pub fn seccomp_client() -> Result<(), String> {
+    seccomp_with(&[73])
+}
+
+#[cfg(target_arch = "aarch64")]
+fn seccomp_with(extra: &[u32]) -> Result<(), String> {
     let ins = |code, jt, jf, k| SockFilter { code, jt, jf, k };
     let mut f = vec![ins(LD_ABS, 0, 0, 4), ins(JEQ, 1, 0, nr::ARCH), ins(RET, 0, 0, KILL), ins(LD_ABS, 0, 0, 0)];
-    for &n in nr::ALLOWED {
+    for &n in nr::ALLOWED.iter().chain(extra) {
         f.push(ins(JEQ, 0, 1, n));
         f.push(ins(RET, 0, 0, ALLOW));
     }
@@ -481,6 +501,11 @@ fn seccomp() -> Result<(), String> {
     let prog = SockFprog { len: f.len() as u16, filter: f.as_ptr() };
     let r = unsafe { libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &prog as *const SockFprog, 0, 0) };
     if r != 0 { Err(os_err("seccomp")) } else { Ok(()) }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+pub fn seccomp_client() -> Result<(), String> {
+    seccomp()
 }
 
 #[cfg(not(target_arch = "aarch64"))]

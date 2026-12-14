@@ -82,6 +82,8 @@ pub struct Wpu {
     pub nctx: u32,
     pub caps: [u32; 6],
     sh: Mutex<Shared>,
+    /// the stop interrupt (D-069), when the daemon took it; else waits spin
+    pub irq: std::sync::OnceLock<Arc<crate::irq::Irq>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -148,11 +150,20 @@ impl Wpu {
         let pools = caps.iter().enumerate()
             .map(|(i, &s)| Pool { size: s, align: match i { P_CODE => 4, P_MEM => PAGE as u32, _ => 1 }, used: vec![] })
             .collect();
-        Ok(Wpu { nctx, caps, t, sh: Mutex::new(Shared { pools, code: HashMap::new() }) })
+        Ok(Wpu { nctx, caps, t, sh: Mutex::new(Shared { pools, code: HashMap::new() }), irq: Default::default() })
     }
 
     pub fn g(&self, a: u32) -> u32 {
         self.t.read(REG | a)
+    }
+
+    /// Wait until context `ctx` is not RUNNING (on the interrupt, if taken); false
+    /// after `timeout`.
+    pub fn wait_stop(&self, ctx: u32, timeout: Duration) -> bool {
+        match self.irq.get() {
+            Some(i) => i.wait_stop(ctx, timeout),
+            None => self.t.wait_stop(ctx, timeout),
+        }
     }
 }
 
@@ -197,6 +208,10 @@ pub trait Host {
     /// Serve host call `idx` (an import's Wasm function index) with `args`; `mem`
     /// is the context's linear memory.
     fn call(&mut self, idx: u32, args: &[u64], mem: &mut Mem) -> HostResult;
+    /// The program's owner is gone (a client closed its connection): halt it.
+    fn cancelled(&mut self) -> bool {
+        false
+    }
 }
 
 impl Program {
@@ -382,7 +397,7 @@ impl Program {
     fn stop_and_ready(&self) {
         if self.reg(r::STATE) == S_RUNNING {
             self.set(r::CMD, CMD_HALT);
-            self.wpu.t.wait_stop(self.ctx, Duration::from_secs(1));
+            self.wpu.wait_stop(self.ctx, Duration::from_secs(1));
         }
         self.set(r::STATE, S_READY);
     }
@@ -459,7 +474,13 @@ impl Program {
         self.set(r::CMD, CMD_INVOKE);
         self.generation = self.reg(r::GEN);
         loop {
-            while !self.wpu.t.wait_stop(self.ctx, Duration::from_secs(3600)) {}
+            let mut halting = false;
+            while !self.wpu.wait_stop(self.ctx, Duration::from_millis(100)) {
+                if !halting && host.cancelled() {
+                    self.set(r::CMD, CMD_HALT);
+                    halting = true;
+                }
+            }
             let st = self.reg(r::STATE);
             match st {
                 S_HOSTCALL => match self.hostcall(host)? {

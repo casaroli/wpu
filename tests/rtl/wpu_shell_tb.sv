@@ -26,6 +26,7 @@ module wpu_shell_tb #(
     input  wire         s_axil_rready,
     output logic        o_running,
     output logic [NCTX-1:0] o_run,
+    output logic        o_irq,
     output logic        clk
 );
     initial clk = 1'b0;

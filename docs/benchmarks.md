@@ -305,7 +305,10 @@ Directions:
 - **Hand over the call as a descriptor in DDR.** The core writes the index and
   arguments there, replacing several register reads.
 - **Drain only the dirty lines** a call touches, not the whole memory cache.
-- **D-069 cuts the hop:** the program's own process serves its calls.
+- **The hop stays in D-069.** The program's own process serves its calls, but it
+  never gets registers, so the daemon still sees each stop and hands the call over
+  (as the broker does to a worker today). Cutting the hop needs a register page per
+  context that the client can map: its host-call registers only.
 - **Keep the spin before blocking.** Waking from an interrupt costs 10–20 µs on
   Linux, so the daemon spins for a few microseconds before blocking, which keeps
   host calls on the fast path.

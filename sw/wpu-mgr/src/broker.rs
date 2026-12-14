@@ -59,66 +59,73 @@ impl WorkerHost {
 
 impl Host for WorkerHost {
     fn call(&mut self, idx: u32, args: &[u64], mem: &mut Mem) -> HostResult {
-        if args.len() > mbox::MAX_ARGS {
-            return HostResult::Trap(trap::IMPORT_DENIED);
+        let pid = self.child.id() as i32;
+        let alive = move || unsafe {
+            // exited (even unreaped)? WNOWAIT leaves it for `Child::wait`
+            let mut si: libc::siginfo_t = std::mem::zeroed();
+            libc::waitid(libc::P_PID, pid as libc::id_t, &mut si,
+                         libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) == 0 && si.si_pid() == 0
+        };
+        match call(&self.mb, self.has_slice, &mut self.memops, idx, args, mem, &alive) {
+            Some(r) if self.alive() => r,
+            _ => self.died(),
         }
-        {
-            let m = self.mb.m();
-            m.idx = idx;
-            m.nargs = args.len() as u32;
-            m.args[..args.len()].copy_from_slice(args);
-            m.mem_size = mem.size();
-            m.direct = (self.has_slice && mem.direct()) as u32;
-            m.dirty = 0;
-        }
-        self.mb.post(mbox::CALL);
-        loop {
-            let pid = self.child.id() as i32;
-            let alive = move || unsafe {
-                // exited (even unreaped)? WNOWAIT leaves it for `Child::wait`
-                let mut si: libc::siginfo_t = std::mem::zeroed();
-                libc::waitid(libc::P_PID, pid as libc::id_t, &mut si,
-                             libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) == 0 && si.si_pid() == 0
-            };
-            match self.mb.wait(&[mbox::MEMOP, mbox::DONE], &alive) {
-                None => return self.died(),
-                Some(mbox::DONE) => break,
-                Some(_) => {
-                    // a memory request: within the call's memory, at most the data area
-                    self.memops += 1;
-                    let m = self.mb.m();
-                    let (a, n) = (m.m_addr, (m.m_len as usize).min(mbox::DATA));
-                    let ok = if m.m_op == mbox::M_READ {
-                        match mem.read(a, n) {
-                            Ok(v) => {
-                                m.data[..n].copy_from_slice(&v);
-                                true
-                            }
-                            Err(_) => false,
+    }
+}
+
+/// Hand host call `idx` to the other side of mailbox `mb` and serve its memory
+/// requests until it answers. None: the other side is gone (`alive` said so).
+pub fn call(mb: &Shared, has_slice: bool, memops: &mut u64, idx: u32, args: &[u64], mem: &mut Mem,
+            alive: &dyn Fn() -> bool) -> Option<HostResult> {
+    if args.len() > mbox::MAX_ARGS {
+        return Some(HostResult::Trap(trap::IMPORT_DENIED));
+    }
+    {
+        let m = mb.m();
+        m.idx = idx;
+        m.nargs = args.len() as u32;
+        m.args[..args.len()].copy_from_slice(args);
+        m.mem_size = mem.size();
+        m.direct = (has_slice && mem.direct()) as u32;
+        m.dirty = 0;
+    }
+    mb.post(mbox::CALL);
+    loop {
+        match mb.wait(&[mbox::MEMOP, mbox::DONE], alive) {
+            None => return None,
+            Some(mbox::DONE) => break,
+            Some(_) => {
+                // a memory request: within the call's memory, at most the data area
+                *memops += 1;
+                let m = mb.m();
+                let (a, n) = (m.m_addr, (m.m_len as usize).min(mbox::DATA));
+                let ok = if m.m_op == mbox::M_READ {
+                    match mem.read(a, n) {
+                        Ok(v) => {
+                            m.data[..n].copy_from_slice(&v);
+                            true
                         }
-                    } else {
-                        mem.write(a, &m.data[..n]).is_ok()
-                    };
-                    m.m_fault = !ok as u32;
-                    self.mb.post(mbox::MEMDONE);
-                }
+                        Err(_) => false,
+                    }
+                } else {
+                    mem.write(a, &m.data[..n]).is_ok()
+                };
+                m.m_fault = !ok as u32;
+                mb.post(mbox::MEMDONE);
             }
         }
-        if !self.alive() {
-            return self.died();
-        }
-        let m = self.mb.m();
-        if m.dirty != 0 {
-            mem.mark_dirty();
-        }
-        let r = match m.status {
-            mbox::R_OK => HostResult::Ok(m.results[..(m.nres as usize).min(mbox::MAX_RESULTS)].to_vec()),
-            mbox::R_EXIT => HostResult::Exit(m.code),
-            _ => HostResult::Trap(m.code),
-        };
-        m.state.store(mbox::IDLE, std::sync::atomic::Ordering::Release);
-        r
     }
+    let m = mb.m();
+    if m.dirty != 0 {
+        mem.mark_dirty();
+    }
+    let r = match m.status {
+        mbox::R_OK => HostResult::Ok(m.results[..(m.nres as usize).min(mbox::MAX_RESULTS)].to_vec()),
+        mbox::R_EXIT => HostResult::Exit(m.code),
+        _ => HostResult::Trap(m.code),
+    };
+    m.state.store(mbox::IDLE, std::sync::atomic::Ordering::Release);
+    Some(r)
 }
 
 impl Drop for WorkerHost {

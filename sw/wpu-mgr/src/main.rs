@@ -11,6 +11,10 @@
 //!   wpu-mgr [--sim HOST:PORT] demo [--quick] DIR   the R1 demo: seven tenants at once
 //!           (--quick: smaller runs, for the simulation)
 //!   wpu-mgr [--sim HOST:PORT] bench DIR     host-call cost (isum, fsum, writes)
+//!   wpu-mgr [--sim HOST:PORT] daemon [--socket PATH] [--spin-us N] [--no-irq] [--contexts N]
+//!           wpu-mgrd (D-069): owns the WPU; programs connect to it (daemon.rs)
+//!   wpu-mgr exec [--pages N] [--stats] PROG.wasm [ARGS...]   (also as `wpu-run`)
+//!           run a program through the daemon, serving its WASI here (client.rs)
 //!
 //! Programs are images converted offline by the Python converter (tools/wpu_convert.py).
 //! On the board (the default) the bitstream must be loaded first; the manager maps
@@ -18,11 +22,15 @@
 //! runs as root.
 
 mod broker;
+mod client;
+mod daemon;
 mod fs;
 mod guest;
 mod image;
+mod irq;
 mod mbox;
 mod regs;
+mod sha256;
 mod transport;
 mod wasi;
 mod worker;
@@ -48,7 +56,7 @@ static SIM: AtomicBool = AtomicBool::new(false);
 
 const WPU_PHYS: u64 = 0xA000_0000; // the Ultra96 build's AXI-Lite window (build.tcl)
 const WPU_SPAN: usize = 0x1000_0000; // the whole window: registers, pools, linear memory
-const MEM_BYTES: usize = 64 << 20;
+const MEM_BYTES: usize = 128 << 20; // at most; the core's window and free CMA decide (D-069)
 
 fn open(sim: &Option<String>) -> Result<Arc<Wpu>, String> {
     let t: Arc<dyn Transport> = match sim {
@@ -457,6 +465,20 @@ fn cmd_bench(wpu: Arc<Wpu>, dir: &str) -> Result<u8, String> {
 
 fn main() -> ExitCode {
     let mut a: Vec<String> = std::env::args().skip(1).collect();
+    // binfmt_misc runs `wpu-run PROG ARGS...` (a link to this binary), D-069
+    let argv0 = std::env::args().next().unwrap_or_default();
+    if argv0.rsplit('/').next() == Some("wpu-run") || a.first().map(|s| s.as_str()) == Some("exec") {
+        if a.first().map(|s| s.as_str()) == Some("exec") {
+            a.remove(0);
+        }
+        return match client::main(a) {
+            Ok(c) => ExitCode::from(c),
+            Err(e) => {
+                eprintln!("wpu-run: {e}");
+                ExitCode::from(1)
+            }
+        };
+    }
     if a.first().map(|s| s.as_str()) == Some("worker") {
         return match worker::main() {
             Ok(c) => ExitCode::from(c),
@@ -494,10 +516,11 @@ fn main() -> ExitCode {
                 Ok(0)
             }
             "run" => cmd_run(open(&sim)?, a),
+            "daemon" => daemon::main(open(&sim)?, a),
             "demo" => cmd_demo(open(&sim)?, a),
             "bench" => cmd_bench(open(&sim)?, a.first().map(|s| s.as_str()).unwrap_or("wpu/bench")),
             _ => {
-                eprintln!("usage: wpu-mgr [--sim HOST:PORT] [--inproc] info | run [opts] PROG.wpu [ARGS] | demo DIR | bench DIR");
+                eprintln!("usage: wpu-mgr [--sim HOST:PORT] [--inproc] info | run [opts] PROG.wpu [ARGS] | demo DIR | bench DIR | daemon [--socket P] [--spin-us N] [--no-irq] [--contexts N]\n       wpu-mgr exec PROG [ARGS] (= wpu-run)");
                 Ok(2)
             }
         }
