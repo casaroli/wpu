@@ -200,6 +200,7 @@ pub fn main(wpu: Arc<Wpu>, mut a: Vec<String>) -> Result<u8, String> {
     }
     // a program's memory, unless it asks (--pages): an equal share of the pool
     let share = (wpu.caps[5] / nctx / 65536).max(1);
+    notify_ready();
     let slots = Arc::new(Slots { free: Mutex::new((vec![true; nctx as usize], 0)), cv: Condvar::new() });
     eprintln!("wpu-mgrd: {nctx} contexts, {share} pages (64 KiB) of memory each by default, socket {path}, {}",
               if wpu.irq.get().is_some() { format!("stop interrupt (spin {spin_us} us)") } else { "polling".into() });
@@ -214,6 +215,26 @@ pub fn main(wpu: Arc<Wpu>, mut a: Vec<String>) -> Result<u8, String> {
         });
     }
     Ok(0)
+}
+
+/// Tell systemd the socket is up (Type=notify), if it started us.
+fn notify_ready() {
+    let Some(p) = std::env::var_os("NOTIFY_SOCKET") else { return };
+    let p = p.to_string_lossy().to_string();
+    let sock = match std::os::unix::net::UnixDatagram::unbound() {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let r = if let Some(abs) = p.strip_prefix('@') {
+        use std::os::linux::net::SocketAddrExt;
+        std::os::unix::net::SocketAddr::from_abstract_name(abs.as_bytes())
+            .and_then(|a| sock.send_to_addr(b"READY=1", &a))
+    } else {
+        sock.send_to(b"READY=1", &p)
+    };
+    if let Err(e) = r {
+        eprintln!("wpu-mgrd: notify systemd: {e}");
+    }
 }
 
 fn peer(s: &UnixStream) -> String {

@@ -6,7 +6,8 @@ After=local-fs.target
 Wants=wpu-binfmt.service
 
 [Service]
-Type=simple
+Type=notify
+NotifyAccess=main
 ExecStartPre=/usr/local/lib/wpu/load-bit.sh
 ExecStart=/usr/local/bin/wpu-mgr daemon
 Restart=on-failure
