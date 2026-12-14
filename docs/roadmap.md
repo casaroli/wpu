@@ -111,6 +111,9 @@ proofs cover them from the start.
 
 ### 5.1 R2: threads on one core (D-060)
 
+The detailed design, with what real programs need, is in [r2.md](r2.md) (D-074 to
+D-078, proposed).
+
 - **Shared memory:** the threads of one instance are contexts that share one linear
   memory region (seam 2). The proof becomes "only the contexts granted a region
   reach it".
