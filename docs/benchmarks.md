@@ -313,3 +313,27 @@ Directions:
   Linux, so the daemon spins for a few microseconds before blocking, which keeps
   host calls on the fast path.
 
+
+## D-069: ./prog.wasm through wpu-mgrd (BUILD 0x0d12be80, 14 Dec)
+
+Programs started as `./prog.wasm` on the board (binfmt_misc → wpu-run → wpu-mgrd),
+from the conversion cache. CPU time is the client's (bash `time`) and the daemon's
+(`/proc/PID/stat`) during the run.
+
+| Run | Wall | wpu-run CPU | daemon CPU |
+|---|---|---|---|
+| `primes.wasm 3000000` | 4.62 s | 21 ms | 60 ms |
+| `primes.wasm 400000` | 0.68 s | 23 ms | 40 ms |
+| `spin.wasm` for 4 s, then SIGINT | 4.01 s | 10 ms | 0 ms |
+| 12 × `primes.wasm 400000` at once (8 contexts, 4 queued) | 8.72 s | | |
+| `writes.wasm` (2,000 `fd_write`) | 0.093 s | | 16.8 µs per host call |
+
+- **Almost no host CPU while a program computes.** The daemon spins 100 µs after
+  each resume, then sleeps on the stop interrupt.
+- **Twelve at once take 12 × 0.68 s plus 6 %:** one core shares its time slices
+  until R4.
+- **A host call costs the daemon about what the broker paid** (16.8 µs against
+  14.3–15.7 µs). The call still goes from the daemon to the client and back, and
+  every memory access is a mailbox round trip (D-070 proposes direct mapping).
+- **The old benchmarks are unchanged on this bitstream.** With the daemon stopped,
+  `make board-mgr` gives isum 560 ms, writes 54 ms (25.2 µs per call), demo 7/7 PASS.

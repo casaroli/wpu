@@ -43,6 +43,9 @@ pub struct Wasi {
     pub env: Vec<Vec<u8>>,
     pub stdin: Vec<u8>,
     stdin_pos: usize,
+    /// read stdin live from this file descriptor instead (wpu-run, D-069): fd_read
+    /// blocks until input comes, as it would in a native program
+    pub stdin_fd: Option<i32>,
     pub stdout: Sink,
     pub stderr: Sink,
     /// realtime clock (ns); None: the system's
@@ -62,7 +65,7 @@ impl Wasi {
         Wasi {
             args: args.into_iter().map(String::into_bytes).collect(),
             env: env.into_iter().map(|(k, v)| format!("{k}={v}").into_bytes()).collect(),
-            stdin, stdin_pos: 0, stdout, stderr, clock: None, random: None,
+            stdin, stdin_pos: 0, stdin_fd: None, stdout, stderr, clock: None, random: None,
             bound: HashMap::new(), fs: None, calls: HashMap::new(), start: Instant::now(),
         }
     }
@@ -148,6 +151,32 @@ impl Wasi {
             "fd_read" => {
                 if a32(0) != 0 {
                     EBADF
+                } else if let Some(fd) = self.stdin_fd {
+                    // one read, as much as the buffers take (at most 64 KiB)
+                    let iovs = Self::iovs(m, a32(1), a32(2))?;
+                    let want = iovs.iter().map(|&(_, l)| l as usize).sum::<usize>().min(64 << 10);
+                    let mut buf = vec![0u8; want];
+                    let n = loop {
+                        let r = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut _, want) };
+                        if r >= 0 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                            break r;
+                        }
+                    };
+                    if n < 0 {
+                        29 // EIO
+                    } else {
+                        let mut off = 0usize;
+                        for (p, ln) in iovs {
+                            if off >= n as usize {
+                                break;
+                            }
+                            let k = (ln as usize).min(n as usize - off);
+                            m.write(p, &buf[off..off + k])?;
+                            off += k;
+                        }
+                        m.put32(a32(3), n as u32)?;
+                        SUCCESS
+                    }
                 } else {
                     let mut total = 0u32;
                     for (p, ln) in Self::iovs(m, a32(1), a32(2))? {
@@ -263,11 +292,20 @@ impl Wasi {
     }
 }
 
+/// Random bytes from the kernel (getrandom: no file to open, so it works inside the
+/// worker's and wpu-run's sandboxes). Never answers with fewer bytes than asked.
 fn os_random(n: usize) -> Vec<u8> {
     let mut b = vec![0u8; n];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        use std::io::Read;
-        let _ = f.read_exact(&mut b);
+    let mut got = 0;
+    while got < n {
+        let r = unsafe { libc::getrandom(b[got..].as_mut_ptr() as *mut _, n - got, 0) };
+        if r < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            panic!("getrandom: {}", std::io::Error::last_os_error());
+        }
+        got += r as usize;
     }
     b
 }

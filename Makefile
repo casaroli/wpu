@@ -177,7 +177,7 @@ board-mgrd: $(WPU_OUT)/wpu.bit $(MGR_BIN) $(MGRD_DEMO)
 	rsync -a $(MGRD_STAGE)/ $(BOARD):wpu/mgrd/
 	ssh $(BOARD) 'cp wpu/binfmt_misc/binfmt_misc.ko wpu/mgrd/ && sudo wpu/mgrd/install.sh'
 	rsync -a --chmod=F755 $(MGRD_DEMO) $(BOARD):wpu/mgrd/demo/
-	ssh $(BOARD) 'cd wpu/mgrd/demo && ./hello.wasm'
+	ssh $(BOARD) 'cd wpu/mgrd/demo && echo "stdin line" | WPU_STATS=1 ./hello.wasm a1; test $$? = 7'   # hello exits with 7
 .PHONY: board-mgrd
 
 # Copy the overlay, the manager (sw/wpu), the corpus and the programs to the board

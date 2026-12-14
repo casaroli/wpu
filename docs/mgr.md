@@ -157,12 +157,12 @@ sudo systemctl stop wpu-mgrd                  # give the WPU back to the tests a
   binfmt_misc starts for files beginning with `\0asm` or `WPUI`. A `.wasm` is
   converted once (`python3 /usr/local/lib/wpu/tools/wpu_convert.py`) and cached in
   `~/.cache/wpu/<sha256>.wpu`. The process serves the program's WASI as the
-  invoking user: arguments, environment, stdin (read whole unless a terminal),
+  invoking user: arguments, environment, stdin (read live, when the program reads it),
   stdout, stderr, and the current directory as `.` (read-write).
 - **Sandbox:** the kernel has no Landlock, so wpu-run uses what the worker uses, in
   an unprivileged user namespace: new mount, network, IPC and UTS namespaces, a
   read-only tmpfs root holding only the current directory, no capabilities,
-  no_new_privs and the worker's seccomp allowlist (plus `ppoll`).
+  no_new_privs and the worker's seccomp allowlist (plus `ppoll` and `recvfrom`).
 - **Ctrl-C** ends wpu-run; the daemon sees the socket close and halts the context
   within 100 ms (or at once, if the program is in a host call).
 - **Stop interrupt:** after resuming a context the daemon spins on its STATE for

@@ -9,7 +9,7 @@
 //! context's memory, and the client never reaches the WPU's registers.
 //!
 //! Wire format (little-endian):
-//!   client: "WPUR" u32 version, u32 max_pages (0 = default), u32 flags, u32 len, image
+//!   client: "WPUR" u32 version, u32 max_pages (0: an equal share of the pool), u32 flags, u32 len, image
 //!   daemon: u32 status (0 ok), u32 ctx, u32 len, message  [+ the mailbox fd when ok]
 //!   ... host calls through the mailbox ...
 //!   daemon: u32 kind, u32 code, u32 pc, u32 len, u64 retired, u64 host_calls,
@@ -198,15 +198,17 @@ pub fn main(wpu: Arc<Wpu>, mut a: Vec<String>) -> Result<u8, String> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).map_err(|e| e.to_string())?;
     }
+    // a program's memory, unless it asks (--pages): an equal share of the pool
+    let share = (wpu.caps[5] / nctx / 65536).max(1);
     let slots = Arc::new(Slots { free: Mutex::new((vec![true; nctx as usize], 0)), cv: Condvar::new() });
-    eprintln!("wpu-mgrd: {nctx} contexts, socket {path}, {}",
+    eprintln!("wpu-mgrd: {nctx} contexts, {share} pages (64 KiB) of memory each by default, socket {path}, {}",
               if wpu.irq.get().is_some() { format!("stop interrupt (spin {spin_us} us)") } else { "polling".into() });
     for c in l.incoming() {
         let Ok(s) = c else { continue };
         let (wpu, slots) = (wpu.clone(), slots.clone());
         std::thread::spawn(move || {
             let who = peer(&s);
-            if let Err(e) = serve_client(&wpu, &slots, s, &who) {
+            if let Err(e) = serve_client(&wpu, &slots, s, &who, share) {
                 eprintln!("wpu-mgrd: {who}: {e}");
             }
         });
@@ -258,7 +260,8 @@ fn give_back(slots: &Slots, ctx: u32) {
     slots.cv.notify_all();
 }
 
-fn serve_client(wpu: &Arc<Wpu>, slots: &Slots, mut s: UnixStream, who: &str) -> Result<(), String> {
+fn serve_client(wpu: &Arc<Wpu>, slots: &Slots, mut s: UnixStream, who: &str, share: u32)
+                -> Result<(), String> {
     s.set_read_timeout(Some(Duration::from_secs(10))).ok();
     let mut h = [0u8; 20];
     s.read_exact(&mut h).map_err(|e| format!("request: {e}"))?;
@@ -284,17 +287,14 @@ fn serve_client(wpu: &Arc<Wpu>, slots: &Slots, mut s: UnixStream, who: &str) -> 
         Ok(None) => return Ok(()),
         Err(e) => return reply(&s, 1, 0, &e, &[]),
     };
-    let r = run(wpu, img, ctx, max_pages, &mut s, who);
+    let r = run(wpu, img, ctx, if max_pages > 0 { max_pages } else { share }, &mut s, who);
     give_back(slots, ctx);
     r
 }
 
 fn run(wpu: &Arc<Wpu>, img: Image, ctx: u32, max_pages: u32, s: &mut UnixStream, who: &str)
        -> Result<(), String> {
-    let mut lim = Limits::default();
-    if max_pages > 0 {
-        lim.max_pages = max_pages.min(65536);
-    }
+    let lim = Limits { max_pages: max_pages.min(65536), ..Limits::default() };
     let grants: Vec<u32> = Wasi::imports_of(&img).iter().map(|x| x.0).collect();
     let mut p = match Program::new(wpu.clone(), img, ctx, &grants, lim) {
         Ok(p) => p,

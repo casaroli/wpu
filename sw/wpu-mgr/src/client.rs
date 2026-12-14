@@ -8,7 +8,7 @@
 //! of its own (a read-only tmpfs holding only the current directory, bind-mounted
 //! nosuid, nodev, noexec), no capabilities, no_new_privs and a seccomp allowlist. The
 //! program sees the current directory as "." (read-write) and nothing else, its
-//! arguments, its environment, and stdin, stdout and stderr. Ctrl-C ends this process;
+//! arguments, its environment, and stdin (read live), stdout and stderr. Ctrl-C ends this process;
 //! the daemon then halts the context.
 
 use std::io::{Read, Write};
@@ -90,12 +90,6 @@ pub fn main(a: Vec<String>) -> Result<u8, String> {
     let imports = Wasi::imports_of(&parsed);
     drop(parsed);
 
-    // stdin first (whole, unless a terminal): a program waiting for its input must
-    // not hold a hardware context
-    let mut stdin = Vec::new();
-    if unsafe { libc::isatty(0) } == 0 {
-        std::io::stdin().read_to_end(&mut stdin).map_err(|e| format!("stdin: {e}"))?;
-    }
     let sockp = std::env::var("WPU_SOCKET").unwrap_or_else(|_| daemon::SOCKET.into());
     let mut s = UnixStream::connect(&sockp)
         .map_err(|e| format!("connect to the WPU daemon at {sockp}: {e} (is wpu-mgrd running?)"))?;
@@ -138,7 +132,8 @@ pub fn main(a: Vec<String>) -> Result<u8, String> {
             }
         })
     };
-    let mut w = Wasi::new(argv, env, stdin, sink(1), sink(2));
+    let mut w = Wasi::new(argv, env, Vec::new(), sink(1), sink(2));
+    w.stdin_fd = Some(0); // live, as a native program reads it
     w.fs = Some(crate::fs::Fs::new(vec![crate::fs::Preopen { guest: ".".into(), host_fd: pre }]));
     w.bind_names(&imports);
     let sock = s.as_raw_fd();
@@ -169,12 +164,6 @@ fn sandbox(cwd: &Path) -> Result<i32, String> {
         return if fd < 0 { Err(os_err("open the current directory")) } else { Ok(fd) };
     }
     let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
-    // the current directory, opened now: the sandbox's root may cover its path
-    let c = std::ffi::CString::new(cwd.as_os_str().as_encoded_bytes()).map_err(|_| "bad path")?;
-    let cwdfd = unsafe { libc::open(c.as_ptr(), libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC) };
-    if cwdfd < 0 {
-        return Err(os_err("open the current directory"));
-    }
     let null = std::ptr::null::<libc::c_char>();
     let cs = |s: &str| std::ffi::CString::new(s).unwrap();
     unsafe {
@@ -191,6 +180,12 @@ fn sandbox(cwd: &Path) -> Result<i32, String> {
         if libc::mount(null, root.as_ptr(), null, libc::MS_REC | libc::MS_PRIVATE, std::ptr::null()) != 0 {
             return Err(os_err("make mounts private"));
         }
+        // the current directory as this namespace has it (unshare moved the working
+        // directory here), opened before the sandbox's root may cover its path
+        let cwdfd = libc::open(cs(".").as_ptr(), libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC);
+        if cwdfd < 0 {
+            return Err(os_err("open the current directory"));
+        }
         // a new root: the old /tmp is still the host's here, but only as a mount point
         let top = cs("/tmp");
         let safe = libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
@@ -203,7 +198,7 @@ fn sandbox(cwd: &Path) -> Result<i32, String> {
         if libc::mkdir(d.as_ptr(), 0o755) != 0
             || libc::mount(h.as_ptr(), d.as_ptr(), null, libc::MS_BIND | libc::MS_REC, std::ptr::null()) != 0
         {
-            return Err(os_err(&format!("bind {}", cwd.display())));
+            return Err(os_err(&format!("bind the current directory {}", cwd.display())));
         }
         // nosuid/nodev/noexec where the original mount allows changing them
         libc::mount(null, d.as_ptr(), null, libc::MS_BIND | libc::MS_REMOUNT | safe, std::ptr::null());

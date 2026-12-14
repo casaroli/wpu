@@ -478,10 +478,10 @@ fn seccomp() -> Result<(), String> {
 }
 
 /// The filter for wpu-run (client.rs): the worker's, plus ppoll (is the daemon still
-/// there?).
+/// there?) and recvfrom (its final message; it cannot carry file descriptors).
 #[cfg(target_arch = "aarch64")]
 pub fn seccomp_client() -> Result<(), String> {
-    seccomp_with(&[73])
+    seccomp_with(&[73, 207])
 }
 
 #[cfg(target_arch = "aarch64")]
