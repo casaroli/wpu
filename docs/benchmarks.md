@@ -273,5 +273,40 @@ scratch). At 256 a context waits at most ~22 µs for its turn with 8 running (D-
 - **Board state.** The board runs at its maximum 1.2 GHz, is idle, with low
   interrupt rates. It has been up since 13 Dec, 10:38 UTC, including the fast
   measurement.
-- **Status:** open. Next step: a power cycle, then measure again.
+- **After a power cycle (14 Dec)** it is unchanged: 56.5 ms. Every older component
+  on a freshly booted board gives 56–58 ms, so yesterday's 26.3 ms cannot be
+  reproduced. Tried: the 68646b0 manager on a freshly loaded bitstream (quantum at
+  its reset value, 64), the previous bitstream, and byte-identical benchmark images.
+- **Status:** open, to be instrumented in D-069 (the wait path changes there).
+
+### Host-call cost: target
+
+Even 26.3 ms (13 µs per call) is too slow. The budget for one `fd_write` on this
+board:
+
+| Step | Cost |
+|---|---|
+| Core stops at the host call | < 0.1 µs |
+| Manager notices it (one register read over the PS–PL bus, spinning) | 0.2–0.4 µs |
+| Index and arguments (one descriptor in DDR instead of several register reads) | ~0.3 µs |
+| The WASI work (16-byte `fd_write`, mostly the system call) | 1–2 µs |
+| Results and resume (posted writes) | ~0.2 µs |
+
+**Target: 3–5 µs per host call** (with the 1.8 µs the core runs between calls in
+`writes`, 6–10 ms for the 2,000 writes, against 56.7 ms now).
+
+Today's 26.6 µs per call, where it goes:
+- **15.7 µs in the manager:** the hop to the worker process, and draining the core's
+  memory cache before each direct access.
+- **About 11 µs unexplained**, between resuming the core and seeing its next stop.
+
+Directions:
+- **Instrument each host call.** Timestamps at stop, notice, served and resumed.
+- **Hand over the call as a descriptor in DDR.** The core writes the index and
+  arguments there, replacing several register reads.
+- **Drain only the dirty lines** a call touches, not the whole memory cache.
+- **D-069 cuts the hop:** the program's own process serves its calls.
+- **Keep the spin before blocking.** Waking from an interrupt costs 10–20 µs on
+  Linux, so the daemon spins for a few microseconds before blocking, which keeps
+  host calls on the fast path.
 

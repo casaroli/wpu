@@ -126,4 +126,5 @@ Status values: **agreed**, **proposed** (awaiting agreement),
 - XMPU/SMMU configuration for PL masters on Ultra96 under PYNQ (D-016).
 - Upstream LLDB/GDB support for Wasm targets and reverse execution (D-021, D-020).
 - Name: "WPU" is also used by Kim et al., ASP-DAC 2026. Fine internally; check before any public use.
+- Host-call cost on the board: 26.3 ms for 2,000 `fd_write` (13 µs each) on 13 Dec, 56.7 ms (26.6 µs) since, not reproducible with the older components. Target 3–5 µs per call (`docs/benchmarks.md`, "Host-call cost: target"); instrument it in D-069, then investigate.
 - Every proposal up to D-067 was reviewed on 2026-12-13: all agreed (D-036 and D-051 superseded, the floats part of D-057 superseded).
