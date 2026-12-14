@@ -66,7 +66,7 @@ impl Host for WorkerHost {
             libc::waitid(libc::P_PID, pid as libc::id_t, &mut si,
                          libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) == 0 && si.si_pid() == 0
         };
-        match call(&self.mb, self.has_slice, &mut self.memops, idx, args, mem, &alive) {
+        match call(&self.mb, self.has_slice, &mut self.memops, idx, args, mem, &alive, &mut |_| {}) {
             Some(r) if self.alive() => r,
             _ => self.died(),
         }
@@ -75,8 +75,10 @@ impl Host for WorkerHost {
 
 /// Hand host call `idx` to the other side of mailbox `mb` and serve its memory
 /// requests until it answers. None: the other side is gone (`alive` said so).
+/// `idle` runs every 10 ms while the call waits for the other side (it may park the
+/// program, D-072).
 pub fn call(mb: &Shared, has_slice: bool, memops: &mut u64, idx: u32, args: &[u64], mem: &mut Mem,
-            alive: &dyn Fn() -> bool) -> Option<HostResult> {
+            alive: &dyn Fn() -> bool, idle: &mut dyn FnMut(&mut Mem)) -> Option<HostResult> {
     if args.len() > mbox::MAX_ARGS {
         return Some(HostResult::Trap(trap::IMPORT_DENIED));
     }
@@ -91,7 +93,7 @@ pub fn call(mb: &Shared, has_slice: bool, memops: &mut u64, idx: u32, args: &[u6
     }
     mb.post(mbox::CALL);
     loop {
-        match mb.wait(&[mbox::MEMOP, mbox::DONE], alive) {
+        match mb.wait_tick(&[mbox::MEMOP, mbox::DONE], alive, 10, &mut || idle(mem)) {
             None => return None,
             Some(mbox::DONE) => break,
             Some(_) => {

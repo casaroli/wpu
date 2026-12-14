@@ -654,6 +654,105 @@ async def code_offset(dut):
 
 
 @cocotb.test()
+async def swap_context(dut):
+    """Context swapping (D-072): a program stopped in a host call, with values live on
+    its stack and call stack, in a global, in memory and in its table, is saved
+    (registers and the used parts of its pool regions) and restored into another
+    context whose regions lie elsewhere in the pools; STATE = HOSTCALL and the HC
+    registers restore the pending call, which the host then answers there. The result,
+    retired count and commit signature match an unswapped run. Then PORT_BASE: the
+    host port's linear-memory region shows the window from PORT_BASE."""
+    import wasmtime
+    from tests.common.simcore import run_jobs
+    from wpu.convert import convert
+    from wpu.device import CMD_RESUME, MEM, S_DONE, S_HOSTCALL, S_READY, Program, Wpu
+    t, _ = await _setup(dut)
+    img = convert(wasmtime.wat2wasm("""
+      (module (import "env" "h" (func $h (param i32 i32) (result i32)))
+        (type $t (func (param i32) (result i32)))
+        (global $g (mut i32) (i32.const 7))
+        (memory 1)
+        (table 2 funcref) (elem (i32.const 0) $k $k)
+        (func $k (param i32) (result i32) (i32.add (local.get 0) (i32.const 100)))
+        (func $inner (param i32) (result i32)
+          (i32.add (call $h (local.get 0) (i32.const 3)) (global.get $g)))
+        (func (export "f") (param i32) (result i32)
+          (i32.store (i32.const 64) (local.get 0))
+          (global.set $g (i32.add (global.get $g) (local.get 0)))
+          (i32.add (i32.mul (local.get 0) (i32.const 1000))
+            (i32.add (call $inner (local.get 0))
+              (i32.add (i32.load (i32.const 64))
+                (call_indirect (type $t) (local.get 0) (i32.const 1)))))))"""))
+    h = {"env.h": lambda a: [a[0] * a[1] + 1]}
+    want = 5 * 1000 + (5 * 3 + 1 + 12) + 5 + 105
+    kept = ("PC", "FP", "NLOC", "SP", "CSP", "RET_LO", "RET_HI", "SIG_LO", "SIG_HI",
+            "CYC_LO", "CYC_HI", "TABLE_LEN", "HC_KIND", "HC_IDX", "HC_NARGS", "HC_NRES")
+
+    def body():
+        wpu = Wpu(t)
+        ref = Program(wpu, img, imports=dict(h), ctx=3)
+        assert ref.invoke("f", 5) == [want]
+        ref_sig, ref_ret = ref.dev.reg64("SIG"), ref.dev.reg64("RET")
+
+        p = Program(wpu, img, imports=dict(h), ctx=2)
+        q = Program(wpu, img, imports=dict(h), ctx=6)
+        d, e = p.dev, q.dev
+        assert d.reg("STACK_BASE") != e.reg("STACK_BASE"), "the regions must differ"
+        p.start("f", 5)
+        assert t.wait_stop(2, 1.0) and d.state == S_HOSTCALL
+        # swap out: registers, the used stack (up to SP + the call's arguments), the
+        # call stack, globals, table; code and linear memory stay where they are
+        regs = {k: d.reg(k) for k in kept}
+        sp, nargs = regs["SP"], regs["HC_NARGS"]
+        assert nargs == 2 and regs["HC_NRES"] == 1
+        stack = d.rd64_block(d.STACK, sp + nargs)
+        cstack = d.rd64_block(d.CSTACK, regs["CSP"])
+        glob = d.rd64_block(d.GLOBALS, d.reg("N_GLOBALS"))
+        table = d.rd64_block(d.TABLE, regs["TABLE_LEN"])
+        code = (d.reg("CODE_BASE"), d.reg("CODE_LEN"))
+        mem = (d.reg("MEM_BASE"), d.reg("MEM"))
+        assert stack[sp:sp + nargs] == [5, 3]
+        # the old context is given to someone else: its regions are overwritten
+        d.set("STATE", S_READY)
+        d.wr64_block(d.STACK, [0xDEAD] * (sp + nargs))
+        d.wr64_block(d.CSTACK, [0] * len(cstack))
+        d.wr64_block(d.GLOBALS, [0] * len(glob))
+        # swap in to context 6, regions elsewhere
+        e.set("CODE_BASE", code[0]); e.set("CODE_LEN", code[1])
+        e.set("MEM_BASE", mem[0]); e.set("MEM", mem[1])
+        for k in kept:
+            e.set(k, regs[k])
+        e.wr64_block(e.STACK, stack)
+        e.wr64_block(e.CSTACK, cstack)
+        e.wr64_block(e.GLOBALS, glob)
+        e.wr64_block(e.TABLE, table)
+        e.set("STATE", S_HOSTCALL)
+        assert e.state == S_HOSTCALL
+        assert {k: e.reg(k) for k in kept} == regs
+        # answer the call there
+        e.wr64(e.STACK, sp, 5 * 3 + 1)
+        e.gen = e.reg("GEN")
+        e.command(CMD_RESUME)
+        assert t.wait_stop(6, 1.0) and e.state == S_DONE, e.state
+        assert e.rd64(e.STACK, 0) == want
+        assert (e.reg64("SIG"), e.reg64("RET")) == (ref_sig, ref_ret), "not the same execution"
+        assert wpu.g("ICACHE") >> 16 == 0 and wpu.g("MCACHE") >> 16 == 0, "AXI errors"
+        _fence_clear(wpu)
+
+        # PORT_BASE: 64-byte aligned, shifts the host port's view of the window
+        off = (1 << PARAMS["MEM_AW"]) // 2 - 0x1000
+        t.write(MEM + off, 0x12345678)
+        t.write(MEM + off + 0x40, 0x9ABCDEF0)
+        wpu.gset("PORT_BASE", off + 0x7)
+        assert wpu.g("PORT_BASE") == off
+        assert t.read(MEM) == 0x12345678 and t.read(MEM + 0x40) == 0x9ABCDEF0
+        t.write(MEM + 4, 0x0BADF00D)
+        wpu.gset("PORT_BASE", 0)
+        assert t.read(MEM + off + 4) == 0x0BADF00D
+    await run_jobs([body])
+
+
+@cocotb.test()
 async def hazards(dut):
     """Pairs the pipeline and the one-word memory path must keep apart, each checked
     against the model: global.set of one global then global.get of another (one

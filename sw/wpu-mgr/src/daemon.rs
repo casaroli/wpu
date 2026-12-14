@@ -19,6 +19,7 @@
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -145,17 +146,93 @@ pub fn peer_gone(fd: RawFd) -> bool {
 }
 
 // --------------------------------------------------------------------- daemon
-/// Hardware contexts free to hand out, and the programs waiting for one.
+/// Hardware contexts free to hand out, and the programs waiting for one (D-072): new
+/// programs and parked ones, served in order. A new program also needs room among
+/// the live programs (`max_alive`: each holds memory); a parked one is already live,
+/// so it is never stuck behind new ones.
 struct Slots {
-    free: Mutex<(Vec<bool>, usize)>, // (context free?, programs waiting)
+    st: Mutex<SlotState>,
     cv: Condvar,
+    max_alive: usize,
+}
+
+struct SlotState {
+    free: Vec<bool>,
+    queue: VecDeque<(u64, bool)>, // (ticket, a new program?)
+    next: u64,
+    alive: usize,
+}
+
+impl Slots {
+    fn new(nctx: u32, max_alive: usize) -> Slots {
+        Slots { st: Mutex::new(SlotState { free: vec![true; nctx as usize], queue: VecDeque::new(), next: 0, alive: 0 }),
+                cv: Condvar::new(), max_alive }
+    }
+
+    /// The first waiter that could go now.
+    fn first(&self, g: &SlotState) -> Option<u64> {
+        g.queue.iter().find(|&&(_, new)| !new || g.alive < self.max_alive).map(|&(t, _)| t)
+    }
+
+    /// Wait for a context; None if the client left meanwhile. `new`: a program not
+    /// yet live (it counts against `max_alive` from now until `leave`).
+    fn take(&self, sock: RawFd, new: bool) -> Result<Option<u32>, String> {
+        let mut g = self.st.lock().unwrap();
+        if new && g.queue.iter().filter(|q| q.1).count() >= MAX_QUEUE {
+            return Err(format!("{MAX_QUEUE} programs are already waiting for a context"));
+        }
+        let t = g.next;
+        g.next += 1;
+        g.queue.push_back((t, new));
+        let r = loop {
+            if self.first(&g) == Some(t) {
+                if let Some(c) = g.free.iter().position(|&f| f) {
+                    g.free[c] = false;
+                    if new {
+                        g.alive += 1;
+                    }
+                    break Some(c as u32);
+                }
+            }
+            g = self.cv.wait_timeout(g, Duration::from_millis(100)).unwrap().0;
+            if peer_gone(sock) {
+                break None;
+            }
+        };
+        g.queue.retain(|q| q.0 != t);
+        drop(g);
+        self.cv.notify_all();
+        Ok(r)
+    }
+
+    fn give_back(&self, ctx: u32) {
+        self.st.lock().unwrap().free[ctx as usize] = true;
+        self.cv.notify_all();
+    }
+
+    /// A live program ended.
+    fn leave(&self) {
+        let mut g = self.st.lock().unwrap();
+        g.alive -= 1;
+        drop(g);
+        self.cv.notify_all();
+    }
+
+    /// Someone waits who could run if a context were free, and none is.
+    fn contended(&self) -> bool {
+        let g = self.st.lock().unwrap();
+        self.first(&g).is_some() && !g.free.iter().any(|&f| f)
+    }
 }
 
 /// A client's program: host calls go through its mailbox to the client.
 struct ClientHost {
     mb: Shared,
     sock: RawFd,
+    slots: Arc<Slots>,
     memops: u64,
+    /// the client maps the program's memory (a dma-buf, D-070)
+    mapped: bool,
     /// the client's pid (SO_PEERCRED; 0: unknown) and whether it was last seen stopped
     pid: i32,
     stopped: bool,
@@ -193,11 +270,30 @@ pub fn proc_stopped(pid: i32) -> bool {
 impl Host for ClientHost {
     fn call(&mut self, idx: u32, args: &[u64], mem: &mut Mem) -> HostResult {
         let sock = self.sock;
-        crate::broker::call(&self.mb, false, &mut self.memops, idx, args, mem, &|| !peer_gone(sock))
+        // a call that blocks (stdin, a stopped client) gives the context to a waiting
+        // program (D-072)
+        let (slots, t0) = (self.slots.clone(), std::time::Instant::now());
+        let mut idle = |m: &mut Mem| {
+            if !m.is_parked() && t0.elapsed() >= crate::wpu::BLOCKED && slots.contended() {
+                if let Ok(c) = m.park() {
+                    slots.give_back(c);
+                }
+            }
+        };
+        crate::broker::call(&self.mb, self.mapped, &mut self.memops, idx, args, mem, &|| !peer_gone(sock), &mut idle)
             .unwrap_or_else(|| HostResult::Fail("the program's process ended".into()))
     }
     fn cancelled(&mut self) -> bool {
         peer_gone(self.sock)
+    }
+    fn contended(&mut self) -> bool {
+        self.slots.contended()
+    }
+    fn give_back(&mut self, ctx: u32) {
+        self.slots.give_back(ctx);
+    }
+    fn take(&mut self) -> Option<u32> {
+        self.slots.take(self.sock, false).ok().flatten()
     }
     fn paused(&mut self) -> bool {
         let st = proc_stopped(self.pid);
@@ -214,6 +310,7 @@ pub fn main(wpu: Arc<Wpu>, mut a: Vec<String>) -> Result<u8, String> {
     let mut uio = Some("fabric".to_string());
     let mut spin_us = 100u64;
     let mut nctx = wpu.nctx;
+    let mut alive: Option<u32> = None;
     while let Some(f) = a.first().cloned() {
         a.remove(0);
         let mut val = || if a.is_empty() { Err(format!("{f} needs a value")) } else { Ok(a.remove(0)) };
@@ -222,6 +319,7 @@ pub fn main(wpu: Arc<Wpu>, mut a: Vec<String>) -> Result<u8, String> {
             "--spin-us" => spin_us = val()?.parse().map_err(|_| "--spin-us N")?,
             "--no-irq" => uio = None,
             "--contexts" => nctx = val()?.parse::<u32>().map_err(|_| "--contexts N")?.clamp(1, wpu.nctx),
+            "--alive" => alive = Some(val()?.parse::<u32>().map_err(|_| "--alive N")?.max(1)),
             _ => return Err(format!("daemon: unknown option {f}")),
         }
     }
@@ -238,11 +336,19 @@ pub fn main(wpu: Arc<Wpu>, mut a: Vec<String>) -> Result<u8, String> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).map_err(|e| e.to_string())?;
     }
-    // a program's memory, unless it asks (--pages): an equal share of the pool
-    let share = (wpu.caps[5] / nctx / 65536).max(1);
+    // live programs: twice the contexts by default (the rest are swapped out, D-072)
+    let alive = alive.unwrap_or(2 * nctx);
+    // a program's memory, unless it asks (--pages): an equal share of what is there
+    // for every live program: the window less the code area and some spare (buffers
+    // of their own, D-070), or the window's linear-memory pool (carved)
+    let (win, mem_pool) = (wpu.t.ddr_window().1, wpu.caps[5] as u64);
+    let avail = if wpu.t.code_area().is_some() { win.saturating_sub(24 << 20) } else { mem_pool };
+    let share = ((avail / alive as u64 / 65536) as u32).clamp(1, 65536);
     notify_ready();
-    let slots = Arc::new(Slots { free: Mutex::new((vec![true; nctx as usize], 0)), cv: Condvar::new() });
-    eprintln!("wpu-mgrd: {nctx} contexts, {share} pages (64 KiB) of memory each by default, socket {path}, {}",
+    let slots = Arc::new(Slots::new(nctx, alive as usize));
+    eprintln!("wpu-mgrd: {nctx} contexts, {alive} live programs, {share} pages (64 KiB) of memory each by default, \
+               {} memory, socket {path}, {}",
+              if wpu.t.code_area().is_some() { "own buffer per program (dma-buf)" } else { "carved" },
               if wpu.irq.get().is_some() { format!("stop interrupt (spin {spin_us} us)") } else { "polling".into() });
     for c in l.incoming() {
         let Ok(s) = c else { continue };
@@ -295,33 +401,7 @@ fn reply(s: &UnixStream, status: u32, ctx: u32, msg: &str, fds: &[RawFd]) -> Res
     send_fds(s, &o, fds).map_err(|e| format!("reply: {e}"))
 }
 
-/// Take a free context, waiting in the queue; None if the client left meanwhile.
-fn take_context(slots: &Slots, sock: RawFd) -> Result<Option<u32>, String> {
-    let mut g = slots.free.lock().unwrap();
-    if g.1 >= MAX_QUEUE {
-        return Err(format!("{MAX_QUEUE} programs are already waiting for a context"));
-    }
-    g.1 += 1;
-    let r = loop {
-        if let Some(c) = g.0.iter().position(|&f| f) {
-            g.0[c] = false;
-            break Some(c as u32);
-        }
-        g = slots.cv.wait_timeout(g, Duration::from_millis(100)).unwrap().0;
-        if peer_gone(sock) {
-            break None;
-        }
-    };
-    g.1 -= 1;
-    Ok(r)
-}
-
-fn give_back(slots: &Slots, ctx: u32) {
-    slots.free.lock().unwrap().0[ctx as usize] = true;
-    slots.cv.notify_all();
-}
-
-fn serve_client(wpu: &Arc<Wpu>, slots: &Slots, mut s: UnixStream, who: &str, share: u32)
+fn serve_client(wpu: &Arc<Wpu>, slots: &Arc<Slots>, mut s: UnixStream, who: &str, share: u32)
                 -> Result<(), String> {
     s.set_read_timeout(Some(Duration::from_secs(10))).ok();
     let mut h = [0u8; 20];
@@ -343,31 +423,52 @@ fn serve_client(wpu: &Arc<Wpu>, slots: &Slots, mut s: UnixStream, who: &str, sha
     };
     drop(b);
     let sock = s.as_raw_fd();
-    let ctx = match take_context(slots, sock) {
+    let ctx = match slots.take(sock, true) {
         Ok(Some(c)) => c,
         Ok(None) => return Ok(()),
         Err(e) => return reply(&s, 1, 0, &e, &[]),
     };
-    let r = run(wpu, img, ctx, if max_pages > 0 { max_pages } else { share }, &mut s, who);
-    give_back(slots, ctx);
+    let (r, held) = run(wpu, slots, img, ctx, if max_pages > 0 { max_pages } else { share }, &mut s, who);
+    if let Some(c) = held {
+        slots.give_back(c);
+    }
+    slots.leave();
     r
 }
 
-fn run(wpu: &Arc<Wpu>, img: Image, ctx: u32, max_pages: u32, s: &mut UnixStream, who: &str)
-       -> Result<(), String> {
+/// Run one client's program from context `ctx`; also returns the context it holds at
+/// the end (another one, or none, if it was swapped, D-072).
+fn run(wpu: &Arc<Wpu>, slots: &Arc<Slots>, img: Image, ctx: u32, max_pages: u32, s: &mut UnixStream,
+       who: &str) -> (Result<(), String>, Option<u32>) {
     let lim = Limits { max_pages: max_pages.min(65536), ..Limits::default() };
     let grants: Vec<u32> = Wasi::imports_of(&img).iter().map(|x| x.0).collect();
     let mut p = match Program::new(wpu.clone(), img, ctx, &grants, lim) {
         Ok(p) => p,
-        Err(e) => return reply(s, 1, ctx, &e, &[]),
+        Err(e) => return (reply(s, 1, ctx, &e, &[]), Some(ctx)),
     };
+    let r = run_program(wpu, slots, &mut p, s, who);
+    let held = (!p.is_parked()).then_some(p.ctx);
+    drop(p); // releases the regions (and the context's registers, if it holds one)
+    (r, held)
+}
+
+fn run_program(wpu: &Arc<Wpu>, slots: &Arc<Slots>, p: &mut Program, s: &mut UnixStream, who: &str)
+               -> Result<(), String> {
+    let ctx = p.ctx;
     let (mb, mbfd) = Shared::create("wpu-mailbox")?;
     let mbfd = unsafe { std::os::fd::OwnedFd::from_raw_fd(mbfd) };
-    reply(s, 0, ctx, "", &[mbfd.as_raw_fd()])?;
+    // the program's memory, for the client to map (D-070): a buffer of its own, so
+    // whatever the client keeps mapped is never another program's
+    let memfd = p.own_mem().and_then(|o| wpu.t.export_mem(o));
+    let mut fds = vec![mbfd.as_raw_fd()];
+    fds.extend(memfd.as_ref().map(|f| f.as_raw_fd()));
+    reply(s, 0, ctx, "", &fds)?;
+    let mapped = memfd.is_some();
     drop(mbfd);
+    drop(memfd);
     eprintln!("wpu-mgrd: {who}: started in context {ctx}");
     let pid = peer_pid(s.as_raw_fd());
-    let mut host = ClientHost { mb, sock: s.as_raw_fd(), memops: 0, pid, stopped: false, who: who.to_string() };
+    let mut host = ClientHost { mb, sock: s.as_raw_fd(), slots: slots.clone(), memops: 0, mapped, pid, stopped: false, who: who.to_string() };
     let o = p.run_start(&mut host).and_then(|_| p.call_export("_start", &[], None, &mut host));
     host.mb.post(mbox::QUIT);
     let (kind, code, pc, msg) = match o {
@@ -378,8 +479,8 @@ fn run(wpu: &Arc<Wpu>, img: Image, ctx: u32, max_pages: u32, s: &mut UnixStream,
         Err(e) => (K_ERROR, 0, 0, e),
     };
     let f = Final { kind, code, pc, msg, retired: p.retired(), host_calls: p.host_calls, host_ns: p.host_ns };
-    eprintln!("wpu-mgrd: {who}: context {ctx} ended: kind {kind} code {code} {}; {} instructions, {} host calls",
-              f.msg, f.retired, f.host_calls);
+    eprintln!("wpu-mgrd: {who}: ended: kind {kind} code {code} {}; {} instructions, {} host calls, {} swaps",
+              f.msg, f.retired, f.host_calls, p.swaps);
     let _ = s.write_all(&f.encode());
     unsafe { libc::munmap(host.mb.0 as *mut _, mbox::SIZE) };
     Ok(())

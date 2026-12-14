@@ -123,7 +123,8 @@ module wpu_top #(
 );
     // Board pools (Ultra96-v2, 216 BRAM36), shared by 8 contexts: 512 KiB code (the BRAM linear memory freed),
     // 16 K stack slots, 1 K frames, 1 K globals, 4 K table entries. Linear memory: a
-    // 128 MiB window in DDR (D-069; the host port reaches 128 MiB) (the manager sets its base), behind a 64 KiB cache.
+    // 256 MiB window in DDR: all of CMA (cma=256M, D-070/D-072; the host port shows 128 MiB of it
+    // from PORT_BASE) (the manager sets its base), behind a 64 KiB cache.
     assign m_axi_arlen = 8'd3;    assign m_axi_arsize = 3'd4;  assign m_axi_arburst = 2'b01;
     assign m_axi_arcache = 4'b0011; assign m_axi_arprot = 3'b000;
     assign m_axi_awlen = 8'd0;    assign m_axi_awsize = 3'd4;  assign m_axi_awburst = 2'b01;
@@ -137,7 +138,7 @@ module wpu_top #(
         .CSTACK_AW  (10),
         .GLOBALS_AW (10),
         .TABLE_AW   (12),
-        .MEM_AW     (27),
+        .MEM_AW     (28),
         .BUILD_ID   (BUILD_ID)
     ) u_wpu (
         .clk            (clk),

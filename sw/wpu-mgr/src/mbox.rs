@@ -105,6 +105,12 @@ impl Shared {
     /// the other side is gone. Spins briefly first (the other side usually runs on
     /// another core), then sleeps on the futex, checking `alive` every 50 ms.
     pub fn wait(&self, want: &[u32], alive: &dyn Fn() -> bool) -> Option<u32> {
+        self.wait_tick(want, alive, 50, &mut || {})
+    }
+
+    /// `wait`, calling `tick` every `ms` milliseconds once it sleeps.
+    pub fn wait_tick(&self, want: &[u32], alive: &dyn Fn() -> bool, ms: i64, tick: &mut dyn FnMut())
+                     -> Option<u32> {
         let st = self.state();
         for i in 0..20_000u32 {
             let s = st.load(Ordering::Acquire);
@@ -123,7 +129,8 @@ impl Shared {
             if !alive() {
                 return None;
             }
-            let ts = libc::timespec { tv_sec: 0, tv_nsec: 50_000_000 };
+            tick();
+            let ts = libc::timespec { tv_sec: 0, tv_nsec: ms * 1_000_000 };
             unsafe {
                 libc::syscall(libc::SYS_futex, st as *const AtomicU32, libc::FUTEX_WAIT, s, &ts, 0, 0);
             }

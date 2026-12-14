@@ -251,9 +251,11 @@ async def demo(dut):
 
 @cocotb.test()
 async def daemon(dut):
-    """wpu-mgrd and wpu-run (D-069): the daemon on two contexts, four programs at once
-    (two wait in its queue), one of them a .wasm converted and cached by the client;
-    each program's output and result as under the model. Then two clients killed while
+    """wpu-mgrd and wpu-run (D-069): the daemon on two contexts, four programs at once,
+    all four live (D-072): hello's stdin comes late, so its blocked read gives its
+    context to a waiting program (parked, then swapped back in). One is a .wasm
+    converted and cached by the client; each program's output and result as under
+    the model. Then two clients killed while
     their programs spin (one of them first stopped with SIGSTOP and continued: its
     context halted and resumed): the daemon halts both contexts and runs the next
     program."""
@@ -282,8 +284,9 @@ async def daemon(dut):
     def body():
         srv = Server(dut, t)
         d = subprocess.Popen([str(MGR), "--sim", f"127.0.0.1:{srv.port}", "daemon", "--no-irq",
-                              "--contexts", "2", "--socket", str(sock)],
-                             stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+                              "--contexts", "2", "--alive", "4", "--socket", str(sock)],
+                             stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+                             env={**os.environ, "WPU_SWAP_CHECK": "1"})   # each swap-in read back
         bad = []
         log: list[str] = []
 
@@ -302,6 +305,9 @@ async def daemon(dut):
                 res = {}
 
                 def talk(i, r, p):
+                    if r[0].name == "hello.wasm":
+                        # its stdin read blocks while others wait: parked (D-072)
+                        time.sleep(5)
                     res[i] = p.communicate(r[2], timeout=1800)
                 ths = [threading.Thread(target=talk, args=(i, r, p)) for i, (r, p) in enumerate(ps)]
                 for x in ths:
@@ -369,6 +375,11 @@ async def daemon(dut):
             dut._log.info(ln)
         if sum("ended: kind 3" in ln for ln in log) != 2:      # K_HALTED, the killed two
             bad.append(("halted", [ln for ln in log if "ended" in ln]))
+        # four live programs on two contexts: they were swapped (D-072)
+        swaps = [int(ln.rsplit(", ", 1)[1].split()[0]) for ln in log if "ended:" in ln and ln.endswith(" swaps")]
+        bad += [("swap", ln) for ln in log if ln.startswith("[swap]") and not ln.endswith(": ok")]
+        if sum(swaps[:len(runs)]) == 0:
+            bad.append(("no swaps", [ln for ln in log if "ended" in ln]))
         for b in bad:
             dut._log.error(repr(b))
         assert not bad

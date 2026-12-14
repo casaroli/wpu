@@ -111,6 +111,13 @@ pub fn main(a: Vec<String>) -> Result<u8, String> {
     let mbfd = *fds.first().ok_or("the daemon sent no mailbox")?;
     let mb = Shared::map(mbfd)?;
     unsafe { libc::close(mbfd) };
+    // the program's memory, if the daemon sent it (D-070): mapped here, host calls
+    // reach it without asking the daemon; else they ask (a memory request per access)
+    let slice = fds.get(1).and_then(|&fd| {
+        let m = map_memory(fd);
+        unsafe { libc::close(fd) };
+        m
+    });
 
     // WASI: arguments, environment, stdin (read whole unless a terminal), the
     // current directory as "."
@@ -137,7 +144,7 @@ pub fn main(a: Vec<String>) -> Result<u8, String> {
     w.fs = Some(crate::fs::Fs::new(vec![crate::fs::Preopen { guest: ".".into(), host_fd: pre }]));
     w.bind_names(&imports);
     let sock = s.as_raw_fd();
-    crate::worker::serve(&mb, None, &mut w, &|| !daemon::peer_gone(sock));
+    crate::worker::serve(&mb, slice, &mut w, &|| !daemon::peer_gone(sock));
     let f = Final::read(&mut s).map_err(|e| format!("the daemon ended the program without a result: {e}"))?;
     if stats {
         eprintln!("[wpu-run] context {ctx}: {:.3} s, {} instructions, {} host calls ({:.1} us each in the daemon)",
@@ -157,6 +164,22 @@ pub fn main(a: Vec<String>) -> Result<u8, String> {
 }
 
 /// Enter the sandbox (see the module comment); returns the preopened directory.
+/// Map a dma-buf whole (its size from lseek); None if it cannot be.
+fn map_memory(fd: i32) -> Option<(*mut u8, u64)> {
+    unsafe {
+        let len = libc::lseek(fd, 0, libc::SEEK_END);
+        if len <= 0 {
+            return None;
+        }
+        let p = libc::mmap(std::ptr::null_mut(), len as usize, libc::PROT_READ | libc::PROT_WRITE,
+                           libc::MAP_SHARED, fd, 0);
+        if p == libc::MAP_FAILED {
+            return None;
+        }
+        Some((p as *mut u8, len as u64))
+    }
+}
+
 fn sandbox(cwd: &Path) -> Result<i32, String> {
     if std::env::var_os("WPU_NO_SANDBOX").is_some() {
         let c = std::ffi::CString::new(cwd.as_os_str().as_encoded_bytes()).map_err(|_| "bad path")?;

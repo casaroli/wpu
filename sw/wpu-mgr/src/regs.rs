@@ -41,6 +41,7 @@ pub mod g {
     pub const IRQ_EN: u32 = 0x068;
     pub const IRQ_PEND: u32 = 0x06c;
     pub const CODE_OFF: u32 = 0x070;
+    pub const PORT_BASE: u32 = 0x074;
 }
 
 pub const CTX_REGS: u32 = 0x1000;
@@ -109,7 +110,7 @@ pub const CTRL_FUEL: u32 = 2;
 pub const CTRL_STOP: u32 = 4;
 pub const CTRL_YIELD: u32 = 8;
 pub const CORE_ID: u32 = 0x57505531;
-pub const VERSION: u32 = 7;
+pub const VERSION: u32 = 8;
 
 /// trap codes (sw/wpu/isa.py Trap)
 pub mod trap {

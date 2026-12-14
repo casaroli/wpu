@@ -22,6 +22,7 @@ pub const PAGE: u64 = 65536;
 const POOLS: [&str; 6] = ["CODE_MAX", "STACK_MAX", "CSTACK_MAX", "GLOBALS_MAX", "TABLE_MAX", "MEM_MAX"];
 const P_CODE: usize = 0;
 const P_STACK: usize = 1;
+const P_CSTACK: usize = 2;
 const P_GLOBALS: usize = 3;
 const P_TABLE: usize = 4;
 const P_MEM: usize = 5;
@@ -63,8 +64,12 @@ impl Pool {
         }
         None
     }
-    fn free(&mut self, b: u32) {
-        self.used.retain(|&(x, _)| x != b);
+    /// Free the region of `n` entries at `b`. A region of none was never recorded:
+    /// its base may be another region's, which stays.
+    fn free(&mut self, b: u32, n: u32) {
+        if n > 0 {
+            self.used.retain(|&r| r != (b, n));
+        }
     }
 }
 
@@ -72,6 +77,31 @@ struct Shared {
     pools: Vec<Pool>,
     /// code regions shared by contexts running the same code: code -> (base, users)
     code: HashMap<Arc<[u8]>, (u32, u32)>,
+}
+
+/// Context swapping (D-072): a program gives its context to a waiting one after it
+/// has had it for SLICE, or when it has waited in a host call for BLOCKED.
+pub const SLICE: Duration = Duration::from_millis(100);
+pub const BLOCKED: Duration = Duration::from_millis(10);
+
+/// Registers a parked program keeps (D-072), written back in this order after the
+/// region bases (a base clears its limit, so limits come after).
+const PARK_REGS: [u32; 30] = [
+    r::CODE_LEN, r::STACK_LIM, r::CSTACK_LIM, r::N_GLOBALS, r::TABLE_LEN, r::MEM,
+    r::CTRL, r::ENTRY, r::PC, r::FP, r::NLOC, r::SP, r::CSP, r::RET_LO, r::RET_HI,
+    r::FUEL_LO, r::FUEL_HI, r::CYC_LO, r::CYC_HI, r::SIG_LO, r::SIG_HI, r::STOP_LO, r::STOP_HI,
+    r::HC_KIND, r::HC_IDX, r::HC_NARGS, r::HC_NRES, r::CAP_LO, r::CAP_HI, r::DEBUG,
+];
+
+/// A program's context, saved in the manager's memory while another program uses the
+/// hardware context (D-072). Code and linear memory stay in DDR.
+struct Parked {
+    state: u32,
+    regs: Vec<(u32, u32)>,
+    stack: Vec<u64>,
+    cstack: Vec<u64>,
+    globals: Vec<u64>,
+    table: Vec<u64>,
 }
 
 /// Scheduling quantum the manager sets (D-046; `tools/board/quantum.py`).
@@ -84,6 +114,8 @@ pub struct Wpu {
     sh: Mutex<Shared>,
     /// the stop interrupt (D-069), when the daemon took it; else waits spin
     pub irq: std::sync::OnceLock<Arc<crate::irq::Irq>>,
+    /// PORT_BASE is one register for every context: held while using it (D-072)
+    port: Mutex<()>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -138,6 +170,14 @@ impl Wpu {
         }
         t.write(REG | g::DDR_BASE, base as u32);
         t.write(REG | g::DDR_SIZE, size as u32);
+        // a buffer of its own for the code (D-070): the core keeps every memory region
+        // out of it, as it does at the window's top
+        if let Some(off) = t.code_area() {
+            t.write(REG | g::CODE_OFF, off as u32);
+            if g(g::CODE_OFF) as u64 != off {
+                return Err(format!("the code area cannot be at {off:#x} in the window"));
+            }
+        }
         t.write(REG | g::MCACHE, 1);
         // instructions per slice: 4.6 cycles per switch cost 1.3 % at 256 with 8
         // contexts (board, D-046); a context waits at most ~22 us for its turn
@@ -150,7 +190,8 @@ impl Wpu {
         let pools = caps.iter().enumerate()
             .map(|(i, &s)| Pool { size: s, align: match i { P_CODE => 4, P_MEM => PAGE as u32, _ => 1 }, used: vec![] })
             .collect();
-        Ok(Wpu { nctx, caps, t, sh: Mutex::new(Shared { pools, code: HashMap::new() }), irq: Default::default() })
+        Ok(Wpu { nctx, caps, t, sh: Mutex::new(Shared { pools, code: HashMap::new() }), irq: Default::default(),
+                 port: Mutex::new(()) })
     }
 
     pub fn g(&self, a: u32) -> u32 {
@@ -190,6 +231,14 @@ pub struct Program {
     bases: [u32; 6],
     sizes: [u32; 6],
     code_key: Option<Arc<[u8]>>,
+    /// linear memory is a buffer of its own from the transport (D-070), not a region
+    /// of the window
+    own_mem: bool,
+    /// swapped out (D-072): `ctx` is not this program's until `unpark`
+    parked: Option<Parked>,
+    /// when it got its context
+    since: Instant,
+    pub swaps: u64,
     mem_max_pages: u32,
     generation: u32,
     granted: u64,
@@ -217,6 +266,17 @@ pub trait Host {
     fn paused(&mut self) -> bool {
         false
     }
+    /// Another program waits for a context (D-072): this one gives its context up
+    /// after a slice, while its owner is stopped, or while a host call blocks.
+    fn contended(&mut self) -> bool {
+        false
+    }
+    /// The program was parked: its context is free for others.
+    fn give_back(&mut self, _ctx: u32) {}
+    /// Wait for a context to continue in; None: the program's owner is gone.
+    fn take(&mut self) -> Option<u32> {
+        None
+    }
 }
 
 impl Program {
@@ -238,13 +298,15 @@ impl Program {
         if min_pages > max_pages {
             return Err(format!("module needs {min_pages} pages; the manager allows {max_pages}"));
         }
-        let region_pages = if img.memory.is_some() { lim.max_pages.max(min_pages) } else { 0 };
+        // the most it can grow to: a buffer of its own (D-070) or a region of the window
+        let region_pages = if img.memory.is_some() { max_pages } else { 0 };
         let code_len = (img.code.len() as u32).div_ceil(4) * 4;
         let sizes = [code_len, lim.stack_slots, lim.call_depth, img.globals.len() as u32,
                      table_reserve(&img),
                      u32::try_from(region_pages as u64 * PAGE).map_err(|_| "memory too large")?];
         let rbase = REG | CTX_REGS | ctx << 8;
-        let mut p = Program { wpu: wpu.clone(), img, ctx, rbase, bases: [0; 6], sizes, code_key: None,
+        let mut p = Program { wpu: wpu.clone(), img, ctx, rbase, bases: [0; 6], sizes, code_key: None, own_mem: false,
+                              parked: None, since: Instant::now(), swaps: 0,
                               mem_max_pages: max_pages, generation: 0, granted: 0, dropped: Vec::new(), edropped: Vec::new(), rtypes: HashMap::new(),
                               host_calls: 0, host_ns: 0, port_fallbacks: 0 };
         if ctx >= wpu.nctx {
@@ -351,15 +413,28 @@ impl Program {
                     continue;
                 }
             }
-            match sh.pools[i].alloc(self.sizes[i]) {
-                Some(b) => got[i] = b,
-                None => {
+            let b = if i == P_MEM {
+                match self.wpu.t.alloc_mem(self.sizes[i] as u64) {
+                    Some(Ok(off)) => {
+                        self.own_mem = true;
+                        Ok(off as u32)
+                    }
+                    Some(Err(e)) => Err(e),
+                    None => sh.pools[i].alloc(self.sizes[i]).ok_or(String::new()),
+                }
+            } else {
+                sh.pools[i].alloc(self.sizes[i]).ok_or(String::new())
+            };
+            match b {
+                Ok(b) => got[i] = b,
+                Err(e) => {
                     for k in 0..i {
                         if !(k == P_CODE && shared.is_some()) {
-                            sh.pools[k].free(got[k]);
+                            sh.pools[k].free(got[k], self.sizes[k]);
                         }
                     }
-                    return Err(format!("context {}: no room for {} in {}", self.ctx, self.sizes[i], POOLS[i]));
+                    let why = if e.is_empty() { String::new() } else { format!(" ({e})") };
+                    return Err(format!("context {}: no room for {} in {}{why}", self.ctx, self.sizes[i], POOLS[i]));
                 }
             }
         }
@@ -376,9 +451,32 @@ impl Program {
 
     fn release(&mut self) {
         let Some(key) = self.code_key.take() else { return };
+        if self.parked.take().is_some() {
+            // swapped out: its block-RAM regions are already free and the context is
+            // someone else's; only code and memory remain
+            let mut sh = self.wpu.sh.lock().unwrap();
+            let e = sh.code.get_mut(&key).unwrap();
+            e.1 -= 1;
+            if e.1 == 0 {
+                sh.code.remove(&key);
+                sh.pools[P_CODE].free(self.bases[P_CODE], self.sizes[P_CODE]);
+            }
+            if self.own_mem {
+                drop(sh);
+                self.wpu.t.free_mem(self.bases[P_MEM] as u64);
+                self.own_mem = false;
+            } else {
+                sh.pools[P_MEM].free(self.bases[P_MEM], self.sizes[P_MEM]);
+            }
+            return;
+        }
         self.stop_and_ready();
-        self.set(r::MEM, self.sizes[P_MEM]);
-        self.fill_zero(0, self.sizes[P_MEM]);
+        // a buffer of its own goes back to the kernel, which zeroes pages before it
+        // hands them out again; a region of the window is zeroed for the next program
+        if !self.own_mem {
+            self.set(r::MEM, self.sizes[P_MEM]);
+            self.fill_zero(0, self.sizes[P_MEM]);
+        }
         let mut sh = self.wpu.sh.lock().unwrap();
         for (i, &(_, _, breg)) in POOL_REGS.iter().enumerate() {
             self.set(breg, self.bases[i]);
@@ -387,13 +485,21 @@ impl Program {
                 e.1 -= 1;
                 if e.1 == 0 {
                     sh.code.remove(&key);
-                    sh.pools[i].free(self.bases[i]);
+                    sh.pools[i].free(self.bases[i], self.sizes[i]);
                 }
                 continue;
             }
-            sh.pools[i].free(self.bases[i]);
+            if i == P_MEM && self.own_mem {
+                continue;
+            }
+            sh.pools[i].free(self.bases[i], self.sizes[i]);
         }
         drop(sh);
+        if self.own_mem {
+            self.set(r::MEM_BASE, 0);
+            self.wpu.t.free_mem(self.bases[P_MEM] as u64);
+            self.own_mem = false;
+        }
         self.set(r::CAP_LO, 0);
         self.set(r::CAP_HI, 0);
         self.set(r::DEBUG, 0);
@@ -418,10 +524,164 @@ impl Program {
         self.reg(lo) as u64 | (self.reg(lo + 4) as u64) << 32
     }
     pub fn retired(&self) -> u64 {
-        self.reg64(r::RET_LO)
+        self.saved64(r::RET_LO).unwrap_or_else(|| self.reg64(r::RET_LO))
     }
     pub fn cycles(&self) -> u64 {
-        self.reg64(r::CYC_LO)
+        self.saved64(r::CYC_LO).unwrap_or_else(|| self.reg64(r::CYC_LO))
+    }
+    /// A 64-bit register of a parked program (its context is someone else's).
+    fn saved64(&self, lo: u32) -> Option<u64> {
+        let pk = self.parked.as_ref()?;
+        let g = |o| pk.regs.iter().find(|x| x.0 == o).map_or(0, |x| x.1) as u64;
+        Some(g(lo) | g(lo + 4) << 32)
+    }
+    /// Swap out (D-072): save the context (registers, the used parts of its stack,
+    /// call stack, globals and table) and free its block-RAM regions; code and memory
+    /// stay. The context must be stopped (HALTED, PREEMPTED, HOSTCALL or READY).
+    /// Returns the context, now READY and free for another program.
+    pub fn park(&mut self) -> Result<u32, String> {
+        if self.parked.is_some() {
+            return Err("already parked".into());
+        }
+        let st = self.reg(r::STATE);
+        let state = match st {
+            S_HALTED | S_PREEMPTED => S_HALTED,
+            S_HOSTCALL | S_READY => st,
+            _ => return Err(format!("context {}: cannot park in state {st}", self.ctx)),
+        };
+        let regs: Vec<(u32, u32)> = PARK_REGS.iter().map(|&o| (o, self.reg(o))).collect();
+        let get = |o: u32| regs.iter().find(|x| x.0 == o).map_or(0, |x| x.1) as usize;
+        // a host call's arguments sit above SP, its results go there
+        let top = get(r::SP) + if state == S_HOSTCALL { get(r::HC_NARGS).max(get(r::HC_NRES)) } else { 0 };
+        let pk = Parked {
+            state,
+            stack: self.rd64_block(self.region(P_STACK), top.min(self.sizes[P_STACK] as usize)),
+            cstack: self.rd64_block(self.region(P_CSTACK), get(r::CSP).min(self.sizes[P_CSTACK] as usize)),
+            globals: self.rd64_block(self.region(P_GLOBALS), get(r::N_GLOBALS).min(self.sizes[P_GLOBALS] as usize)),
+            table: self.rd64_block(self.region(P_TABLE), get(r::TABLE_LEN).min(self.sizes[P_TABLE] as usize)),
+            regs,
+        };
+        self.set(r::STATE, S_READY);
+        self.set(r::CAP_LO, 0);
+        self.set(r::CAP_HI, 0);
+        self.set(r::DEBUG, 0);
+        {
+            let mut sh = self.wpu.sh.lock().unwrap();
+            for i in [P_STACK, P_CSTACK, P_GLOBALS, P_TABLE] {
+                sh.pools[i].free(self.bases[i], self.sizes[i]);
+            }
+        }
+        if std::env::var_os("WPU_SWAP_CHECK").is_some() {
+            let g = |o: u32| pk.regs.iter().find(|x| x.0 == o).map_or(0, |x| x.1);
+            eprintln!("[park] ctx {} state {} pc {:#x} sp {} csp {} stack {} table {} bases {:?}", self.ctx, pk.state,
+                      g(r::PC), g(r::SP), g(r::CSP), pk.stack.len(), pk.table.len(), self.bases);
+        }
+        self.parked = Some(pk);
+        self.swaps += 1;
+        Ok(self.ctx)
+    }
+
+    /// Swap in (D-072) to context `ctx` (free, READY): new block-RAM regions, the
+    /// saved registers and contents, the saved state (HOSTCALL: the pending call).
+    pub fn unpark(&mut self, ctx: u32) -> Result<(), String> {
+        let pk = self.parked.take().ok_or("not parked")?;
+        {
+            let mut sh = self.wpu.sh.lock().unwrap();
+            let mut got = Vec::new();
+            for i in [P_STACK, P_CSTACK, P_GLOBALS, P_TABLE] {
+                match sh.pools[i].alloc(self.sizes[i]) {
+                    Some(b) => got.push((i, b)),
+                    None => {
+                        for &(k, b) in &got {
+                            sh.pools[k].free(b, self.sizes[k]);
+                        }
+                        drop(sh);
+                        self.parked = Some(pk);
+                        return Err(format!("no room for {} in {} to swap in", self.sizes[i], POOLS[i]));
+                    }
+                }
+            }
+            for (i, b) in got {
+                self.bases[i] = b;
+            }
+        }
+        self.ctx = ctx;
+        self.rbase = REG | CTX_REGS | ctx << 8;
+        self.stop_and_ready();
+        for (i, &(_, _, breg)) in POOL_REGS.iter().enumerate() {
+            self.set(breg, self.bases[i]); // also clears the region's limit
+        }
+        for &(o, v) in &pk.regs {
+            self.set(o, v);
+        }
+        self.wr64_block(self.region(P_STACK), &pk.stack);
+        self.wr64_block(self.region(P_CSTACK), &pk.cstack);
+        self.wr64_block(self.region(P_GLOBALS), &pk.globals);
+        self.wr64_block(self.region(P_TABLE), &pk.table);
+        if pk.state != S_READY {
+            self.set(r::STATE, pk.state);
+        }
+        if std::env::var_os("WPU_SWAP_CHECK").is_some() {
+            self.swap_check(&pk);
+        }
+        self.generation = self.reg(r::GEN);
+        self.since = Instant::now();
+        Ok(())
+    }
+
+    pub fn is_parked(&self) -> bool {
+        self.parked.is_some()
+    }
+
+    /// Tests: read back what `unpark` restored and report every difference.
+    fn swap_check(&self, pk: &Parked) {
+        let mut bad = Vec::new();
+        for &(o, v) in &pk.regs {
+            let got = self.reg(o);
+            if got != v {
+                bad.push(format!("reg {o:#x}: {got:#x} != {v:#x}"));
+            }
+        }
+        for (i, want) in [(P_STACK, &pk.stack), (P_CSTACK, &pk.cstack), (P_GLOBALS, &pk.globals), (P_TABLE, &pk.table)] {
+            let got = self.rd64_block(self.region(i), want.len());
+            if let Some(k) = (0..want.len()).find(|&k| got[k] != want[k]) {
+                bad.push(format!("{} [{k}]: {:#x} != {:#x}", POOLS[i], got[k], want[k]));
+            }
+        }
+        let st = self.reg(r::STATE);
+        eprintln!("[swap] ctx {} state {st} (saved {}) pc {:#x} sp {} csp {} bases {:?}: {}", self.ctx, pk.state,
+                  self.reg(r::PC), self.reg(r::SP), self.reg(r::CSP), self.bases,
+                  if bad.is_empty() { "ok".to_string() } else { bad.join("; ") });
+    }
+
+    /// Park and give the context to the host's queue.
+    fn park_out(&mut self, host: &mut dyn Host) -> Result<(), String> {
+        let c = self.park()?;
+        host.give_back(c);
+        Ok(())
+    }
+
+    /// Get a context back (waiting for it) and unpark there; false: the owner left.
+    fn park_in(&mut self, host: &mut dyn Host) -> Result<bool, String> {
+        let Some(c) = host.take() else { return Ok(false) };
+        if let Err(e) = self.unpark(c) {
+            host.give_back(c);
+            return Err(e);
+        }
+        Ok(true)
+    }
+
+    /// The window offset of this program's own memory buffer (D-070), if it has one.
+    pub fn own_mem(&self) -> Option<u64> {
+        self.own_mem.then_some(self.bases[P_MEM] as u64)
+    }
+
+    /// Point the host port's linear-memory region (128 MiB at MEM) at this program's
+    /// memory (PORT_BASE, D-072); the port is the caller's while the guard lives.
+    fn port_at_mem(&self) -> std::sync::MutexGuard<'_, ()> {
+        let g = self.wpu.port.lock().unwrap();
+        self.wpu.t.write(REG | g::PORT_BASE, self.bases[P_MEM]);
+        g
     }
     /// Host-port address of this context's region of pool `i`.
     fn region(&self, i: usize) -> u32 {
@@ -482,33 +742,49 @@ impl Program {
             // a HALT is sent once; `pausing` tells a pause from a cancel when the
             // context stops HALTED. A HALT that loses to a host call (or the end) is
             // dropped by the core when it stops; the pause is retried after it.
-            let (mut halting, mut pausing) = (false, false);
+            // `yielding`: halted to give the context to a waiting program (D-072)
+            let (mut halting, mut pausing, mut yielding) = (false, false, false);
             while !self.wpu.wait_stop(self.ctx, Duration::from_millis(100)) {
                 if halting {
                     continue;
                 }
                 if host.cancelled() {
-                    if !pausing {
+                    if !pausing && !yielding {
                         self.set(r::CMD, CMD_HALT);
                     }
                     halting = true;
-                } else if !pausing && host.paused() {
-                    self.set(r::CMD, CMD_HALT);
-                    pausing = true;
+                } else if !pausing && !yielding {
+                    if host.paused() {
+                        self.set(r::CMD, CMD_HALT);
+                        pausing = true;
+                    } else if self.since.elapsed() >= SLICE && host.contended() {
+                        self.set(r::CMD, CMD_HALT);
+                        yielding = true;
+                    }
                 }
             }
             let st = self.reg(r::STATE);
             match st {
-                S_HALTED if pausing && !halting => {
-                    // gone first: a dead owner is no longer stopped either
-                    loop {
+                S_HALTED if (pausing || yielding) && !halting => {
+                    if yielding {
+                        self.park_out(host)?;
+                    }
+                    // a stopped owner: wait, giving the context to others meanwhile;
+                    // gone first (a dead owner is no longer stopped either)
+                    while pausing {
                         if host.cancelled() {
                             return Ok(Outcome::Halted);
                         }
                         if !host.paused() {
                             break;
                         }
+                        if !self.is_parked() && host.contended() {
+                            self.park_out(host)?;
+                        }
                         std::thread::sleep(Duration::from_millis(100));
+                    }
+                    if self.is_parked() && !self.park_in(host)? {
+                        return Ok(Outcome::Halted);
                     }
                     self.set(r::CMD, CMD_RESUME | self.generation << 16);
                 }
@@ -704,6 +980,11 @@ impl Program {
             m.end();
             r
         };
+        // parked while the call blocked (D-072): back into a context for the results
+        if self.is_parked() && !self.park_in(host)? {
+            return Ok(Some(Outcome::Halted));
+        }
+        let slots = self.region(P_STACK) + 8 * sp;
         self.host_ns += t0.elapsed().as_nanos() as u64;
         if std::env::var_os("WPU_MGR_TRACE").is_some() {
             let name = self.img.imports.iter().find(|i| i.wasm_index == idx).map(|i| i.name.as_str()).unwrap_or("?");
@@ -783,6 +1064,15 @@ impl<'a> Mem<'a> {
         Mem { p, size, direct: None, dirty: false }
     }
 
+    /// Park the program while its host call blocks (D-072); the call goes on (memory
+    /// stays where it is) and the program gets a context back before its results.
+    pub fn park(&mut self) -> Result<u32, String> {
+        self.p.park()
+    }
+    pub fn is_parked(&self) -> bool {
+        self.p.is_parked()
+    }
+
     /// Someone else (a worker, in its mapping of the slice) wrote DDR directly.
     pub fn mark_dirty(&mut self) {
         self.dirty = true;
@@ -836,7 +1126,8 @@ impl<'a> Mem<'a> {
         } else {
             let (lo, hi) = (addr & !3, (addr as u64 + n as u64 + 3) as u32 & !3);
             let mut w = vec![0u32; ((hi - lo) / 4) as usize];
-            self.p.wpu.t.read_block(self.p.region(P_MEM) + lo, &mut w);
+            let _port = self.p.port_at_mem();
+            self.p.wpu.t.read_block(MEM + lo, &mut w);
             let raw: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
             buf.copy_from_slice(&raw[(addr - lo) as usize..(addr - lo) as usize + n]);
         }
@@ -854,8 +1145,9 @@ impl<'a> Mem<'a> {
         } else {
             let n = data.len() as u32;
             let (lo, hi) = (addr & !3, (addr + n + 3) & !3);
+            let _port = self.p.port_at_mem();
             let t = &self.p.wpu.t;
-            let base = self.p.region(P_MEM);
+            let base = MEM;
             let mut buf = vec![0u8; (hi - lo) as usize];
             if addr != lo {
                 buf[..4].copy_from_slice(&t.read(base + lo).to_le_bytes());
@@ -891,5 +1183,24 @@ impl GuestMem for Mem<'_> {
     }
     fn write(&mut self, addr: u32, data: &[u8]) -> Result<(), Fault> {
         self.write_(addr, data)
+    }
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::Pool;
+
+    /// A program without globals (a region of none) shares its base with another
+    /// program's region; freeing it must leave that region allocated.
+    #[test]
+    fn empty_region_free_keeps_others() {
+        let mut p = Pool { size: 16, align: 1, used: vec![] };
+        let a = p.alloc(4).unwrap();
+        let none = p.alloc(0).unwrap();
+        assert_eq!(a, none);
+        p.free(none, 0);
+        assert_eq!(p.alloc(4), Some(4), "the first region is still in use");
+        p.free(a, 4);
+        assert_eq!(p.alloc(4), Some(0));
     }
 }

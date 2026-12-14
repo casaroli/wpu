@@ -185,6 +185,23 @@ sudo systemctl stop wpu-mgrd                  # give the WPU back to the tests a
   Linux v5.15.19's `fs/binfmt_misc.c` as a module on the board, against the board's
   own kernel tree. Its file system is mounted at `/run/binfmt_misc`
   (`wpu-binfmt.service`).
-- **Memory:** wpu-run reaches the program's memory through the daemon (a mailbox
-  request per access). Mapping its slice directly needs a file descriptor for
-  exactly that slice (next step).
+- **Memory (D-070):** with CMA pinned on the kernel command line
+  (`cma=256M@0x6d800000`, `boards/ultra96v2/boot/uEnv.txt`) the window is all of
+  CMA (256 MiB, `MEM_AW` 28). The code area is a buffer of its own (CODE_OFF points
+  at it) and so is each program's linear memory (its maximum size, allocated at
+  start). The daemon exports it as a dma-buf; wpu-run maps it, so host calls read
+  and write the program's memory in place (the broker's mapped path: the daemon
+  drains the WPU's write buffer before the call and invalidates the cache after a
+  write). Whatever wpu-run keeps mapped stays allocated to it: the kernel frees the
+  buffer only after the last mapping, so it never sees another program's memory.
+  Without a pinned CMA the daemon carves one shared buffer as before and wpu-run
+  asks for memory through the mailbox. The host port reaches a program's memory at
+  PORT_BASE (the fallback when the write buffer does not drain).
+- **Swapping (D-072):** up to `--alive` programs (default twice the contexts) are
+  live; each gets `--pages` or an equal share of the memory. A program gives its
+  context to a waiting one after a slice (100 ms), while its client is stopped, or
+  when a host call has blocked 10 ms (stdin): it is **parked** (registers and the
+  used stack, call stack, globals and table saved in the daemon; code and memory stay
+  in DDR) and later swapped into whichever context is free. The queue is FIFO; a
+  parked program never waits behind new ones that the live limit holds back. The
+  daemon logs each program's swap count when it ends.

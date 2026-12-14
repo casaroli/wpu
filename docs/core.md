@@ -73,7 +73,7 @@ contiguous buffer the kernel can give (D-069; `MEM_MAX` reads what is left below
 code area). `CODE_OFF` can move the code area anywhere in the window; a linear-memory
 region may then also lie above it, never across it (`mem_lim`, formal `p2_mem`). The
 window registers are locked while any context runs, so the window never changes under
-a descriptor the core already checked. The host port reaches 128 MiB of linear memory, so `MEM_AW` ≤ 27.
+a descriptor the core already checked. The host port shows 128 MiB of the window, from PORT_BASE (D-072), so `MEM_AW` ≤ 28 (256 MiB).
 
 - **Cache:** direct-mapped, 2^`CACHE_AW` lines of 64 bytes (board: 1024 lines,
   64 KiB), physically tagged by the offset in the window, four 32-bit data banks.
@@ -249,7 +249,7 @@ one-word loads and stores**, from 1.10 (fib_iter -O2) to 2.52 (fib_iter -O0). M4
 needed about 10.8. Fast calls and returns: **1.41**, fib_rec -O2 1.23 (from 1.66). Loads and stores
 continuing in the pipeline: **1.26**, sha256 -O2 1.06, sha256 -O0 1.22.
 
-## 3. Host port and register map (VERSION 5)
+## 3. Host port and register map (VERSION 8)
 
 A 32-bit request/acknowledge bus. The host holds `h_valid` until `h_ready`; on the
 board the AXI-Lite shell wraps it (M3). Address bits [27:24] select the region:
@@ -262,7 +262,7 @@ board the AXI-Lite shell wraps it (M3). Address bits [27:24] select the region:
 | `0x300_0000` | call-stack pool |
 | `0x400_0000` | globals pool |
 | `0x500_0000` | table pool (`{16'b0, type_id[15:0], entry_pc[31:0]}`; null = pc `0xFFFFFFFF`) |
-| `0x800_0000`–`0xFFF_FFFF` | linear memory (the DDR window through the cache; bytes; 32-bit little-endian words) |
+| `0x800_0000`–`0xFFF_FFFF` | linear memory: 128 MiB of the DDR window from PORT_BASE, through the cache; bytes; 32-bit little-endian words |
 
 Pool addresses are **physical**: the manager adds the context's base
 (`Device.CODE` ... `Device.MEM` point at its regions). The core's port A and the
@@ -275,7 +275,7 @@ accesses wait while a FILL is in progress.
 | Offset | Register | | Offset | Register |
 |---|---|---|---|---|
 | 0x000 | ID `0x57505531` ("WPU1") | | 0x030 | QUANTUM (instructions per slice, rw) |
-| 0x004 | VERSION (7 = R1: stop interrupt, D-069) | | 0x034 | CUR (context in the core) |
+| 0x004 | VERSION (8 = R1: context swapping, PORT_BASE, D-072) | | 0x034 | CUR (context in the core) |
 | 0x008 | NCTX | | 0x038/03C | STATES0/1: 4 bits per context |
 | 0x00C | BUILD (git hash of the bitstream) | | 0x040 | FENCE (accesses the fence blocked; must stay 0) |
 | 0x010–0x024 | CODE/STACK/CSTACK/GLOBALS/TABLE/MEM_MAX (pool sizes; MEM_MAX: DDR window below the code area) | | 0x044 | SWITCHES |
@@ -285,7 +285,8 @@ accesses wait while a FILL is in progress.
 | 0x058 | MCACHE: read [0] idle, [31:16] AXI errors; write 1 = invalidate both caches | | 0x05C | MEM_WIN (2^`MEM_AW`) |
 | 0x060 | ICACHE: read [0] idle, [31:16] AXI errors | | 0x064 | IC_FILLS (lines read from DDR) |
 | 0x068 | IRQ_EN: bit c enables context c's stop interrupt (rw) | | 0x06C | IRQ_PEND: bit c set when context c leaves RUNNING; write 1s to clear |
-| 0x070 | CODE_OFF: the code area's offset in the window (rw, 64-byte aligned; set to the window's top by a DDR_SIZE write) | | | DDR_BASE, DDR_SIZE, CODE_OFF ignore writes while a context is RUNNING or in the core, or a fill runs |
+| 0x070 | CODE_OFF: the code area's offset in the window (rw, 64-byte aligned; set to the window's top by a DDR_SIZE write) | | 0x074 | PORT_BASE: where the host port's linear-memory region starts in the window (rw, 64-byte aligned, reset 0) |
+| | DDR_BASE, DDR_SIZE, CODE_OFF ignore writes while a context is RUNNING or in the core, or a fill runs | | | |
 | 0x100 + 16·i | breakpoint i: CTRL (bit 0 enable, [11:8] context), +4 PC | | 0x180 + 16·i | watchpoint i: CTRL (bit 0 loads, bit 1 stores, [11:8] context), +4 LO, +8 HI (inclusive bytes) |
 
 **Context registers** at `0x1000 + 0x100·c`:
@@ -310,8 +311,10 @@ Writes to a context's registers (and commands other than HALT) are ignored while
 it is RUNNING or in the core;
 reads always work (a running context's values are from its last switch). Every
 limit is **clamped to its pool from the region's base** when written, and writing
-a base clears that region's limit. STATE can only be written to READY, or to HALTED
-(restoring a checkpoint, then RESUME continues at PC).
+a base clears that region's limit. STATE can only be written to READY, to HALTED
+(restoring a checkpoint, then RESUME continues at PC), or to HOSTCALL (restoring a
+context saved in a host call, D-072: RESUME then completes the call from HC_NRES, as
+for one the core stopped in). HC_KIND/IDX/NARGS/NRES are writable for that.
 
 **States:** READY 0, RUNNING 1, DONE 2, TRAPPED 3, HOSTCALL 4, HALTED 5, PREEMPTED 6.
 

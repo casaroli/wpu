@@ -93,7 +93,7 @@ module wpu_core
 
     // every pool must fit its window of the host address map
     if (CODE_AW > 24 || STACK_AW + 3 > 24 || CSTACK_AW + 3 > 24 || GLOBALS_AW + 3 > 24 ||
-        TABLE_AW + 3 > 24 || MEM_AW > 27 || NCTX < 1 || NCTX > 16) begin : g_bad_params
+        TABLE_AW + 3 > 24 || MEM_AW > 28 || NCTX < 1 || NCTX > 16) begin : g_bad_params
         $error("wpu_core: a pool does not fit its host address window, or bad NCTX");
     end
 
@@ -120,7 +120,7 @@ module wpu_core
         G_SWITCHES = 12'h044, G_FILL_BUSY = 12'h048, G_NDBG = 12'h04C,
         G_DDR_BASE = 12'h050, G_DDR_SIZE = 12'h054, G_MCACHE = 12'h058, G_MEM_WIN = 12'h05C,
         G_ICACHE = 12'h060, G_IC_FILLS = 12'h064, G_IRQ_EN = 12'h068, G_IRQ_PEND = 12'h06C,
-        G_CODE_OFF = 12'h070;
+        G_CODE_OFF = 12'h070, G_PORT_BASE = 12'h074;
     // The DDR window is the buffer the manager gives (DDR_SIZE, at most 2**MEM_AW):
     // win_top. The code area is 2**CODE_AW bytes at code_off: by default the top of the
     // window, set with DDR_SIZE; CODE_OFF moves it (D-069). Linear memory is anywhere
@@ -369,6 +369,9 @@ module wpu_core
     logic [32:0]     ddr_size;
     logic [32:0]     win_top;           // win_of(ddr_size)
     logic [32:0]     code_off;          // the code area's offset in the window
+    // the host port's linear-memory region (128 MiB) shows the window from here
+    // (D-072: the window may be 256 MiB, MEM_AW 28)
+    logic [MEM_AW-1:0] port_base;
     // linear memory below the code area ends here
     wire  [32:0]     lo_top = code_off < win_top ? code_off : win_top;
     wire             layout_ok;         // the window registers may be written
@@ -722,7 +725,8 @@ module wpu_core
         return o == R_PC || o == R_FP || o == R_NLOC || o == R_SP || o == R_CSP ||
                o == R_RET_LO || o == R_RET_HI || o == R_FUEL_LO || o == R_FUEL_HI ||
                o == R_CYC_LO || o == R_CYC_HI || o == R_SIG_LO || o == R_SIG_HI ||
-               o == R_TRAP;
+               o == R_TRAP || o == R_HC_KIND || o == R_HC_IDX || o == R_HC_NARGS ||
+               o == R_HC_NRES;
     endfunction
     function automatic logic is_desc_reg(input logic [7:0] o);
         return o == R_CTRL || o == R_ENTRY || o == R_STOP_LO || o == R_STOP_HI ||
@@ -754,6 +758,11 @@ module wpu_core
             // the manager answers a host call with a trap (e.g. a float conversion,
             // R1): TRAP, then STATE = TRAPPED
             R_TRAP:    begin y.trap_code = v[4:0]; y.trap_pc = x.pc; end
+            // a context saved in a host call (D-072)
+            R_HC_KIND:  y.hc_kind = v[0];
+            R_HC_IDX:   y.hc_idx = v[5:0];
+            R_HC_NARGS: y.hc_nargs = v[15:0];
+            R_HC_NRES:  y.hc_nres = v[3:0];
             default: ;
         endcase
         return y;
@@ -849,7 +858,7 @@ module wpu_core
         for (int c = 0; c < NCTX; c++) states[4*c +: 4] = {1'b0, st_b[c]};
         case (o)
             G_ID:          return 32'h5750_5531;          // "WPU1"
-            G_VERSION:     return 32'd7;                  // R1: stop interrupt (D-069)
+            G_VERSION:     return 32'd8;                  // R1: swapping, PORT_BASE (D-072)
             G_NCTX:        return 32'(NCTX);
             G_BUILD:       return BUILD_ID;
             G_CODE_MAX:    return 32'(1) << CODE_AW;
@@ -859,6 +868,7 @@ module wpu_core
             G_TABLE_MAX:   return 32'(1) << TABLE_AW;
             G_MEM_MAX:     return 32'(lo_top);
             G_CODE_OFF:    return 32'(code_off);
+            G_PORT_BASE:   return 32'(port_base);
             G_MEM_WIN:     return 32'(1) << MEM_AW;
             G_DDR_BASE:    return ddr_base;
             G_DDR_SIZE:    return 32'(ddr_size);
@@ -1228,7 +1238,8 @@ module wpu_core
         cs_b_en = 0;   cs_b_we = '0;   cs_b_addr = hq_addr[CSTACK_AW+2:3];
         gl_b_en = 0;   gl_b_we = '0;   gl_b_addr = hq_addr[GLOBALS_AW+2:3];
         tb_b_en = 0;   tb_b_we = '0;   tb_b_addr = hq_addr[TABLE_AW+2:3];
-        mm_b_en = 0;   mm_b_we = '0;   mm_b_addr = hq_addr[MEM_AW-1:2];
+        mm_b_en = 0;   mm_b_we = '0;
+        mm_b_addr = port_base[MEM_AW-1:2] + (MEM_AW-2)'(hq_addr[26:2]);
         // code region: the code area at the top of the window
         if (hq_region == 4'h1) mm_b_addr = (MEM_AW-2)'(code_off >> 2) + (MEM_AW-2)'(hq_addr[CODE_AW-1:2]);
         ic_inv_req = hs == 2'd3;
@@ -1482,6 +1493,7 @@ module wpu_core
             cycles <= '0; quantum <= 32'd64; q_cnt <= '0; fence_cnt <= '0; switches <= '0;
             f_addr <= '0; f_len <= '0;
             ddr_base <= '0; ddr_size <= '0; win_top <= '0; code_off <= '0; mc_inv <= 0;
+            port_base <= '0;
             next_pc <= '0;
             us <= U_IDLE; hs <= '0; h_ready <= 0; h_rdata <= '0;
             st_valid <= 0; r_done <= 0; wp_pend <= 0; c_tail <= 0;
@@ -1524,6 +1536,7 @@ module wpu_core
                             code_off <= (33'({h_wdata[31:6], 6'd0}) > WIN_MAX - CODE_SZ)
                                         ? WIN_MAX - CODE_SZ : 33'({h_wdata[31:6], 6'd0});
                         if (h_addr[11:0] == G_MCACHE && h_wdata[0]) mc_inv <= 1;
+                        if (h_addr[11:0] == G_PORT_BASE) port_base <= {h_wdata[MEM_AW-1:6], 6'd0};
                         for (int i = 0; i < NBP; i++) begin
                             if (h_addr[11:0] == 12'h100 + 12'(16 * i)) begin
                                 bp_en[i] <= h_wdata[0]; bp_ctx[i] <= h_wdata[11:8];
@@ -1591,6 +1604,12 @@ module wpu_core
                             if (h_wdata[2:0] == S_READY || h_wdata[2:0] == S_HALTED ||
                                 h_wdata[2:0] == S_TRAPPED) begin
                                 st_b[hctx] <= h_wdata[2:0];
+                                rs_b[hctx] <= RS_F0;
+                            end
+                            // or HOSTCALL: a context saved in a host call, restored
+                            // (D-072); RESUME completes the call as usual
+                            if (h_wdata[2:0] == S_HOSTCALL) begin
+                                st_b[hctx] <= S_HOSTCALL;
                                 rs_b[hctx] <= RS_F0;
                             end
                         end

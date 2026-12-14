@@ -31,6 +31,23 @@ pub trait Transport: Send + Sync {
     fn ddr_write(&self, off: u64, data: &[u8]);
     /// Order earlier DDR writes before later register writes.
     fn barrier(&self) {}
+    /// D-070: a buffer of its own for one program's linear memory, at the returned
+    /// offset in the window. None: this transport has one shared buffer, which the
+    /// manager carves.
+    fn alloc_mem(&self, _bytes: u64) -> Option<Result<u64, String>> {
+        None
+    }
+    /// Give back a buffer from `alloc_mem`.
+    fn free_mem(&self, _off: u64) {}
+    /// A file descriptor for the buffer at `off` (a dma-buf the program's own process
+    /// maps), if the transport has one.
+    fn export_mem(&self, _off: u64) -> Option<std::os::fd::OwnedFd> {
+        None
+    }
+    /// Where the code area must be (offset in the window), if the transport chose.
+    fn code_area(&self) -> Option<u64> {
+        None
+    }
     /// Wait until context `ctx` is not RUNNING; false on timeout.
     fn wait_stop(&self, ctx: u32, timeout: Duration) -> bool {
         let a = REG | CTX_REGS | ctx << 8 | r::STATE;
@@ -57,16 +74,31 @@ pub mod board {
     use std::ptr;
 
     /// The WPU on the Ultra96: the AXI-Lite window through /dev/mem, and linear
-    /// memory in a CMA buffer allocated from zocl (the DRM driver PYNQ allocates its
+    /// memory in CMA buffers allocated from zocl (the DRM driver PYNQ allocates its
     /// buffers from), mapped non-cacheable like PYNQ's default buffers.
+    ///
+    /// Two layouts. **Per program (D-070):** when the kernel command line pins CMA
+    /// (`cma=SIZE@BASE`) and the core's window can hold all of it, the window is the
+    /// whole CMA area; the code area and each program's memory are buffers of their
+    /// own in it, and a program's buffer can be exported as a dma-buf. **Shared:**
+    /// otherwise, one buffer is the window and the manager carves it (D-069).
     pub struct Board {
         regs: *mut u32,
         regs_len: usize,
-        ddr: *mut u8,
-        ddr_len: usize,
-        ddr_phys: u64,
         drm_fd: i32,
-        bo: u32,
+        win_phys: u64,
+        win_len: u64,
+        per_program: bool,
+        code_off: Option<u64>,
+        bufs: Mutex<Vec<Buf>>,
+    }
+
+    /// A zocl buffer, mapped into this process.
+    struct Buf {
+        off: u64, // in the window
+        len: usize,
+        ptr: *mut u8,
+        handle: u32,
     }
 
     // Raw pointers into device and DMA memory: every access is a volatile load or
@@ -98,6 +130,12 @@ pub mod board {
         handle: u32,
         pad: u32,
     }
+    #[repr(C)]
+    struct PrimeHandle {
+        handle: u32,
+        flags: u32,
+        fd: i32,
+    }
 
     // linux/drm.h: DRM_IOWR(DRM_COMMAND_BASE + nr, type); XRT 2022.1 zynq_ioctl.h
     const fn iowr(nr: u64, size: usize) -> u64 {
@@ -111,6 +149,7 @@ pub mod board {
     const ZOCL_MAP_BO: u64 = iowr(DRM_COMMAND_BASE + 3, size_of::<MapBo>());
     const ZOCL_INFO_BO: u64 = iowr(DRM_COMMAND_BASE + 5, size_of::<InfoBo>());
     const GEM_CLOSE: u64 = iow(0x09, size_of::<GemClose>());
+    const PRIME_HANDLE_TO_FD: u64 = iowr(0x2d, size_of::<PrimeHandle>());
     const ZOCL_BO_FLAGS_CMA: u32 = 1 << 28;
 
     /// Smallest window to fall back to; CMA left for others (PYNQ, the display).
@@ -129,11 +168,34 @@ pub mod board {
         format!("{what}: {}", std::io::Error::last_os_error())
     }
 
+    /// CMA pinned on the kernel command line: `cma=SIZE@BASE` -> (base, size).
+    pub fn cma_pinned(cmdline: &str) -> Option<(u64, u64)> {
+        fn num(s: &str) -> Option<u64> {
+            let (d, mul) = match s.chars().last()? {
+                'K' | 'k' => (&s[..s.len() - 1], 1u64 << 10),
+                'M' | 'm' => (&s[..s.len() - 1], 1 << 20),
+                'G' | 'g' => (&s[..s.len() - 1], 1 << 30),
+                _ => (s, 1),
+            };
+            let v = match d.strip_prefix("0x").or_else(|| d.strip_prefix("0X")) {
+                Some(h) => u64::from_str_radix(h, 16).ok()?,
+                None => d.parse().ok()?,
+            };
+            v.checked_mul(mul)
+        }
+        let a = cmdline.split_whitespace().rev().find_map(|w| w.strip_prefix("cma="))?;
+        let (size, rest) = a.split_once('@')?;
+        let base = rest.split('-').next()?;
+        Some((num(base)?, num(size)?))
+    }
+
     impl Board {
         /// `phys`/`len`: the WPU's AXI-Lite window (0xA000_0000, 256 MiB on the
-        /// Ultra96 build); `max_bytes`: the most to allocate for the DDR window. The
-        /// buffer is the largest power of two up to the core's window (MEM_WIN) and
-        /// `max_bytes` that the free CMA holds; the code area is at its top (D-069).
+        /// Ultra96 build); `max_bytes`: the most to allocate for a shared window. Per
+        /// program if CMA is pinned and fits the core's window (MEM_WIN); else one
+        /// buffer, the largest power of two up to MEM_WIN and `max_bytes` that the
+        /// free CMA holds, with the code area at its top (D-069). `WPU_SHARED_WINDOW`
+        /// forces the shared layout.
         pub fn open(phys: u64, len: usize, max_bytes: usize) -> Result<Board, String> {
             unsafe {
                 let p = CString::new("/dev/mem").unwrap();
@@ -147,26 +209,55 @@ pub mod board {
                 if regs == libc::MAP_FAILED {
                     return Err(err("mmap the WPU registers"));
                 }
-                let mut b = Board { regs: regs as *mut u32, regs_len: len, ddr: ptr::null_mut(),
-                                    ddr_len: 0, ddr_phys: 0, drm_fd: -1, bo: 0 };
-                let win = std::ptr::read_volatile(b.regs.add((crate::regs::g::MEM_WIN / 4) as usize)) as usize;
-                let mut n = max_bytes.min(win.max(1 << 20));
-                let free = cma_free();
-                while n > MIN_WINDOW && n + CMA_SPARE > free {
-                    n /= 2;
+                let p = CString::new("/dev/dri/renderD128").unwrap();
+                let drm_fd = libc::open(p.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC);
+                let mut b = Board { regs: regs as *mut u32, regs_len: len, drm_fd, win_phys: 0, win_len: 0,
+                                    per_program: false, code_off: None, bufs: Mutex::new(Vec::new()) };
+                if drm_fd < 0 {
+                    return Err(err("open /dev/dri/renderD128 (zocl)"));
                 }
-                b.alloc_ddr(n)?;
+                let reg = |a: u32| ptr::read_volatile(b.regs.add((a / 4) as usize)) as u64;
+                let win = reg(crate::regs::g::MEM_WIN).max(1 << 20);
+                let pinned = std::fs::read_to_string("/proc/cmdline").ok().and_then(|c| cma_pinned(&c));
+                match pinned {
+                    Some((base, size)) if size <= win && base & 63 == 0 && base + size <= 1 << 32
+                        && std::env::var_os("WPU_SHARED_WINDOW").is_none() => {
+                        b.win_phys = base;
+                        b.win_len = size;
+                        b.per_program = true;
+                        let code = 1u64 << reg(crate::regs::g::CODE_MAX).max(1).ilog2();
+                        let c = b.alloc_bo(code as usize)?;
+                        b.code_off = Some(c);
+                    }
+                    _ => {
+                        let mut n = max_bytes.min(win as usize);
+                        let free = cma_free();
+                        while n > MIN_WINDOW && n + CMA_SPARE > free {
+                            n /= 2;
+                        }
+                        b.alloc_bo(n)?;
+                    }
+                }
                 Ok(b)
             }
         }
 
-        unsafe fn alloc_ddr(&mut self, n: usize) -> Result<(), String> {
+        /// Allocate and map a zocl CMA buffer; returns its offset in the window. In the
+        /// shared layout the first buffer is the window.
+        fn alloc_bo(&mut self, n: usize) -> Result<u64, String> {
+            let buf = unsafe { self.new_bo(n)? };
+            let (phys, buf) = buf;
+            if !self.per_program {
+                self.win_phys = phys;
+                self.win_len = n as u64;
+            }
+            let off = buf.off;
+            self.bufs.get_mut().unwrap().push(buf);
+            Ok(off)
+        }
+
+        unsafe fn new_bo(&self, n: usize) -> Result<(u64, Buf), String> {
             unsafe {
-                let p = CString::new("/dev/dri/renderD128").unwrap();
-                self.drm_fd = libc::open(p.as_ptr(), libc::O_RDWR);
-                if self.drm_fd < 0 {
-                    return Err(err("open /dev/dri/renderD128 (zocl)"));
-                }
                 // a large contiguous allocation can fail while the kernel is still
                 // migrating pages out of the CMA area (just after another buffer was
                 // freed): try a few times
@@ -175,41 +266,72 @@ pub mod board {
                 while libc::ioctl(self.drm_fd, ZOCL_CREATE_BO as _, &mut c) != 0 {
                     tries += 1;
                     if tries == 10 {
-                        return Err(err("zocl: allocate the memory buffer"));
+                        return Err(err("zocl: allocate a memory buffer"));
                     }
                     std::thread::sleep(std::time::Duration::from_millis(200));
                 }
-                self.bo = c.handle;
+                let close = |h| {
+                    let mut g = GemClose { handle: h, pad: 0 };
+                    libc::ioctl(self.drm_fd, GEM_CLOSE as _, &mut g);
+                };
                 let mut i = InfoBo { handle: c.handle, flags: 0, size: 0, paddr: 0 };
                 if libc::ioctl(self.drm_fd, ZOCL_INFO_BO as _, &mut i) != 0 {
-                    return Err(err("zocl: buffer address"));
+                    let e = err("zocl: buffer address");
+                    close(c.handle);
+                    return Err(e);
                 }
+                let off = if self.per_program {
+                    if i.paddr < self.win_phys || i.paddr + n as u64 > self.win_phys + self.win_len {
+                        close(c.handle);
+                        return Err(format!("zocl gave a buffer at {:#x}, outside CMA ({:#x} + {:#x}): \
+                                            is cma=SIZE@BASE on the command line right?",
+                                           i.paddr, self.win_phys, self.win_len));
+                    }
+                    i.paddr - self.win_phys
+                } else {
+                    0
+                };
                 let mut m = MapBo { handle: c.handle, pad: 0, offset: 0 };
                 if libc::ioctl(self.drm_fd, ZOCL_MAP_BO as _, &mut m) != 0 {
-                    return Err(err("zocl: map the buffer"));
+                    let e = err("zocl: map a buffer");
+                    close(c.handle);
+                    return Err(e);
                 }
                 let v = libc::mmap(ptr::null_mut(), n, libc::PROT_READ | libc::PROT_WRITE,
                                    libc::MAP_SHARED, self.drm_fd, m.offset as libc::off_t);
                 if v == libc::MAP_FAILED {
-                    return Err(err("mmap the memory buffer"));
+                    let e = err("mmap a memory buffer");
+                    close(c.handle);
+                    return Err(e);
                 }
-                self.ddr = v as *mut u8;
-                self.ddr_len = n;
-                self.ddr_phys = i.paddr;
-                Ok(())
+                Ok((i.paddr, Buf { off, len: n, ptr: v as *mut u8, handle: c.handle }))
             }
+        }
+
+        fn drop_buf(&self, b: &Buf) {
+            unsafe {
+                libc::munmap(b.ptr as *mut _, b.len);
+                let mut g = GemClose { handle: b.handle, pad: 0 };
+                libc::ioctl(self.drm_fd, GEM_CLOSE as _, &mut g);
+            }
+        }
+
+        /// The mapped bytes for [off, off + n) of the window: inside one buffer.
+        fn at(&self, off: u64, n: usize) -> *mut u8 {
+            let bufs = self.bufs.lock().unwrap();
+            let b = bufs.iter().find(|b| off >= b.off && off + n as u64 <= b.off + b.len as u64)
+                .unwrap_or_else(|| panic!("DDR access at {off:#x} + {n} is outside every buffer"));
+            unsafe { b.ptr.add((off - b.off) as usize) }
         }
     }
 
     impl Drop for Board {
         fn drop(&mut self) {
+            for b in self.bufs.get_mut().unwrap().drain(..).collect::<Vec<_>>() {
+                self.drop_buf(&b);
+            }
             unsafe {
-                if !self.ddr.is_null() {
-                    libc::munmap(self.ddr as *mut _, self.ddr_len);
-                }
                 if self.drm_fd >= 0 {
-                    let mut g = GemClose { handle: self.bo, pad: 0 };
-                    libc::ioctl(self.drm_fd, GEM_CLOSE as _, &mut g);
                     libc::close(self.drm_fd);
                 }
                 libc::munmap(self.regs as *mut _, self.regs_len);
@@ -227,15 +349,49 @@ pub mod board {
             unsafe { ptr::write_volatile(self.regs.add(addr as usize >> 2), v) }
         }
         fn ddr_window(&self) -> (u64, u64) {
-            (self.ddr_phys, self.ddr_len as u64)
+            (self.win_phys, self.win_len)
         }
         fn ddr_read(&self, off: u64, buf: &mut [u8]) {
-            assert!(off as usize + buf.len() <= self.ddr_len);
-            unsafe { ptr::copy_nonoverlapping(self.ddr.add(off as usize), buf.as_mut_ptr(), buf.len()) }
+            let p = self.at(off, buf.len());
+            unsafe { ptr::copy_nonoverlapping(p, buf.as_mut_ptr(), buf.len()) }
         }
         fn ddr_write(&self, off: u64, data: &[u8]) {
-            assert!(off as usize + data.len() <= self.ddr_len);
-            unsafe { ptr::copy_nonoverlapping(data.as_ptr(), self.ddr.add(off as usize), data.len()) }
+            let p = self.at(off, data.len());
+            unsafe { ptr::copy_nonoverlapping(data.as_ptr(), p, data.len()) }
+        }
+        fn alloc_mem(&self, bytes: u64) -> Option<Result<u64, String>> {
+            if !self.per_program {
+                return None;
+            }
+            // at least a page: a program without memory still gets a (tiny) buffer
+            let n = (bytes.max(4096) as usize).next_multiple_of(4096);
+            Some(unsafe { self.new_bo(n) }.map(|(_, b)| {
+                let off = b.off;
+                self.bufs.lock().unwrap().push(b);
+                off
+            }))
+        }
+        fn free_mem(&self, off: u64) {
+            let b = {
+                let mut bufs = self.bufs.lock().unwrap();
+                match bufs.iter().position(|b| b.off == off && Some(off) != self.code_off) {
+                    Some(i) => bufs.swap_remove(i),
+                    None => return,
+                }
+            };
+            self.drop_buf(&b);
+        }
+        fn export_mem(&self, off: u64) -> Option<std::os::fd::OwnedFd> {
+            use std::os::fd::FromRawFd;
+            let h = self.bufs.lock().unwrap().iter().find(|b| b.off == off)?.handle;
+            let mut p = PrimeHandle { handle: h, flags: (libc::O_CLOEXEC | libc::O_RDWR) as u32, fd: -1 };
+            if unsafe { libc::ioctl(self.drm_fd, PRIME_HANDLE_TO_FD as _, &mut p) } != 0 || p.fd < 0 {
+                return None;
+            }
+            Some(unsafe { std::os::fd::OwnedFd::from_raw_fd(p.fd) })
+        }
+        fn code_area(&self) -> Option<u64> {
+            self.code_off
         }
         fn barrier(&self) {
             // complete the buffer writes (non-cacheable normal memory) before the
@@ -336,5 +492,21 @@ impl Transport for Sim {
         let mut b = [0u8; 1];
         self.req(b"S", &a, &mut b);
         b[0] != 0
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::board::cma_pinned;
+
+    #[test]
+    fn cma_on_the_command_line() {
+        let c = "root=/dev/mmcblk0p2 rw uio_pdrv_genirq.of_id=\"generic-uio\" cma=256M@0x6d800000";
+        assert_eq!(cma_pinned(c), Some((0x6d80_0000, 256 << 20)));
+        assert_eq!(cma_pinned("cma=1G@2G-4G"), Some((2 << 30, 1 << 30)));
+        assert_eq!(cma_pinned("cma=64M@1024K"), Some((1 << 20, 64 << 20)));
+        assert_eq!(cma_pinned("cma=256M"), None);            // not pinned
+        assert_eq!(cma_pinned("quiet"), None);
+        assert_eq!(cma_pinned("cma=64M@0x1000 cma=128M@0x2000"), Some((0x2000, 128 << 20))); // the last wins
     }
 }
