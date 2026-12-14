@@ -40,6 +40,18 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 `requirements.txt` pins cocotb 2.1.0 (needs Verilator ≥ 5.036), wasmtime 51.0.0
 (reference Wasm engine, plus `wat2wasm` from Python) and pytest 9.2.0.
 
+## On the board (benchmarks and the demo)
+
+The board has no internet. `make board-bench` and `make board-demo` fetch on the
+host and copy over:
+
+- **Wasmtime 51.0.1** (CLI, `aarch64-linux` release tarball, SHA-256 pinned in the
+  `Makefile`) for the demo;
+- **WAMR 2.4.6** (sources, built on the board: `iwasm` with the fast interpreter
+  for the demo, the classic and fast interpreters embedded in `bench_rt.c` for the
+  benchmarks);
+- Wasm3 for the benchmarks.
+
 ## Rebuilding from source
 
 ```sh

@@ -1,14 +1,19 @@
-# WPU core (M2 core v0; M3 on the board; M4 eight contexts; M5 fast path)
+# The WPU core: the hardware in detail
+
+*Built up over M2 (core v0), M3 (on the board), M4 (eight contexts), M5 (fast path)
+and R1 (DDR, floats, code in DDR, swapping support). An overview with diagrams is
+in [r1.md](r1.md).*
 
 `rtl/core/wpu_core.sv`: one multi-cycle core shared by **NCTX hardware contexts**
-(8 on the board), full-form instructions, integer profile. It executes WPU images
+(8 on the board), full-form instructions, profile v1 (integers and floats). It executes WPU images
 (`isa.md`) exactly like the reference model `sw/wpu/model.py`: same state, the same
 checks in the same order, the same trap codes. It is verified against the model in
 lockstep, one commit-log line per retired instruction (D-024), with every context's
 log compared to that context's own model.
 
 M5 added a fast path (§2): cached top of stack and fetch-ahead, about 2.7 cycles per
-instruction. Still to come in M5: compact forms, fusion and DDR.
+instruction; with later work, about 1.2 at -O2. Linear memory and code moved to DDR
+in R1 (§1.1). Not built: compact forms and fusion ([roadmap.md](roadmap.md) §3).
 
 | File | What |
 |---|---|

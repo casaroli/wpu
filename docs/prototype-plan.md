@@ -1,6 +1,10 @@
 # WPU prototype plan: Ultra96-v2 first, portable to the next board
 
-*Drafted 2026-12-11. A living document: update it as decisions are made.*
+> **History.** This is the original plan (M0–M6), drafted on 11 Dec 2026. Its
+> milestones are done or were replaced by releases R1–R5. For the current state read
+> [roadmap.md](roadmap.md) and [r1.md](r1.md); for decisions, [decisions.md](decisions.md).
+
+*Drafted 2026-12-11.*
 *Companion documents: `decisions.md` (every decision, D-xxx), `converter.md`,
 `debugging.md`, `toolchain.md`, `hardware/ultra96-v2.md`.*
 

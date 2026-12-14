@@ -76,7 +76,7 @@
   checksum. The device runs one program at a time, with bounds checks on stores and
   **no multi-tenancy**.
 - **Why it matters to us:** probably the best reference for full instruction
-  coverage and for running the spec tests against RTL. Read `docs/RTL.md` before
+  coverage and for running the spec tests against RTL. Read that project's own `docs/RTL.md` before
   designing our datapath.
 
 ### 1.4 A WASM-Subset Stack Architecture for Low-cost FPGAs (arXiv 2512.00974)

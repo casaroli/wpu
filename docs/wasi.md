@@ -6,6 +6,12 @@ The same path works on the reference model, on the simulated core and on the boa
 
 ## How a WASI call runs
 
+With `./prog.wasm` (D-069) the program's own process, `wpu-run`, serves its WASI
+calls as the user who started it, in a sandbox; the daemon `wpu-mgrd` passes each
+call on and writes the results back ([mgr.md](mgr.md), [r1.md](r1.md) §7). The steps
+below are the Python manager's (`sw/wpu`), which the tests and notebooks use; the
+functions and their behaviour are the same.
+
 1. The converter turns each import into a `HOSTCALL` with its index. Only the
    imports the manager grants are in the context's capability bitmap (D-010). A call
    to any other import traps `IMPORT_DENIED` in hardware.

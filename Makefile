@@ -14,6 +14,10 @@
 #   make wasi-progs    R1: build the WASI demo programs (wasi-sdk, cargo)
 #   make board-wasi    R1: run unmodified WASI programs, several tenants at once, on the board
 #   make board-mgr     R1: the same demo, and the host-call benchmark, under the native manager
+#   make board-mgrd    R1: install wpu-mgrd, wpu-run and binfmt_misc: ./prog.wasm on the board
+#   make board-daemon  R1: check the installed daemon against the model (swaps, Ctrl-Z, kills)
+#   make board-demo    R1: the demo (docs/demo.md): Wasmtime, WAMR and the WPU side by side
+#   make board-bench   M5: the benchmarks against Wasm3, WAMR and native code
 #   make clean         remove build/
 
 SHELL      := /bin/bash
@@ -114,7 +118,7 @@ $(BOARD_DIR)/%_demo.wasm: tests/programs/%_demo.wat
 # R1: unmodified WASI preview 1 programs (wasi-sdk for C, cargo for Rust), default flags
 WASI_SDK   ?= /opt/wasi-sdk
 CARGO      ?= $(HOME)/.cargo/bin/cargo
-WASI_PROGS := $(foreach p,hello snoop spin textstats primes files segments tailcall,$(BOARD_DIR)/wasi/$(p).wasm)
+WASI_PROGS := $(foreach p,hello snoop spin textstats primes files segments tailcall primecount,$(BOARD_DIR)/wasi/$(p).wasm)
 
 $(BOARD_DIR)/wasi/%.wasm: tests/wasi/%.wat
 	@mkdir -p $(@D)
@@ -187,6 +191,27 @@ board-mgrd: $(WPU_OUT)/wpu.bit $(MGR_BIN) $(MGRD_DEMO)
 board-daemon: board-mgrd $(BOARD_DIR)/wasi/bench/writes.wasm
 	.venv/bin/python tools/board/daemon_check.py --board $(BOARD)
 .PHONY: board-daemon
+
+# The demo (docs/demo.md): primecount under Wasmtime (JIT), WAMR (interpreter) and on
+# the WPU, with tools/demo/compare.sh, in ~/wpu/demo on the board. Wasmtime is the
+# release binary (checked against its published SHA-256); iwasm is built on the board.
+WASMTIME_VER := v51.0.1
+WASMTIME_SHA := 84646ecd42823fb3cbec4479d0c0c629f0e99bf441a73e3bbee0366658ca729a
+WASMTIME_TAR := build/third_party/wasmtime-$(WASMTIME_VER)-aarch64-linux.tar.xz
+$(WASMTIME_TAR):
+	@mkdir -p $(@D)
+	curl -sSL -o $@.part https://github.com/bytecodealliance/wasmtime/releases/download/$(WASMTIME_VER)/$(@F)
+	echo "$(WASMTIME_SHA)  $@.part" | sha256sum -c --quiet
+	mv $@.part $@
+board-demo: board-mgrd $(BOARD_DIR)/wasi/primecount.wasm $(WASMTIME_TAR) build/third_party/wamr
+	ssh $(BOARD) 'mkdir -p wpu/demo/bin wpu/bench/src/wamr'
+	tar -xJf $(WASMTIME_TAR) -O wasmtime-$(WASMTIME_VER)-aarch64-linux/wasmtime > build/wasmtime-aarch64
+	rsync -a --chmod=F755 build/wasmtime-aarch64 $(BOARD):wpu/demo/bin/wasmtime
+	rsync -a build/third_party/wamr/product-mini build/third_party/wamr/core build/third_party/wamr/build-scripts $(BOARD):wpu/bench/src/wamr/
+	ssh $(BOARD) 'test -x wpu/demo/bin/iwasm || (cd wpu/bench/src/wamr/product-mini/platforms/linux && mkdir -p build && cd build && cmake .. -DCMAKE_BUILD_TYPE=Release -DWAMR_BUILD_FAST_INTERP=1 -DWAMR_BUILD_AOT=0 -DWAMR_BUILD_JIT=0 > /dev/null && make -s -j4 iwasm && cp iwasm ~/wpu/demo/bin/)'
+	rsync -a --chmod=F755 $(BOARD_DIR)/wasi/primecount.wasm tools/demo/compare.sh $(BOARD):wpu/demo/
+	ssh $(BOARD) 'cd wpu/demo && ./primecount.wasm 1000 && bin/wasmtime --version && bin/iwasm --version | head -1'
+.PHONY: board-demo
 
 # Copy the overlay, the manager (sw/wpu), the corpus and the programs to the board
 board-files: $(WPU_OUT)/wpu.bit $(PROGS) $(TENANTS) $(BOARD_DIR)/debug_demo.wasm $(BOARD_DIR)/poke_demo.wasm

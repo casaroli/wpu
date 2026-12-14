@@ -1,4 +1,7 @@
-# Benchmarks: the WPU against software runtimes (M5, D-053)
+# Benchmarks: the WPU against software runtimes (since M5, D-053)
+
+Every measurement, with its date and build (each section is dated). The
+demo's numbers are in [demo.md](demo.md).
 
 `make board-bench` runs `tools/bench/wpu_bench.py` on the Ultra96-v2. It copies the
 runtime sources to the board and builds them there. The board has no internet;
