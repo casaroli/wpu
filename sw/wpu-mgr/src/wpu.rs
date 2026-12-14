@@ -212,6 +212,11 @@ pub trait Host {
     fn cancelled(&mut self) -> bool {
         false
     }
+    /// The program's owner is stopped (SIGSTOP, Ctrl-Z, a debugger): the context
+    /// is halted until it continues, then resumed where it stopped.
+    fn paused(&mut self) -> bool {
+        false
+    }
 }
 
 impl Program {
@@ -474,15 +479,39 @@ impl Program {
         self.set(r::CMD, CMD_INVOKE);
         self.generation = self.reg(r::GEN);
         loop {
-            let mut halting = false;
+            // a HALT is sent once; `pausing` tells a pause from a cancel when the
+            // context stops HALTED. A HALT that loses to a host call (or the end) is
+            // dropped by the core when it stops; the pause is retried after it.
+            let (mut halting, mut pausing) = (false, false);
             while !self.wpu.wait_stop(self.ctx, Duration::from_millis(100)) {
-                if !halting && host.cancelled() {
-                    self.set(r::CMD, CMD_HALT);
+                if halting {
+                    continue;
+                }
+                if host.cancelled() {
+                    if !pausing {
+                        self.set(r::CMD, CMD_HALT);
+                    }
                     halting = true;
+                } else if !pausing && host.paused() {
+                    self.set(r::CMD, CMD_HALT);
+                    pausing = true;
                 }
             }
             let st = self.reg(r::STATE);
             match st {
+                S_HALTED if pausing && !halting => {
+                    // gone first: a dead owner is no longer stopped either
+                    loop {
+                        if host.cancelled() {
+                            return Ok(Outcome::Halted);
+                        }
+                        if !host.paused() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    self.set(r::CMD, CMD_RESUME | self.generation << 16);
+                }
                 S_HOSTCALL => match self.hostcall(host)? {
                     None => self.set(r::CMD, CMD_RESUME | self.generation << 16),
                     Some(o) => return Ok(o),

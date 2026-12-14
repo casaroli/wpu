@@ -156,6 +156,38 @@ struct ClientHost {
     mb: Shared,
     sock: RawFd,
     memops: u64,
+    /// the client's pid (SO_PEERCRED; 0: unknown) and whether it was last seen stopped
+    pid: i32,
+    stopped: bool,
+    who: String,
+}
+
+/// The process on the other end of a Unix socket (0 if the kernel does not say).
+fn peer_pid(fd: RawFd) -> i32 {
+    let mut c = libc::ucred { pid: 0, uid: 0, gid: 0 };
+    let mut n = size_of::<libc::ucred>() as libc::socklen_t;
+    let r = unsafe {
+        libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_PEERCRED, &mut c as *mut _ as *mut _, &mut n)
+    };
+    if r == 0 { c.pid } else { 0 }
+}
+
+/// Is process `pid` stopped (by a signal, `T`, or a debugger, `t`)? While the client's
+/// socket is open its pid cannot have been reused: the socket is close-on-exec and
+/// the client does not fork.
+pub fn proc_stopped(pid: i32) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    let s = match std::fs::read(format!("/proc/{pid}/stat")) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    // "pid (comm) S ...": comm may hold spaces and parentheses, so take the last ')'
+    match s.iter().rposition(|&b| b == b')') {
+        Some(i) => matches!(s.get(i + 2), Some(b'T') | Some(b't')),
+        None => false,
+    }
 }
 
 impl Host for ClientHost {
@@ -166,6 +198,14 @@ impl Host for ClientHost {
     }
     fn cancelled(&mut self) -> bool {
         peer_gone(self.sock)
+    }
+    fn paused(&mut self) -> bool {
+        let st = proc_stopped(self.pid);
+        if st != self.stopped {
+            self.stopped = st;
+            eprintln!("wpu-mgrd: {}: {}", self.who, if st { "paused" } else { "continued" });
+        }
+        st
     }
 }
 
@@ -326,7 +366,8 @@ fn run(wpu: &Arc<Wpu>, img: Image, ctx: u32, max_pages: u32, s: &mut UnixStream,
     reply(s, 0, ctx, "", &[mbfd.as_raw_fd()])?;
     drop(mbfd);
     eprintln!("wpu-mgrd: {who}: started in context {ctx}");
-    let mut host = ClientHost { mb, sock: s.as_raw_fd(), memops: 0 };
+    let pid = peer_pid(s.as_raw_fd());
+    let mut host = ClientHost { mb, sock: s.as_raw_fd(), memops: 0, pid, stopped: false, who: who.to_string() };
     let o = p.run_start(&mut host).and_then(|_| p.call_export("_start", &[], None, &mut host));
     host.mb.post(mbox::QUIT);
     let (kind, code, pc, msg) = match o {
@@ -342,4 +383,33 @@ fn run(wpu: &Arc<Wpu>, img: Image, ctx: u32, max_pages: u32, s: &mut UnixStream,
     let _ = s.write_all(&f.encode());
     unsafe { libc::munmap(host.mb.0 as *mut _, mbox::SIZE) };
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::proc_stopped;
+    use std::time::Duration;
+
+    #[test]
+    fn stopped_and_continued() {
+        let mut c = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = c.id() as i32;
+        let wait_for = |want: bool| {
+            for _ in 0..200 {
+                if proc_stopped(pid) == want {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            false
+        };
+        assert!(wait_for(false));
+        unsafe { libc::kill(pid, libc::SIGSTOP) };
+        assert!(wait_for(true));
+        unsafe { libc::kill(pid, libc::SIGCONT) };
+        assert!(wait_for(false));
+        c.kill().unwrap();
+        c.wait().unwrap();
+        assert!(!proc_stopped(0) && !proc_stopped(-1));
+    }
 }

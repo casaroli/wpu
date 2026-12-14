@@ -35,11 +35,14 @@ sudo ./wpu-mgr run [--env K=V] [--stdin F|-] [--pages N] [--fuel N] [--stats] pr
 The Python manager reaches a tenant's memory 32 bits at a time through the host port.
 The native manager reads and writes it in place in the DDR buffer:
 
-1. **Buffer:** at start it allocates 64 MiB from zocl (`DRM_IOCTL_ZOCL_CREATE_BO`
+1. **Buffer:** at start it allocates the window from zocl (`DRM_IOCTL_ZOCL_CREATE_BO`
    with the CMA flag, the same allocator PYNQ uses), maps it non-cacheable, and points
    the WPU's DDR window at it. It then invalidates the cache, which may hold lines of
    an earlier manager's buffer. The Python manager now does the same when it opens
    the WPU, so a window never points at a buffer that went back to the kernel.
+   The window is the largest power of two up to 128 MiB (MEM_WIN) that fits in
+   free CMA less 8 MiB. The board boots with `cma=256M` (`/boot/uEnv.txt`, D-069),
+   so it gets 128 MiB: 240 pages per context with 8 contexts.
 2. **Before the first access in a host call:** wait until no zero fill is running
    (`FILL_BUSY`) and the write buffer has drained (`MCACHE.idle`). The stopped
    context's last stores are then in DDR. The wait is bounded in WPU cycles
@@ -165,6 +168,15 @@ sudo systemctl stop wpu-mgrd                  # give the WPU back to the tests a
   no_new_privs and the worker's seccomp allowlist (plus `ppoll` and `recvfrom`).
 - **Ctrl-C** ends wpu-run; the daemon sees the socket close and halts the context
   within 100 ms (or at once, if the program is in a host call).
+- **Ctrl-Z, SIGSTOP, a debugger:** SIGSTOP cannot be caught, so wpu-run does nothing;
+  the daemon reads the client's state from `/proc/<pid>/stat` (pid from
+  SO_PEERCRED) every 100 ms while the program runs. Stopped (`T` or `t`): it sends
+  HALT and waits; continued: RESUME with the context's generation, and the program
+  goes on where it stopped (no RTL change: HALTED + RESUME is how the debugger
+  continues). A stop that comes during a host call needs nothing: the call waits in
+  the mailbox for the stopped client. Logged as `paused` / `continued`. Other
+  signals reach no Wasm program before R3 (WASI p1 has none); a fatal one ends
+  wpu-run, which ends the program as above.
 - **Stop interrupt:** after resuming a context the daemon spins on its STATE for
   100 µs (`--spin-us`), then enables the context's IRQ_EN bit and sleeps. One thread
   takes the interrupt (the PYNQ image's `fabric` UIO device, GIC SPI 89) and wakes

@@ -462,12 +462,12 @@ mod nr {
     /// write, writev, futex, clock_gettime, clock_getres, clock_nanosleep, nanosleep,
     /// sched_yield, exit, exit_group, munmap, mremap, brk, madvise, mprotect,
     /// rt_sigreturn, rt_sigprocmask, sigaltstack, rt_sigaction, gettid, getpid,
-    /// tgkill, getrandom, close;
+    /// tgkill, getrandom, close, restart_syscall (a call interrupted by a stop, D-071);
     /// the file system (fs.rs): openat2 (not openat), read, pread64, pwrite64, lseek,
     /// fstat, newfstatat, statx, getdents64, mkdirat, unlinkat, symlinkat, linkat,
     /// renameat, renameat2, readlinkat, ftruncate, fallocate, fsync, fdatasync, utimensat, fcntl
     pub const ALLOWED: &[u32] = &[64, 66, 98, 113, 114, 115, 101, 124, 93, 94, 215, 216, 214, 233, 226, 139,
-                                  135, 132, 134, 178, 172, 131, 278, 57,
+                                  135, 132, 134, 178, 172, 131, 278, 57, 128,
                                   437, 63, 67, 68, 62, 80, 79, 291, 61, 34, 35, 36, 37, 38, 276, 78, 46, 47,
                                   82, 83, 88, 25];
 }

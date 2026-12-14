@@ -254,7 +254,9 @@ async def daemon(dut):
     """wpu-mgrd and wpu-run (D-069): the daemon on two contexts, four programs at once
     (two wait in its queue), one of them a .wasm converted and cached by the client;
     each program's output and result as under the model. Then two clients killed while
-    their programs spin: the daemon halts both contexts and runs the next program."""
+    their programs spin (one of them first stopped with SIGSTOP and continued: its
+    context halted and resumed): the daemon halts both contexts and runs the next
+    program."""
     import shutil
     import signal
     import threading
@@ -326,7 +328,24 @@ async def daemon(dut):
                     if sum("started" in ln for ln in log) == len(runs) + 2:
                         break
                     time.sleep(0.5)
+                # one stopped (SIGSTOP) and continued: its context is halted, then
+                # resumed. Were it not resumed, it would stay HALTED and end before
+                # the kill below.
+                spins[0].send_signal(signal.SIGSTOP)
+                for _ in range(1200):
+                    if any(ln.endswith(": paused") for ln in log):
+                        break
+                    time.sleep(0.5)
+                spins[0].send_signal(signal.SIGCONT)
+                for _ in range(1200):
+                    if any(ln.endswith(": continued") for ln in log):
+                        break
+                    time.sleep(0.5)
+                if not any(ln.endswith(": continued") for ln in log):
+                    bad.append(("pause", [ln for ln in log if "pause" in ln or "contin" in ln]))
                 time.sleep(5)
+                if sum("ended" in ln for ln in log) != len(runs):
+                    bad.append(("ended while paused", [ln for ln in log if "ended" in ln]))
                 for p in spins:
                     p.send_signal(signal.SIGKILL)
                     p.wait()

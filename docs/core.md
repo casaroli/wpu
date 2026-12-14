@@ -102,7 +102,7 @@ a descriptor the core already checked. The host port reaches 128 MiB of linear m
   per instruction), with 4–24-cycle DDR latency in simulation.
 
 **Code in DDR (R1, D-067).** The code area is the top 2^`CODE_AW` bytes of the
-window (board: 8 MiB of 64 MiB). Linear memory is the rest: the core clamps every
+window (board: 8 MiB of 128 MiB). Linear memory is the rest: the core clamps every
 memory region below the code area (`MEM_MAX` = window − code area), so no tenant can
 write code, its own or another's (formal: `p2_mem`). `wpu_icache.sv`:
 
@@ -437,7 +437,7 @@ Board pools (Ultra96-v2, 216 BRAM36, no URAM), NCTX = 8:
 | call stack | `CSTACK_AW` 10 | 1 K frames | 128 | 2 |
 | globals | `GLOBALS_AW` 10 | 1 K | 128 | 2 |
 | table | `TABLE_AW` 12 | 4 K entries | 512 | 8 |
-| linear memory | `MEM_AW` 26 | 64 MiB window in DDR (PYNQ CMA buffer), 56 MiB below the code area | any | 16 (64 KiB cache) + tags |
+| linear memory | `MEM_AW` 27 | 128 MiB window in DDR (PYNQ CMA buffer, `cma=256M`), 120 MiB below the code area | any | 16 (64 KiB cache) + tags |
 | **total** | | | | **~78** (was ~189 with the code in block RAM) |
 
 The demo programs are linked for one page (`-Wl,-z,stack-size=8192
