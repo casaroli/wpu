@@ -240,8 +240,11 @@ board-wasi: $(WPU_OUT)/wpu.bit $(WASI_PROGS)
 	ssh $(BOARD) "cd wpu/r1 && sudo bash -c 'source /etc/profile.d/pynq_venv.sh && source /etc/profile.d/xrt_setup.sh && python3 wasi_demo.py'" \
 	  | tee $(WPU_OUT)/board-wasi.log
 
-# Install the demo notebook in the board's Jupyter (http://192.168.3.1:9090) and execute it
-board-notebook: board-files
+# Install the demo notebook in the board's Jupyter (http://192.168.3.1:9090) and execute it.
+# The notebook is generated: edit tools/gen_m4_notebook.py, not the .ipynb.
+notebooks/wpu_m4.ipynb: tools/gen_m4_notebook.py
+	python3 tools/gen_m4_notebook.py
+board-notebook: board-files notebooks/wpu_m4.ipynb
 	ssh $(BOARD) 'sudo systemctl stop wpu-mgrd 2>/dev/null; true'   # the daemon owns the WPU (D-069)
 	ssh $(BOARD) 'mkdir -p jupyter_notebooks/wpu'
 	scp -q notebooks/wpu_m4.ipynb $(BOARD):jupyter_notebooks/wpu/

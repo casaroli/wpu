@@ -126,7 +126,7 @@ more logic and on-chip memory. Add it only if replay turns out too slow.
 |---|---|
 | **Now (design)** | reserve the `HALTED` state, the `BRK` opcode and the debug capability bit. Guarantee host access to all context state. Keep the PC → Wasm-offset map in the converter. Adopt the determinism rule. 64-bit retired counter; stop-at-count via fuel |
 | **M2–M3** | halt / step / inspect from Python; lockstep commit log. We need these to bring up the core |
-| **M3–M4** | basic checkpoint and host-call log; reverse step from Python (**done in M3**: `Session` in `sw/wpu/device.py`, `notebooks/wpu_m3.ipynb`) |
+| **M3–M4** | basic checkpoint and host-call log; reverse step from Python (**done in M3**: `Session` in `sw/wpu/device.py`, `notebooks/wpu_m3.ipynb`, since removed; `wpu_m4.ipynb` shows breakpoints) |
 | **M4** | hardware breakpoints/watchpoints; debug capability checks (part of the isolation story) (**done**: `core.md` §3, `test_core.py::debug_units`, `notebooks/wpu_m4.ipynb`) |
 | **M5** | dirty-page bits (with DDR memory) |
 | **M5+** | GDB-remote stub, source-level debugging, reverse-step from GDB/LLDB |

@@ -67,7 +67,7 @@ request to `wpu-run`, which does it and answers, and the WPU continues.
 | `formal/` | Formal proofs of isolation (SymbiYosys) |
 | `tools/` | Build helpers, board scripts, the demo script |
 | `docs/` | Documentation (below) |
-| `notebooks/` | Jupyter demos of earlier milestones (M3, M4) |
+| `notebooks/` | The M4 demo notebook: eight tenants at once, driven from Python (`make board-notebook`) |
 
 ## Building and testing
 

@@ -22,7 +22,12 @@ In this notebook:
    Wasmtime on the A53 (when installed).
 
 Files: `make board-test` (on the PC) copies the overlay, the manager (`wpu/`) and the
-programs to `/home/xilinx/wpu/m4`."""),
+programs to `/home/xilinx/wpu/m4`.
+
+*This notebook drives the WPU from Python (the test manager, `sw/wpu`), as in M4.
+Since R1, programs normally run as `./prog.wasm` through the daemon `wpu-mgrd`
+(`docs/r1.md`, `docs/demo.md`). The daemon owns the WPU, so `make board-notebook`
+stops it first; `sudo systemctl start wpu-mgrd` gives the WPU back to it.*"""),
     ("code", """import sys, time
 M4 = "/home/xilinx/wpu/m4"
 sys.path.insert(0, M4)

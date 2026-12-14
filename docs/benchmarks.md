@@ -3,6 +3,27 @@
 Every measurement, with its date and build (each section is dated). The
 demo's numbers are in [demo.md](demo.md).
 
+## At a glance (R1, 14 Dec 2026)
+
+The current numbers, with the section each comes from. The WPU runs at 100 MHz and
+the A53 cores at 1.2 GHz.
+
+| What | Number | From |
+|---|---|---|
+| Cycles per Wasm instruction | 1.1–1.25 at -O2, 1.4–1.6 at -O0 | [after fewer cycles per instruction](#results-after-fewer-cycles-per-instruction-2026-12-12-build-092b71a0); fib_rec still 1.233 on BUILD 0x0115fcca (`make board-notebook`) |
+| Instructions per second | ~81 M with one program, ~77 M in all with 8 at once (QUANTUM 64) | the M4 notebook, BUILD 0x0115fcca |
+| Against software runtimes, compute only, -O2 | WAMR classic 1.1–1.4× slower than the WPU; WAMR fast and Wasm3 1.2–2.4× faster; Wasmtime 11–12× faster; native 27–58× faster | [after fewer cycles per instruction](#results-after-fewer-cycles-per-instruction-2026-12-12-build-092b71a0) |
+| The demo (primecount, sieve, 10 rounds) | WPU 16.4 s using 0.02 s of CPU; WAMR fast 7.2 s, Wasmtime 2.2 s, each using a whole core | [demo.md](demo.md) |
+| Switching between 8 programs | 1.3 % overhead at QUANTUM 256 (the managers' setting) | [scheduling quantum](#scheduling-quantum-2026-12-13-build-d68646b0-toolsboardquantumpy) |
+| Host call (`fd_write`) through wpu-mgrd | 16.5 µs (was 25.9 µs) | [host-call cost: measured](#host-call-cost-measured-14-dec-build-0x0115fcca-wpu-mgrd-wpu_profile1) |
+| Float operations | 4,000 f64 operations in 1.6 ms in hardware (614 ms through the manager) | [the float unit](#r1-the-float-unit-on-the-board-2026-12-13-build-0eb06366-100-mhz) |
+| Integer division | 68 cycles (one bit per cycle); multiplication 8 | `core.md` |
+| ARM CPU used while a program runs on the WPU | `spin.wasm` for 4 s: 10 ms (wpu-run), 0 ms (daemon) | [D-069](#d-069-progwasm-through-wpu-mgrd-build-0x0d12be80-14-dec) |
+
+The speed comparisons were measured before code moved to DDR (D-067). The
+instruction cache keeps the cycles per instruction the same (fib_rec: 1.228 then,
+1.233 now).
+
 `make board-bench` runs `tools/bench/wpu_bench.py` on the Ultra96-v2. It copies the
 runtime sources to the board and builds them there. The board has no internet;
 the sources are cloned on the host into `build/third_party`.
@@ -135,6 +156,9 @@ to compile (0.46 s for its first module, engine start included). Driving one cal
 from Python costs the WPU ~0.17 ms ("wpu (host)").
 
 ## What this means
+
+*Written at M5, with the Python manager; the native manager (R1) has since removed
+the host-path cost of item 4.*
 
 - The WPU is not faster than software at this clock. Its per-cycle efficiency is
   real (no dispatch overhead, ~2.3 cycles per Wasm instruction) but a 12× clock

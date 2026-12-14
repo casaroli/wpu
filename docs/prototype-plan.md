@@ -391,7 +391,7 @@ hand-written tests had missed; both are fixed and have regression tests.
   and re-executing with host calls answered from the log. On the board, all 218
   instruction counts of a host-calling loop, forward, backward and 8 jumps, equal the
   model's SP and commit signature; the host function runs once per call.
-- **Jupyter:** `notebooks/wpu_m3.ipynb` (fib, crc32, an out-of-bounds store trapping
+- **Jupyter:** `notebooks/wpu_m3.ipynb` (removed in Dec 2026, superseded by `wpu_m4.ipynb`; in git history) (fib, crc32, an out-of-bounds store trapping
   `OOB_MEMORY` with the Wasm offset, a reverse-debugging session) executes on the board.
 - In simulation, the same manager code (`sw/wpu/device.py`) runs against the shell
   through a cocotb AXI master (`tests/rtl/test_shell.py`), and the core lockstep now
