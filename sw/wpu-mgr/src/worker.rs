@@ -140,7 +140,11 @@ impl<'a> Cur<'a> {
 struct SliceMem {
     base: *mut u8,
     size: u32,
+    /// too much written to list: the broker invalidates the WPU's cache
     dirty: bool,
+    /// what was written, while it is little (mbox::MAX_WRITES, WRITES_BYTES)
+    wr: Vec<[u32; 2]>,
+    wr_bytes: u32,
 }
 
 impl GuestMem for SliceMem {
@@ -156,7 +160,15 @@ impl GuestMem for SliceMem {
     fn write(&mut self, addr: u32, data: &[u8]) -> Result<(), Fault> {
         guest::check(self.size, addr, data.len())?;
         unsafe { dev_write(self.base.add(addr as usize), data) };
-        self.dirty = true;
+        if !self.dirty && !data.is_empty() {
+            self.wr_bytes = self.wr_bytes.saturating_add(data.len() as u32);
+            if self.wr.len() == mbox::MAX_WRITES || self.wr_bytes > mbox::WRITES_BYTES {
+                self.dirty = true;
+                self.wr.clear();
+            } else {
+                self.wr.push([addr, data.len() as u32]);
+            }
+        }
         Ok(())
     }
 }
@@ -302,20 +314,23 @@ pub fn serve(mb: &Shared, slice: Option<(*mut u8, u64)>, w: &mut Wasi, alive: &d
         if mb.wait(&[mbox::CALL, mbox::QUIT], alive) != Some(mbox::CALL) {
             return;
         }
+        let t0 = std::time::Instant::now();
         let (idx, args, size, direct) = {
             let m = mb.m();
             (m.idx, m.args[..(m.nargs as usize).min(mbox::MAX_ARGS)].to_vec(), m.mem_size, m.direct != 0)
         };
-        let (r, dirty) = match slice {
+        let (r, dirty, wr) = match slice {
             Some((base, len)) if direct && size as u64 <= len => {
-                let mut mem = SliceMem { base, size, dirty: false };
+                let mut mem = SliceMem { base, size, dirty: false, wr: Vec::new(), wr_bytes: 0 };
                 let r = w.serve(idx, &args, &mut mem);
-                (r, mem.dirty)
+                (r, mem.dirty, mem.wr)
             }
-            _ => (w.serve(idx, &args, &mut BrokerMem { mb: &mb, size }), false),
+            _ => (w.serve(idx, &args, &mut BrokerMem { mb: &mb, size }), false, Vec::new()),
         };
         let m = mb.m();
         m.dirty = dirty as u32;
+        m.nw = wr.len() as u32;
+        m.wr[..wr.len()].copy_from_slice(&wr);
         match r {
             HostResult::Ok(v) => {
                 m.status = mbox::R_OK;
@@ -332,6 +347,7 @@ pub fn serve(mb: &Shared, slice: Option<(*mut u8, u64)>, w: &mut Wasi, alive: &d
             }
             HostResult::Fail(_) => unreachable!(),
         }
+        m.svc_ns = t0.elapsed().as_nanos().min(u32::MAX as u128) as u32;
         mb.post(mbox::DONE);
     }
 }

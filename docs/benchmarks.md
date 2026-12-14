@@ -313,6 +313,37 @@ Directions:
   Linux, so the daemon spins for a few microseconds before blocking, which keeps
   host calls on the fast path.
 
+### Host-call cost: measured (14 Dec, BUILD 0x0115fcca, wpu-mgrd, `WPU_PROFILE=1`)
+
+`writes.wasm` (2,000 `fd_write` of 16 bytes) through the daemon, mean µs per call.
+A register read over the PS–PL port takes 270 ns, a write 127 ns.
+
+| Stage | Before | After |
+|---|---|---|
+| run: RESUME written → stop seen | 10.0 | 0.5 |
+| (of which the context is in the core, its CYC) | (1.8) | (0.2) |
+| regs: stop seen → index, counts, SP and arguments read (about 17 reads) | 4.9 | 5.8 |
+| drain: wait for the write buffer | 1.6 | 0.9 |
+| mailbox: the two wakeups daemon ↔ wpu-run | 2.5 | 2.4 |
+| service: wpu-run serving the call (`write` and its memory reads) | 4.1 | 4.8 |
+| results: written back (and the cache made coherent) | 1.8 | 1.1 |
+| resume | 1.0 | 0.9 |
+| **total** | **25.9** | **16.5** |
+
+- **The 11 µs "unexplained" was the cache invalidation.** `fd_write` writes its
+  byte count into the program's memory, so every call invalidated the WPU's data
+  cache (1,024 lines, one per cycle, 10.2 µs, the core held meanwhile) and its
+  instruction cache (the code then refetched: 1.8 µs of core time for about 13
+  instructions). Small writes now go through the host port instead (D-070 path,
+  `Mem::rewrite`), which keeps the cache coherent with no invalidation.
+- **wall:** 2,000 writes take 46 ms through the daemon (was 62 ms) and 37 ms with
+  `wpu-mgr bench` (was 54 ms, 18.5 µs per call).
+- **What is left:** register reads (5.8 µs) and the two process wakeups plus the
+  system call (7.2 µs). Reading the call as one descriptor (the core writing index,
+  counts and arguments to DDR, or a wider register) would cut the first to about
+  0.5 µs; that is RTL. The wakeups are the price of the program's own process
+  serving its calls (D-069).
+
 
 ## D-069: ./prog.wasm through wpu-mgrd (BUILD 0x0d12be80, 14 Dec)
 

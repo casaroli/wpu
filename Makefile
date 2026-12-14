@@ -180,6 +180,14 @@ board-mgrd: $(WPU_OUT)/wpu.bit $(MGR_BIN) $(MGRD_DEMO)
 	ssh $(BOARD) 'cd wpu/mgrd/demo && echo "stdin line" | WPU_STATS=1 ./hello.wasm a1; test $$? = 7'   # hello exits with 7
 .PHONY: board-mgrd
 
+# The daemon on the board against the Python model (tools/board/daemon_check.py): each
+# program alone, all at once with more programs than contexts (swapping), stdin
+# waits, Ctrl-Z and kills. The gate for software-only changes to wpu-mgrd/wpu-run;
+# the simulation (tests/rtl/test_mgr.py) stays the gate for RTL changes.
+board-daemon: board-mgrd $(BOARD_DIR)/wasi/bench/writes.wasm
+	.venv/bin/python tools/board/daemon_check.py --board $(BOARD)
+.PHONY: board-daemon
+
 # Copy the overlay, the manager (sw/wpu), the corpus and the programs to the board
 board-files: $(WPU_OUT)/wpu.bit $(PROGS) $(TENANTS) $(BOARD_DIR)/debug_demo.wasm $(BOARD_DIR)/poke_demo.wasm
 	test -f build/corpus/m1.pkl || $(MAKE) corpus

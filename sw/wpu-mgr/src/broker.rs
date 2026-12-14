@@ -88,9 +88,14 @@ pub fn call(mb: &Shared, has_slice: bool, memops: &mut u64, idx: u32, args: &[u6
         m.nargs = args.len() as u32;
         m.args[..args.len()].copy_from_slice(args);
         m.mem_size = mem.size();
+        let t = std::time::Instant::now();
         m.direct = (has_slice && mem.direct()) as u32;
+        mem.prof_add(2, t);
         m.dirty = 0;
+        m.nw = 0;
     }
+    let prof = mem.profiling();
+    let (t_post, mut memop_ns) = (std::time::Instant::now(), 0u64);
     mb.post(mbox::CALL);
     loop {
         match mb.wait_tick(&[mbox::MEMOP, mbox::DONE], alive, 10, &mut || idle(mem)) {
@@ -99,6 +104,7 @@ pub fn call(mb: &Shared, has_slice: bool, memops: &mut u64, idx: u32, args: &[u6
             Some(_) => {
                 // a memory request: within the call's memory, at most the data area
                 *memops += 1;
+                let t_op = std::time::Instant::now();
                 let m = mb.m();
                 let (a, n) = (m.m_addr, (m.m_len as usize).min(mbox::DATA));
                 let ok = if m.m_op == mbox::M_READ {
@@ -114,12 +120,27 @@ pub fn call(mb: &Shared, has_slice: bool, memops: &mut u64, idx: u32, args: &[u6
                 };
                 m.m_fault = !ok as u32;
                 mb.post(mbox::MEMDONE);
+                memop_ns += t_op.elapsed().as_nanos() as u64;
             }
         }
     }
     let m = mb.m();
+    if prof {
+        let total = t_post.elapsed().as_nanos() as u64;
+        let svc = m.svc_ns as u64;
+        mem.prof_ns(3, total.saturating_sub(svc + memop_ns));
+        mem.prof_ns(4, svc);
+        mem.prof_ns(7, memop_ns);
+    }
     if m.dirty != 0 {
         mem.mark_dirty();
+    } else {
+        // a few small writes: through the WPU's port, so its cache sees them
+        for &[a, n] in &m.wr[..(m.nw as usize).min(mbox::MAX_WRITES)] {
+            if mem.rewrite(a, n.min(mbox::WRITES_BYTES)).is_err() {
+                mem.mark_dirty();
+            }
+        }
     }
     let r = match m.status {
         mbox::R_OK => HostResult::Ok(m.results[..(m.nres as usize).min(mbox::MAX_RESULTS)].to_vec()),

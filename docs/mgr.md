@@ -51,9 +51,16 @@ The native manager reads and writes it in place in the DDR buffer:
 3. **After writing:** complete the writes (`dsb sy`) and invalidate the cache before
    RESUME. A pending invalidate blocks new requests until it starts, so the resumed
    context cannot hit a stale line. An invalidate walks the 1,024 lines (about 10 µs,
-   all contexts wait); a ranged invalidate would be cheaper.
+   all contexts wait) and also empties the instruction cache, so the core then
+   refetches its code. Small writes avoid it: a worker that wrote at most 8 ranges of
+   256 bytes in all lists them in the mailbox, and the broker writes the same words
+   again through the host port, which updates the cache (`Mem::rewrite`). `fd_write`'s
+   byte count and short reads take that path; a large read still invalidates.
 
 `WPU_MGR_PORT_ONLY=1` forces the host-port path (the tests run both).
+`WPU_PROFILE=1` makes the manager or daemon time each stage of every host call and
+log the means when a program ends, with the cost of one register read and write at
+start (docs/benchmarks.md, host-call cost).
 
 ## Bitstream
 
@@ -88,8 +95,9 @@ memory slice, its uid) on stdin.
   `/dev/mem` and closes it. The mapping is device memory, so it copies with aligned
   accesses. The broker tells it per call whether DDR is current (the drain check
   above); if not, or in simulation, the worker asks the broker for each read and
-  write through the mailbox (64 KiB data area). The worker reports whether it wrote,
-  and the broker invalidates the cache before RESUME.
+  write through the mailbox (64 KiB data area). The worker reports what it wrote
+  (a few small ranges, or "too much"); the broker rewrites the ranges through the
+  port, or invalidates the cache before RESUME.
 - **Sandbox**, once the slice is mapped:
   - new mount, network, IPC and UTS namespaces; `chroot` to the empty
     `/run/wpu-mgr/empty`;
@@ -150,7 +158,19 @@ make board-mgrd BOARD=xilinx@192.168.3.1      # install wpu-mgrd, wpu-run, binfm
 ./prog.wasm args...                           # on the board, as any user
 WPU_STATS=1 ./prog.wasm                       # + time, instructions, host calls
 sudo systemctl stop wpu-mgrd                  # give the WPU back to the tests and board-* targets
+make board-daemon BOARD=xilinx@192.168.3.1    # install, then check the daemon against the model
 ```
+
+**Which check gates a change:** `make board-daemon` for software-only changes to
+wpu-mgrd and wpu-run, about 1 minute (`tools/board/daemon_check.py`). Eight programs
+(stdin small and 60 KB, traps, 2,000 writes, tail calls) run alone, then three copies
+of each at once with the `hello`s waiting 3 s for stdin, then 10 long ones with one
+stopped and continued and one killed while stopped, then one more. Every output and
+status is compared with the Python model's (cached in `build/board-daemon/expect`),
+and the daemon's log must show swaps, the pause, the halt, and no errors. The
+simulation (`tests/rtl/test_mgr.py`, about 75 minutes) stays the gate for RTL changes
+and before a Vivado build: it checks the manager against the RTL itself, deterministic,
+with the paths the board no longer takes (memory through the mailbox).
 
 - **wpu-mgrd** (`wpu-mgr daemon`, systemd `wpu-mgrd.service`) loads the bitstream,
   owns the WPU, takes the stop interrupt and listens on `/run/wpu/wpu.sock`. Each

@@ -19,6 +19,10 @@ pub const QUIT: u32 = 5;
 pub const MAX_ARGS: usize = 64;
 pub const MAX_RESULTS: usize = 16;
 pub const DATA: usize = 64 << 10;
+/// Small writes the worker reports instead of a cache invalidation: at most this many
+/// ranges of at most WRITES_BYTES in all
+pub const MAX_WRITES: usize = 8;
+pub const WRITES_BYTES: u32 = 256;
 
 // results: status
 pub const R_OK: u32 = 0;
@@ -48,6 +52,13 @@ pub struct Mbox {
     pub m_addr: u32,
     pub m_len: u32,
     pub m_fault: u32,
+    /// the worker's time serving the call, ns (profiling, WPU_PROFILE)
+    pub svc_ns: u32,
+    /// small writes the worker made in its mapping (dirty = 0): (addr, len) each; the
+    /// broker writes them again through the WPU's port, which keeps its cache
+    /// coherent, instead of invalidating the whole cache
+    pub nw: u32,
+    pub wr: [[u32; 2]; MAX_WRITES],
     pub args: [u64; MAX_ARGS],
     pub results: [u64; MAX_RESULTS],
     pub data: [u8; DATA],

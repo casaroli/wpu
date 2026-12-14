@@ -104,6 +104,32 @@ struct Parked {
     table: Vec<u64>,
 }
 
+/// WPU_MGR_TRACE is set: every host call is logged (read once, not per call).
+fn trace() -> bool {
+    static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *T.get_or_init(|| std::env::var_os("WPU_MGR_TRACE").is_some())
+}
+
+/// WPU_MGR_PORT_ONLY is set (tests: every memory access through the host port).
+fn port_only() -> bool {
+    static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *T.get_or_init(|| std::env::var_os("WPU_MGR_PORT_ONLY").is_some())
+}
+
+/// Host-call stages measured with WPU_PROFILE set (`Program::prof_report`).
+pub const PROF_STAGES: [&str; PROF_N] = [
+    "run: RESUME written -> stop seen (core + wakeup)",
+    "regs: stop seen -> arguments read",
+    "drain: wait for the write buffer (direct access)",
+    "mailbox: CALL posted -> DONE seen, less the service",
+    "service: the worker serving the call",
+    "results: DONE seen -> results written",
+    "resume: results written -> RESUME written",
+    "memops: memory requests through the mailbox",
+    "  of run: the context in the core (its CYC)",
+];
+pub const PROF_N: usize = 9;
+
 /// Scheduling quantum the manager sets (D-046; `tools/board/quantum.py`).
 pub const QUANTUM: u32 = 256;
 
@@ -250,6 +276,13 @@ pub struct Program {
     rtypes: HashMap<u32, Vec<u8>>,
     pub host_calls: u64,
     pub host_ns: u64,
+    /// host-call stages (WPU_PROFILE): total ns and count per stage, see PROF_STAGES
+    pub prof: Option<Box<[(u64, u64); PROF_N]>>,
+    /// when the last RESUME (or INVOKE) was written, when the stop was seen
+    t_go: Option<Instant>,
+    t_stop: Option<Instant>,
+    t_res: Option<Instant>,
+    cyc_go: u32,
     pub port_fallbacks: u64,
 }
 
@@ -308,7 +341,9 @@ impl Program {
         let mut p = Program { wpu: wpu.clone(), img, ctx, rbase, bases: [0; 6], sizes, code_key: None, own_mem: false,
                               parked: None, since: Instant::now(), swaps: 0,
                               mem_max_pages: max_pages, generation: 0, granted: 0, dropped: Vec::new(), edropped: Vec::new(), rtypes: HashMap::new(),
-                              host_calls: 0, host_ns: 0, port_fallbacks: 0 };
+                              host_calls: 0, host_ns: 0, port_fallbacks: 0,
+                              prof: std::env::var_os("WPU_PROFILE").map(|_| Box::new([(0, 0); PROF_N])),
+                              t_go: None, t_stop: None, t_res: None, cyc_go: 0 };
         if ctx >= wpu.nctx {
             return Err(format!("no context {ctx} (the WPU has {})", wpu.nctx));
         }
@@ -633,6 +668,39 @@ impl Program {
         self.parked.is_some()
     }
 
+    /// Add the time since `t0` to stage `i` (WPU_PROFILE); returns now.
+    pub fn prof_add(&mut self, i: usize, t0: Instant) -> Instant {
+        let now = Instant::now();
+        if let Some(p) = self.prof.as_mut() {
+            p[i].0 += (now - t0).as_nanos() as u64;
+            p[i].1 += 1;
+        }
+        now
+    }
+    fn prof_ns(&mut self, i: usize, ns: u64) {
+        if let Some(p) = self.prof.as_mut() {
+            p[i].0 += ns;
+            p[i].1 += 1;
+        }
+    }
+
+    /// The stages' mean times per host call, one line each (WPU_PROFILE).
+    pub fn prof_report(&self) -> Option<String> {
+        let p = self.prof.as_ref()?;
+        let n = self.host_calls.max(1) as f64;
+        let mut out = format!("host-call profile, {} calls (mean us per call):", self.host_calls);
+        let mut sum = 0.0;
+        for (i, name) in PROF_STAGES.iter().enumerate() {
+            let us = p[i].0 as f64 / 1e3 / n;
+            if i < 7 {
+                sum += us;
+            }
+            out += &format!("\n  {us:8.2}  {name} ({} samples)", p[i].1);
+        }
+        out += &format!("\n  {sum:8.2}  total per call (stages 0-6)");
+        Some(out)
+    }
+
     /// Tests: read back what `unpark` restored and report every difference.
     fn swap_check(&self, pk: &Parked) {
         let mut bad = Vec::new();
@@ -738,6 +806,7 @@ impl Program {
         self.set(r::ENTRY, entry);
         self.set(r::CMD, CMD_INVOKE);
         self.generation = self.reg(r::GEN);
+        self.t_go = None;
         loop {
             // a HALT is sent once; `pausing` tells a pause from a cancel when the
             // context stops HALTED. A HALT that loses to a host call (or the end) is
@@ -761,6 +830,15 @@ impl Program {
                         self.set(r::CMD, CMD_HALT);
                         yielding = true;
                     }
+                }
+            }
+            if self.prof.is_some() {
+                if let Some(t) = self.t_go.take() {
+                    self.t_stop = Some(self.prof_add(0, t));
+                    let c = self.reg(r::CYC_LO);
+                    self.prof_ns(8, c.wrapping_sub(self.cyc_go) as u64 * 10); // 100 MHz
+                } else {
+                    self.t_stop = Some(Instant::now());
                 }
             }
             let st = self.reg(r::STATE);
@@ -789,7 +867,18 @@ impl Program {
                     self.set(r::CMD, CMD_RESUME | self.generation << 16);
                 }
                 S_HOSTCALL => match self.hostcall(host)? {
-                    None => self.set(r::CMD, CMD_RESUME | self.generation << 16),
+                    None => {
+                        if self.prof.is_some() {
+                            self.cyc_go = self.reg(r::CYC_LO);
+                        }
+                        self.set(r::CMD, CMD_RESUME | self.generation << 16);
+                        if self.prof.is_some() {
+                            self.t_go = Some(match self.t_res.take() {
+                                Some(t) => self.prof_add(6, t),
+                                None => Instant::now(),
+                            });
+                        }
+                    }
                     Some(o) => return Ok(o),
                 },
                 S_DONE => {
@@ -953,6 +1042,9 @@ impl Program {
             return Err(format!("context {}: host call {idx}, which the manager did not grant", self.ctx));
         }
         let args = self.rd64_block(slots, nargs);
+        if let Some(t) = self.t_stop.take() {
+            self.prof_add(1, t);
+        }
         if idx == regs::image::BULK_IMPORT {
             let r = self.bulk(&args);
             self.host_ns += t0.elapsed().as_nanos() as u64;
@@ -977,16 +1069,18 @@ impl Program {
         let r = {
             let mut m = Mem::begin(self);
             let r = host.call(idx, &args, &mut m);
+            let t = Instant::now();
             m.end();
-            r
+            (r, t)
         };
+        let (r, t_done) = r;
         // parked while the call blocked (D-072): back into a context for the results
         if self.is_parked() && !self.park_in(host)? {
             return Ok(Some(Outcome::Halted));
         }
         let slots = self.region(P_STACK) + 8 * sp;
         self.host_ns += t0.elapsed().as_nanos() as u64;
-        if std::env::var_os("WPU_MGR_TRACE").is_some() {
+        if trace() {
             let name = self.img.imports.iter().find(|i| i.wasm_index == idx).map(|i| i.name.as_str()).unwrap_or("?");
             let res = match &r {
                 HostResult::Ok(v) => format!("{v:?}"),
@@ -1003,6 +1097,9 @@ impl Program {
                 }
                 let v: Vec<u64> = v.iter().zip(&rt).map(|(x, t)| x & vmask(*t)).collect();
                 self.wr64_block(slots, &v);
+                if self.prof.is_some() {
+                    self.t_res = Some(self.prof_add(5, t_done));
+                }
                 Ok(None)
             }
             HostResult::Exit(code) => {
@@ -1072,6 +1169,16 @@ impl<'a> Mem<'a> {
     pub fn is_parked(&self) -> bool {
         self.p.is_parked()
     }
+    /// Profiling (WPU_PROFILE): stage `i` took since `t0`, or `ns`.
+    pub fn prof_add(&mut self, i: usize, t0: Instant) -> Instant {
+        self.p.prof_add(i, t0)
+    }
+    pub fn prof_ns(&mut self, i: usize, ns: u64) {
+        self.p.prof_ns(i, ns)
+    }
+    pub fn profiling(&self) -> bool {
+        self.p.prof.is_some()
+    }
 
     /// Someone else (a worker, in its mapping of the slice) wrote DDR directly.
     pub fn mark_dirty(&mut self) {
@@ -1088,7 +1195,7 @@ impl<'a> Mem<'a> {
         if let Some(d) = self.direct {
             return d;
         }
-        if std::env::var_os("WPU_MGR_PORT_ONLY").is_some() {
+        if port_only() {
             // tests: every access through the host port
             self.direct = Some(false);
             return false;
@@ -1160,6 +1267,25 @@ impl<'a> Mem<'a> {
             let w: Vec<u32> = buf.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
             t.write_block(base + lo, &w);
         }
+        Ok(())
+    }
+
+    /// Someone wrote [addr, addr+n) of DDR directly (the worker, in its mapping): write
+    /// the same words again through the port, which updates the WPU's cache, so no
+    /// invalidation is needed. A few words; the caller falls back to `mark_dirty`.
+    pub fn rewrite(&mut self, addr: u32, n: u32) -> Result<(), Fault> {
+        self.check(addr, n as usize)?;
+        if n == 0 {
+            return Ok(());
+        }
+        let (lo, hi) = (addr & !3, (addr as u64 + n as u64 + 3) as u32 & !3);
+        let mut buf = vec![0u8; (hi - lo) as usize];
+        // whole words from DDR, which is current: the write buffer drained before the
+        // call, and the worker's stores completed before it answered
+        self.p.wpu.t.ddr_read(self.p.bases[P_MEM] as u64 + lo as u64, &mut buf);
+        let w: Vec<u32> = buf.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        let _port = self.p.port_at_mem();
+        self.p.wpu.t.write_block(MEM + lo, &w);
         Ok(())
     }
 

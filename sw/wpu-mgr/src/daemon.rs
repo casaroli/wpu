@@ -404,6 +404,20 @@ pub fn main(wpu: Arc<Wpu>, mut a: Vec<String>) -> Result<u8, String> {
     }
     // everything that needs root is open (the register window, the zocl device, the
     // interrupt, the socket): from here on the daemon runs as an unprivileged user
+    if std::env::var_os("WPU_PROFILE").is_some() {
+        // the cost of one register access (uncached, through the AXI-Lite port)
+        let t = std::time::Instant::now();
+        for _ in 0..10_000 {
+            std::hint::black_box(wpu.t.read(crate::regs::REG | crate::regs::g::CYC_LO));
+        }
+        let rd = t.elapsed().as_nanos() as f64 / 10_000.0;
+        let t = std::time::Instant::now();
+        for _ in 0..10_000 {
+            wpu.t.write(crate::regs::REG | crate::regs::g::IRQ_PEND, 0);
+        }
+        let wr = t.elapsed().as_nanos() as f64 / 10_000.0;
+        eprintln!("wpu-mgrd: profile: a register read takes {rd:.0} ns, a write {wr:.0} ns");
+    }
     let ran_as = match &user {
         Some(u) => drop_root(u)?,
         None => None,
@@ -558,6 +572,9 @@ fn run_program(wpu: &Arc<Wpu>, slots: &Arc<Slots>, p: &mut Program, s: &mut Unix
         Ok(Outcome::Halted) | Ok(Outcome::Preempted) => (K_HALTED, 0, 0, "halted".into()),
         Err(e) => (K_ERROR, 0, 0, e),
     };
+    if let Some(r) = p.prof_report() {
+        eprintln!("wpu-mgrd: {who}: {r}");
+    }
     let f = Final { kind, code, pc, msg, retired: p.retired(), host_calls: p.host_calls, host_ns: p.host_ns };
     eprintln!("wpu-mgrd: {who}: ended: kind {kind} code {code} {}; {} instructions, {} host calls, {} swaps",
               f.msg, f.retired, f.host_calls, p.swaps);
