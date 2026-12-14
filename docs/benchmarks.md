@@ -337,3 +337,31 @@ from the conversion cache. CPU time is the client's (bash `time`) and the daemon
   every memory access is a mailbox round trip (D-070 proposes direct mapping).
 - **The old benchmarks are unchanged on this bitstream.** With the daemon stopped,
   `make board-mgr` gives isum 560 ms, writes 54 ms (25.2 µs per call), demo 7/7 PASS.
+
+## D-070 and D-072: buffers per program, swapping (BUILD 0x0115fcca, 14 Dec)
+
+`cma=256M@0x6d800000`; wpu-mgrd with 8 contexts and 16 live programs (twice the
+contexts), 222 pages (13.9 MiB) of memory each, in a buffer of its own that wpu-run
+maps (dma-buf). Timing met at 100 MHz with WNS +0.625 ns.
+
+| Run | Wall | Per program |
+|---|---|---|
+| `primes.wasm 1000000` alone | 1.59 s | 1.59 s |
+| 8 at once (8 contexts, no swaps) | 13.7 s | 1.71 s |
+| 16 at once (16 live, ~130 swaps each) | 27.3 s | 1.71 s |
+| 24 at once (16 live, 8 queued) | 40.9 s | 1.70 s |
+| 8 primes + 10 `hello.wasm` waiting 4 s for stdin | 14.1 s | |
+| `writes.wasm` (2,000 `fd_write`) | 0.062 s | 13.7 µs per host call in the daemon |
+
+- **Swapping costs nothing visible:** past the 8 contexts each program takes the
+  same 1.71 s, which is the one core's time-slicing (R4 adds cores). Outputs are
+  identical in every run.
+- **A program waiting for input gives its context away:** the 8 computing programs
+  finish in the time they take alone; each `hello` was parked once or twice.
+- **Ctrl-Z** parks the stopped program while others wait; it continues correctly
+  after SIGCONT, and one killed while stopped is halted.
+- **Host calls with wpu-run mapping the memory:** 13.7 µs in the daemon, from 16.8 µs
+  (no mailbox round trip per memory access). The target is still 3–5 µs.
+- First runs: the 16th buffer of 14.5 MiB did not fit in the free CMA (other drivers
+  hold about 12 MiB besides the code area), so the share now comes from the CMA free
+  when the daemon starts, less 16 MiB.

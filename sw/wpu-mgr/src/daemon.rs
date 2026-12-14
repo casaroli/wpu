@@ -239,6 +239,13 @@ struct ClientHost {
     who: String,
 }
 
+/// Free CMA in bytes (/proc/meminfo CmaFree), if the kernel says.
+fn cma_free() -> Option<u64> {
+    let m = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let l = m.lines().find(|l| l.starts_with("CmaFree:"))?;
+    Some(l.split_whitespace().nth(1)?.parse::<u64>().ok()? * 1024)
+}
+
 /// The process on the other end of a Unix socket (0 if the kernel does not say).
 fn peer_pid(fd: RawFd) -> i32 {
     let mut c = libc::ucred { pid: 0, uid: 0, gid: 0 };
@@ -339,10 +346,17 @@ pub fn main(wpu: Arc<Wpu>, mut a: Vec<String>) -> Result<u8, String> {
     // live programs: twice the contexts by default (the rest are swapped out, D-072)
     let alive = alive.unwrap_or(2 * nctx);
     // a program's memory, unless it asks (--pages): an equal share of what is there
-    // for every live program: the window less the code area and some spare (buffers
-    // of their own, D-070), or the window's linear-memory pool (carved)
+    // for every live program: buffers of their own (D-070) come from the CMA the
+    // kernel has free now (the code area is already out of it; other drivers use
+    // some), less a spare for those drivers and fragmentation; carved, the window's
+    // linear-memory pool
     let (win, mem_pool) = (wpu.t.ddr_window().1, wpu.caps[5] as u64);
-    let avail = if wpu.t.code_area().is_some() { win.saturating_sub(24 << 20) } else { mem_pool };
+    let avail = if wpu.t.code_area().is_some() {
+        let cma = cma_free().unwrap_or(win);
+        cma.min(win).saturating_sub(16 << 20)
+    } else {
+        mem_pool
+    };
     let share = ((avail / alive as u64 / 65536) as u32).clamp(1, 65536);
     notify_ready();
     let slots = Arc::new(Slots::new(nctx, alive as usize));

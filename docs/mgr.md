@@ -198,10 +198,18 @@ sudo systemctl stop wpu-mgrd                  # give the WPU back to the tests a
   asks for memory through the mailbox. The host port reaches a program's memory at
   PORT_BASE (the fallback when the write buffer does not drain).
 - **Swapping (D-072):** up to `--alive` programs (default twice the contexts) are
-  live; each gets `--pages` or an equal share of the memory. A program gives its
+  live; each gets `--pages` or an equal share of the memory (with buffers of their
+  own: the CMA free when the daemon starts, less 16 MiB for other drivers and
+  fragmentation; 222 pages each on the board). A program gives its
   context to a waiting one after a slice (100 ms), while its client is stopped, or
   when a host call has blocked 10 ms (stdin): it is **parked** (registers and the
   used stack, call stack, globals and table saved in the daemon; code and memory stay
   in DDR) and later swapped into whichever context is free. The queue is FIFO; a
   parked program never waits behind new ones that the live limit holds back. The
-  daemon logs each program's swap count when it ends.
+  daemon logs each program's swap count when it ends. On the board (BUILD
+  0x0115fcca) primes 1,000,000 takes 1.59 s alone, and 1.71 s per program for 8,
+  16 or 24 at once on 8 contexts: beyond the contexts swapping adds nothing visible
+  to the time-slicing of the one core (about 130 swaps per program at 24). Programs
+  waiting for stdin give their contexts away, and Ctrl-Z parks a program while
+  others wait. With `WPU_SWAP_CHECK` set the daemon reads back every swap-in and
+  logs any difference (the simulation test does).
