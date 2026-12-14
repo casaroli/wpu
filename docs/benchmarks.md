@@ -10,9 +10,9 @@ the A53 cores at 1.2 GHz.
 
 | What | Number | From |
 |---|---|---|
-| Cycles per Wasm instruction | 1.1–1.25 at -O2, 1.4–1.6 at -O0 | [after fewer cycles per instruction](#results-after-fewer-cycles-per-instruction-2026-12-12-build-092b71a0); fib_rec still 1.233 on BUILD 0x0115fcca (`make board-notebook`) |
+| Cycles per Wasm instruction | 1.06–1.23 at -O2, 1.19–1.37 at -O0 | [on the R1 build](#results-on-the-r1-build-2026-12-15-build-0x0115fcca); with code in DDR behind the instruction cache (wpu-mgrd), fib_rec 1.233 instead of 1.228 (`make board-notebook`) |
 | Instructions per second | ~81 M with one program, ~77 M in all with 8 at once (QUANTUM 64) | the M4 notebook, BUILD 0x0115fcca |
-| Against software runtimes, compute only, -O2 | WAMR classic 1.1–1.4× slower than the WPU; WAMR fast and Wasm3 1.2–2.4× faster; Wasmtime 11–12× faster; native 27–58× faster | [after fewer cycles per instruction](#results-after-fewer-cycles-per-instruction-2026-12-12-build-092b71a0) |
+| Against software runtimes, compute only, -O2 | WAMR classic 1.2–1.4× slower than the WPU; WAMR fast and Wasm3 1.2–2.3× faster; Wasmtime 2.2–11× faster; native 27–55× faster | [on the R1 build](#results-on-the-r1-build-2026-12-15-build-0x0115fcca) |
 | The demo (primecount, sieve, 10 rounds) | WPU 16.4 s using 0.02 s of CPU; WAMR fast 7.2 s, Wasmtime 2.2 s, each using a whole core | [demo.md](demo.md) |
 | Switching between 8 programs | 1.3 % overhead at QUANTUM 256 (the managers' setting) | [scheduling quantum](#scheduling-quantum-2026-12-13-build-d68646b0-toolsboardquantumpy) |
 | Host call (`fd_write`) through wpu-mgrd | 16.5 µs (was 25.9 µs) | [host-call cost: measured](#host-call-cost-measured-14-dec-build-0x0115fcca-wpu-mgrd-wpu_profile1) |
@@ -20,9 +20,10 @@ the A53 cores at 1.2 GHz.
 | Integer division | 68 cycles (one bit per cycle); multiplication 8 | `core.md` |
 | ARM CPU used while a program runs on the WPU | `spin.wasm` for 4 s: 10 ms (wpu-run), 0 ms (daemon) | [D-069](#d-069-progwasm-through-wpu-mgrd-build-0x0d12be80-14-dec) |
 
-The speed comparisons were measured before code moved to DDR (D-067). The
-instruction cache keeps the cycles per instruction the same (fib_rec: 1.228 then,
-1.233 now).
+The speed comparisons run through the Python manager, which loads code into the
+core's on-chip code pool. With code in DDR behind the instruction cache (D-067, as
+wpu-mgrd runs programs), the cycles per instruction stay almost the same (fib_rec:
+1.228 and 1.233).
 
 `make board-bench` runs `tools/bench/wpu_bench.py` on the Ultra96-v2. It copies the
 runtime sources to the board and builds them there. The board has no internet;
@@ -67,6 +68,35 @@ The demo programs in `tests/programs` (C, `clang --target=wasm32 -mcpu=mvp`, one
   that includes the converter and the manager in Python on the A53.
 
 Every runtime must return the same result as the native build, or the run fails.
+
+## Results on the R1 build (2026-12-15, BUILD 0x0115fcca)
+
+The first full run on the R1 bitstream (`make board-bench`, for the RISC-V comparison).
+Every WPU cycle count is identical to the end of
+step 3 (BUILD 053ed61a, below): the core is deterministic, and nothing since changed
+its timing on these programs. The software runtimes are within a few per cent of
+then. All 10 benchmarks: every runtime returns the same result. Raw data:
+`build/ultra96v2/wpu/bench-results.json` (the step 3 file is kept as
+`bench-results-053ed61a.json`).
+
+**Compute only, -O2** (×: how many times faster than the WPU; below 1, the WPU is
+faster):
+
+| Benchmark | WPU cycles/instr | WPU | Wasmtime | WAMR classic | WAMR fast | Wasm3 | native |
+|---|---|---|---|---|---|---|---|
+| fib_rec(25) | 1.228 | 37.6 ms | 3.53 ms (11×) | 53.7 ms (0.70×) | 31.6 ms (1.2×) | 25.6 ms (1.5×) | 1.38 ms (27×) |
+| crc32 4 KiB | 1.132 | 0.88 ms | 0.40 ms (2.2×) | 1.25 ms (0.70×) | 0.44 ms (2.0×) | 0.39 ms (2.3×) | 0.03 ms (28×) |
+| sha256 4 KiB | 1.062 | 5.85 ms | 0.52 ms (11×) | 7.07 ms (0.83×) | 2.96 ms (2.0×) | 3.07 ms (1.9×) | 0.11 ms (55×) |
+| sort 2048 | 1.161 | 8.62 ms | 0.77 ms (11×) | 10.4 ms (0.83×) | 3.77 ms (2.3×) | 4.05 ms (2.1×) | 0.23 ms (37×) |
+
+**-O0:**
+
+| Benchmark | WPU cycles/instr | WPU | Wasmtime | WAMR classic | WAMR fast | Wasm3 | native |
+|---|---|---|---|---|---|---|---|
+| fib_rec(25) | 1.348 | 108 ms | 8.40 ms (13×) | 161 ms (0.67×) | 70.3 ms (1.5×) | 61.3 ms (1.8×) | 1.38 ms (78×) |
+| crc32 4 KiB | 1.194 | 3.03 ms | 0.43 ms (7.1×) | 3.95 ms (0.77×) | 1.21 ms (2.5×) | 1.21 ms (2.5×) | 0.03 ms (97×) |
+| sha256 4 KiB | 1.216 | 19.5 ms | 0.75 ms (26×) | 22.0 ms (0.89×) | 8.97 ms (2.2×) | 9.76 ms (2.0×) | 0.11 ms (180×) |
+| sort 2048 | 1.373 | 19.9 ms | 1.28 ms (16×) | 22.8 ms (0.87×) | 9.95 ms (2.0×) | 10.2 ms (2.0×) | 0.23 ms (86×) |
 
 ## Results at the end of step 3 (2026-12-12, BUILD 053ed61a)
 

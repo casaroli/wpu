@@ -18,6 +18,9 @@
 #   make board-daemon  R1: check the installed daemon against the model (swaps, Ctrl-Z, kills)
 #   make board-demo    R1: the demo (docs/demo.md): Wasmtime, WAMR and the WPU side by side
 #   make board-bench   M5: the benchmarks against Wasm3, WAMR and native code
+#   make riscv-compare the RISC-V comparison: Ibex (RV32IMC) running WAMR, Wasm3 and native code,
+#                      cycle counts in Verilator (about an hour, one simulation at a time)
+#   make riscv-area    the RISC-V comparison: area and maximum clock of the WPU core and Ibex (Vivado)
 #   make clean         remove build/
 
 SHELL      := /bin/bash
@@ -40,7 +43,7 @@ WPU_RTL    := rtl/core/wpu_isa_pkg.sv rtl/core/wpu_ram2.sv rtl/core/wpu_mcache.s
 
 FUZZ_COUNT ?= 2000
 
-.PHONY: test-rtl test-sw spec fuzz corpus mutate formal isa-doc hello hello-board wpu board-files board-test board-notebook board-bench board-wasi clean board-mgrd
+.PHONY: test-rtl test-sw spec fuzz corpus mutate formal isa-doc hello hello-board wpu board-files board-test board-notebook board-bench board-wasi clean board-mgrd riscv-compare riscv-area
 
 test-rtl:
 	.venv/bin/pytest -q tests/rtl
@@ -292,6 +295,28 @@ board-bench: $(WPU_OUT)/wpu.bit $(PROGS) $(TP)/wamr $(TP)/wasm3
 	ssh $(BOARD) "cd wpu/bench && sudo bash -c 'source /etc/profile.d/pynq_venv.sh && source /etc/profile.d/xrt_setup.sh && python3 wpu_bench.py wpu.bit $(BENCH_ARGS)'" \
 	  | tee $(WPU_OUT)/bench.log
 	scp -q $(BOARD):wpu/bench/bench-results.json $(WPU_OUT)/
+
+# The RISC-V comparison (docs/benchmarks.md): the WPU against a microcontroller-class RISC-V core.
+# Ibex at a pinned commit, simulated with Verilator through FuseSoC (its own venv);
+# xPack GCC for rv32imc (checksum from the release); the WPU's cycles come from
+# board-bench's results. tools/riscv/report.py prints the tables.
+IBEX_COMMIT := 71e3fedfa3b7d244e871606832eeddeb0f243551
+RV_GCC_VER  := 15.2.0-1
+RV_GCC_TAR  := xpack-riscv-none-elf-gcc-$(RV_GCC_VER)-linux-x64.tar.gz
+RV_GCC_SHA  := aaaa8060c914851a3e5ee1ba82cc3d6f80972f90638a05c6e823a37557a33758
+RV_GCC      := $(TP)/riscv-gcc-dl/xpack-riscv-none-elf-gcc-$(RV_GCC_VER)/bin/riscv-none-elf-gcc
+$(TP)/ibex:
+	git clone -q https://github.com/lowRISC/ibex $@ && git -C $@ checkout -q $(IBEX_COMMIT)
+$(TP)/ibex-venv/bin/fusesoc:
+	python3 -m venv $(TP)/ibex-venv && $(TP)/ibex-venv/bin/pip install -q fusesoc==2.4.3 pyyaml mako packaging
+$(RV_GCC):
+	mkdir -p $(TP)/riscv-gcc-dl && cd $(TP)/riscv-gcc-dl && \
+	  curl -sSLO https://github.com/xpack-dev-tools/riscv-none-elf-gcc-xpack/releases/download/v$(RV_GCC_VER)/$(RV_GCC_TAR) && \
+	  echo "$(RV_GCC_SHA)  $(RV_GCC_TAR)" | sha256sum -c - && tar xzf $(RV_GCC_TAR)
+riscv-compare: $(TP)/ibex $(TP)/ibex-venv/bin/fusesoc $(RV_GCC) $(TP)/wamr $(TP)/wasm3 $(PROGS)
+	python3 tools/riscv/compare.py
+riscv-area: $(TP)/ibex $(TP)/ibex-venv/bin/fusesoc
+	python3 tools/riscv/area.py
 
 clean:
 	rm -rf build
