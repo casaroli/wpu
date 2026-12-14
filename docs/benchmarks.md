@@ -244,3 +244,34 @@ the same as before. Vivado (`JOBS=1`, alone) left 1.4 GB of the host's 15 GB fre
 
 A switch costs about 4.6 cycles (the next context's fetch and decode start from
 scratch). At 256 a context waits at most ~22 µs for its turn with 8 running (D-046).
+
+## D-068: tables, function references, tail calls (2026-12-14, BUILD 06a1b8c7, 100 MHz)
+
+| | BUILD d68646b0 | BUILD 06a1b8c7 (tail calls in the core) |
+|---|---|---|
+| Timing at 100 MHz (WNS) | +0.468 ns | +0.497 ns |
+| LUTs / registers | 29.0 k / | 28.6 k (40.6 %) / 15.4 k |
+| Block RAM (BRAM36 tiles) | 77.5 of 216 | 77.5 of 216 |
+| Simulation `perf` (cycles per instruction) | 1.266 | 1.266 |
+| `make board-test` | 1,315 contexts, 21.0 M instructions, 0 failures | 1,383 contexts, 22.3 M instructions, 0 failures, 1.55 cycles per instruction |
+| `isum` core time | 560.00 ms | 560.00 ms |
+
+- **New records.** The 68 extra corpus contexts are records that use passive
+  segments, tables and the other features D-068 added.
+- **Tail calls on the board.** `tests/wasi/tailcall.wat` under the native manager
+  (call depth 128) runs a 1,000,000-deep `return_call` recursion and a 300,000-deep
+  `return_call_indirect` one: Wasmtime's output, 13.0 M instructions in 0.364 s.
+- **Host-call cost doubled on the board, not because of this change.** `writes`
+  (2,000 `fd_write`) took 56.7 ms wall (26.6 µs per call, 15.7 µs of it in the
+  manager), against 26.3 ms recorded for BUILD d68646b0.
+- **Same with the older parts.** The manager built from 68646b0 gives the same 56–58
+  ms, and so does the previous bitstream (13 Dec, 15:59) with the current manager.
+- **In-process too.** `--inproc` gives 43 ms (20 µs per call, 8.8 µs in the
+  manager).
+- **Where the time goes.** In both modes about 11 µs per call is outside the
+  manager (1.7 µs before): between resuming the core and seeing its next stop.
+- **Board state.** The board runs at its maximum 1.2 GHz, is idle, with low
+  interrupt rates. It has been up since 13 Dec, 10:38 UTC, including the fast
+  measurement.
+- **Status:** open. Next step: a power cycle, then measure again.
+
