@@ -34,5 +34,8 @@ file(GLOB WASM3_SRC ${WASM3_ROOT}/source/*.c)
 list(FILTER WASM3_SRC EXCLUDE REGEX "m3_api_(wasi|uvwasi|meta_wasi|tracer)\\.c$")
 add_library(wasm3 STATIC ${WASM3_SRC})
 target_include_directories(wasm3 PRIVATE ${WASM3_ROOT}/source)
-target_compile_definitions(wasm3 PRIVATE d_m3HasWASI=0)
+# Wasm3 bounds the native stack Wasm calls may use at the stack pointer minus
+# d_m3MaxNativeStack (8 MiB by default: below address 0 here, so every call trapped).
+# 48 KiB of the firmware's 64 KiB stack (link.ld); everything else as on the board.
+target_compile_definitions(wasm3 PRIVATE d_m3HasWASI=0 d_m3MaxNativeStack=49152)
 target_compile_options(wasm3 PRIVATE -O3)

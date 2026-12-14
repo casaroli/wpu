@@ -160,7 +160,7 @@ def firmware(rt: str, bname: str, prog: str, opt: str, setup: list[str], timed: 
             libs = [lib / "libvmlib.a"]
         else:
             lib = build_libs("classic")
-            flags += ["-DRT_WASM3", f"-I{WASM3 / 'source'}"]
+            flags += ["-DRT_WASM3", "-Dd_m3MaxNativeStack=49152", f"-I{WASM3 / 'source'}"]
             libs = [lib / "libwasm3.a"]
         inputs += libs
     h = d / f"{name}.h"
