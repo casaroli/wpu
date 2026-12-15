@@ -58,7 +58,9 @@ def main() -> None:
     print("|---|---|---|" + "---|" * len(RUNTIMES))
     for b in benches:
         w = wcyc(b)
-        cells = [f"{fmt(cyc(b, 'small', rt))} ({cyc(b, 'small', rt) / w:.2g}×)" for rt, _ in RUNTIMES]
+        # native C is built at -O2 only: against the WPU's -O0 runs it means nothing
+        cells = [("—" if rt == "native" and b.endswith("-O0") else
+                  f"{fmt(cyc(b, 'small', rt))} ({cyc(b, 'small', rt) / w:.2g}×)") for rt, _ in RUNTIMES]
         print(f"| {b} | {fmt(wpu[b]['instructions'])} | {fmt(w)} | " + " | ".join(cells) + " |")
     print()
 
@@ -70,7 +72,8 @@ def main() -> None:
     for cfg in cfgs:
         for opt in ("-O2", "-O0"):
             bs = [b for b in benches if b.endswith(opt) and cfg in rows[b]]
-            cells = [f"{geomean([cyc(b, cfg, rt) / wcyc(b) for b in bs]):.2f}" for rt, _ in RUNTIMES]
+            cells = [("—" if rt == "native" and opt == "-O0" else
+                      f"{geomean([cyc(b, cfg, rt) / wcyc(b) for b in bs]):.2f}") for rt, _ in RUNTIMES]
             print(f"| `{cfg}`, Wasm {opt} | " + " | ".join(cells) + " |")
     print()
 
@@ -83,6 +86,9 @@ def main() -> None:
         bs = [b for b in benches if b.endswith(opt)]
         cells = []
         for rt in ("wamr_classic", "wamr_fast", "wasm3", "native"):
+            if rt == "native" and opt == "-O0":
+                cells.append("—")
+                continue
             cells.append(f"{geomean([a53[b][rt]['compute_us'] * board['a53_mhz'] / wcyc(b) for b in bs]):.2f}")
         print(f"| {opt} | " + " | ".join(cells) + " |")
     print()
