@@ -38,6 +38,13 @@ First connected 2026-12-11.
 - **If the board hangs** (for example after reading an unmapped PL address such as
   0xA0000000 with no bitstream loaded), recover over JTAG with xsdb:
   `connect; targets -set -filter {name =~ "PSU"}; rst -por`
+  Before resetting, gather the evidence the reset wipes: the console (`/dev/ttyUSB1`),
+  and in xsdb, for each `Cortex-A53 #n`, `stop` and `rrd pc`. A healthy core halts at
+  once; "Cannot halt processor core, timeout" on all four means each waits for a
+  memory access that never completes (a stalled bus or DDR path, not a kernel crash),
+  and `rrd pc` then still gives a sampled PC (look it up in `/proc/kallsyms` after the
+  reboot; the kernel is not randomized). The journal is persistent (`journalctl -b -1`),
+  but its last ~30 s before a hang may be missing. Seen once, 15 Dec 2026 (`r2.md` §4).
 
 ### USB gadget troubleshooting (2026-12-11), resolved
 - Host: the Genesys hub (USB 2 side `1-1`, USB 3 side `4-1`) shows only the JTAG
