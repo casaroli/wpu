@@ -89,8 +89,9 @@ class ModelMemory(Memory):
 
 
 class DeviceMemory(Memory):
-    """A hardware context's memory, in 32-bit words through the host port (the
-    context is stopped in its host call, so nothing else writes it)."""
+    """A hardware context's memory through the host port. The context is stopped in
+    its host call, but other threads of the program may run (R2): partial words are
+    written with byte enables, never read back and rewritten."""
 
     def __init__(self, dev):
         self.dev = dev
@@ -112,15 +113,17 @@ class DeviceMemory(Memory):
         self.check(addr, n)
         if n == 0:
             return
-        lo, hi = addr & ~3, (addr + n + 3) & ~3
-        buf = bytearray(hi - lo)
-        if addr != lo:                                     # partial first word
-            buf[0:4] = struct.pack("<I", self.dev.rd(self.dev.MEM + lo))
-        if (addr + n) & 3 and hi - 4 >= lo:                # partial last word
-            buf[-4:] = struct.pack("<I", self.dev.rd(self.dev.MEM + hi - 4))
-        buf[addr - lo:addr - lo + n] = data
-        self.dev.t.write_block(self.dev.MEM + lo,
-                               list(struct.unpack(f"<{len(buf) // 4}I", buf)))
+        a0, a1 = (addr + 3) & ~3, (addr + n) & ~3        # the whole words
+        if a0 < a1:
+            mid = bytes(data[a0 - addr:a1 - addr])
+            self.dev.t.write_block(self.dev.MEM + a0,
+                                   list(struct.unpack(f"<{len(mid) // 4}I", mid)))
+        if addr < a0 or a1 < addr + n:                     # partial words at the ends
+            head = data[:max(0, min(a0, addr + n) - addr)]
+            if head:
+                self.dev.t.write_bytes(self.dev.MEM + addr, head)
+            if a1 >= a0 and a1 < addr + n:
+                self.dev.t.write_bytes(self.dev.MEM + a1, data[a1 - addr:])
 
 
 # ----------------------------------------------------------------- the functions

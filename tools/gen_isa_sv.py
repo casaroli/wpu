@@ -36,11 +36,14 @@ def generate() -> str:
     for t in isa.Trap:
         L.append(f"  localparam logic [4:0] TRAP_{t.name:<16} = 5'd{int(t)};")
     # Classes the model has and the RTL does not yet execute: their opcodes stay
-    # invalid in hardware (ILLEGAL_OP) until the core implements them (R2 phase 2).
-    not_in_rtl = {isa.Cls.ATOM, isa.Cls.RMW}
+    # invalid in hardware (ILLEGAL_OP) until the core implements them. (ATOM and RMW
+    # were here until R2 phase 2.)
+    not_in_rtl: set = set()
     L += ["",
           "  // 1 if the opcode exists (and the core executes it); is128 = 1 if it uses the",
-          "  // 128-bit form. Not yet in the core: " + ", ".join(c.name for c in sorted(not_in_rtl)),
+          "  // 128-bit form."
+          + (" Not yet in the core: " + ", ".join(c.name for c in sorted(not_in_rtl))
+             if not_in_rtl else ""),
           "  function automatic logic op_valid(input logic [9:0] opc);",
           "    case (opc)"]
     L.append("      " + ",\n      ".join(f"OPC_{o.name}" for o in ops if o.cls not in not_in_rtl)

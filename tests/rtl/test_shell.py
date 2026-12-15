@@ -115,6 +115,9 @@ class AxiSim(Transport):
     def write_strb(self, addr: int, value: int, strb: int) -> None:
         resume(self._write)(addr, value, strb)
 
+    def write_be(self, addr: int, value: int, be: int) -> None:
+        resume(self._write)(addr, value, be)
+
     def wait_stop(self, ctx: int, timeout_s: float) -> bool:
         return resume(self._wait_stop)(ctx, int(min(timeout_s, 5.0) * 100e6))
 
@@ -135,8 +138,8 @@ async def _setup(dut) -> AxiSim:
 
 @cocotb.test()
 async def shell_registers(dut):
-    """Identity, board capacities, partial writes dropped, per-context registers,
-    STATE rules, SIG/STOP, physical pool access."""
+    """Identity, board capacities, partial writes dropped (but byte writes to linear
+    memory, R2), per-context registers, STATE rules, SIG/STOP, physical pool access."""
     from wpu.device import CORE_ID, CTX_REGS, R, REG, S_HALTED, S_READY, VERSION, Wpu
     t = await _setup(dut)
 
@@ -169,8 +172,12 @@ async def shell_registers(dut):
         for a in (0x0800_0000 + 64, top):
             d0.wr(a, 0xDEAD_BEEF)
             assert d0.rd(a) == 0xDEAD_BEEF
-            t.write_strb(a, 0, 0x1)
-            assert d0.rd(a) == 0xDEAD_BEEF
+            t.write_strb(a, 0, 0x1)                         # linear memory: byte 0 only
+            assert d0.rd(a) == 0xDEAD_BE00
+            t.write_strb(a, 0x1122_3344, 0x6)               # bytes 1 and 2
+            assert d0.rd(a) == 0xDE22_3300
+            t.write_bytes(a + 3, b"\x77")
+            assert d0.rd(a) == 0x7722_3300
     await bridge(body)()
 
 

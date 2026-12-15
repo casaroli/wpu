@@ -10,6 +10,7 @@ module wpu_core_tb #(
     input  wire         h_we,
     input  wire  [31:0] h_addr,
     input  wire  [31:0] h_wdata,
+    input  wire  [3:0]  h_be,
     output logic        h_ready,
     output logic [31:0] h_rdata,
     output logic        o_running,

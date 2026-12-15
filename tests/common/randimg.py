@@ -16,9 +16,10 @@ from wpu.image import I32, I64, NULL_PC, DataSegment, Func, FuncType, Global, Im
 
 from .record import Call, Record
 
-# ATOM/RMW (R2) join when the core executes them (R2 phase 2); until then the hardware
-# traps them ILLEGAL_OP while the model runs them
-OPS = sorted((o for o in isa.OPS.values() if o.cls not in (isa.Cls.ATOM, isa.Cls.RMW)),
+# Every opcode but the waits: a wait that blocks needs another thread to wake it (the
+# thread tests cover it; random images run one context alone)
+OPS = sorted((o for o in isa.OPS.values()
+              if o.name not in ("MEMORY_ATOMIC_WAIT32", "MEMORY_ATOMIC_WAIT64")),
              key=lambda o: o.code)
 
 
@@ -72,6 +73,10 @@ def generate(seed: int) -> tuple[Image, Record]:
             return 1, 1
         if c == isa.Cls.STORE:
             return 2, 0
+        if c == isa.Cls.RMW:
+            return 2, 1
+        if c == isa.Cls.ATOM:                     # load, store, cmpxchg, -, notify, fence
+            return ((1, 1), (2, 0), (3, 1), (3, 1), (2, 1), (0, 0))[o.op >> 3]
         return {"LOCAL_GET": (0, 1), "LOCAL_SET": (1, 0), "LOCAL_TEE": (1, 1),
                 "GLOBAL_GET": (0, 1), "GLOBAL_SET": (1, 0), "I32_CONST": (0, 1),
                 "I64_CONST": (0, 1), "DROP": (1, 0), "SELECT": (3, 1),

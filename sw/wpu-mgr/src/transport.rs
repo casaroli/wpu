@@ -23,6 +23,12 @@ pub trait Transport: Send + Sync {
             self.write(addr + 4 * i as u32, *w);
         }
     }
+    /// The low words of n 64-bit slots from addr (32-bit host-call arguments).
+    fn read_low(&self, addr: u32, out: &mut [u32]) {
+        for (i, w) in out.iter_mut().enumerate() {
+            *w = self.read(addr + 8 * i as u32);
+        }
+    }
     /// (physical base, bytes) of the DDR the WPU may use for linear memory.
     fn ddr_window(&self) -> (u64, u64);
     /// Copy bytes of the DDR window (offset in the window) without going through the
@@ -462,6 +468,13 @@ impl Transport for Sim {
         self.req(b"B", &a, &mut b);
         for (i, w) in out.iter_mut().enumerate() {
             *w = u32::from_le_bytes(b[4 * i..4 * i + 4].try_into().unwrap());
+        }
+    }
+    fn read_low(&self, addr: u32, out: &mut [u32]) {
+        let mut w = vec![0u32; 2 * out.len()];       // one request beats n round trips
+        self.read_block(addr, &mut w);
+        for (i, o) in out.iter_mut().enumerate() {
+            *o = w[2 * i];
         }
     }
     fn write_block(&self, addr: u32, words: &[u32]) {

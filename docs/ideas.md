@@ -151,7 +151,7 @@ strong. What differs: no compiler in the trusted path (runtimes that share a
 process depend on their JIT being correct, e.g. CVE-2023-26489), one-cycle contexts,
 no speculation, determinism, no CPU used for computing. It led to a new open
 question: R2 threads can build a fine-grained timer, so timing side channels through
-the shared caches matter ([r2.md §5](r2.md)).
+the shared caches matter ([r2.md §6](r2.md)).
 
 ## Clock on bigger FPGAs and on an ASIC (14 Dec 2026)
 

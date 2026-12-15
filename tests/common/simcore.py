@@ -33,7 +33,7 @@ class PortSim(Transport):
     def ddr_window(self, win: int) -> tuple[int, int]:
         return 0, win                         # tests/rtl/wpu_ddr_sim.sv at address 0
 
-    async def _xfer(self, we: bool, addr: int, data: int = 0) -> int:
+    async def _xfer(self, we: bool, addr: int, data: int = 0, be: int = 0xF) -> int:
         d = self.dut
         async with self.lock:
             await FallingEdge(self.clk)
@@ -41,6 +41,7 @@ class PortSim(Transport):
             d.h_we.value = int(we)
             d.h_addr.value = addr
             d.h_wdata.value = data & M32
+            d.h_be.value = be
             while True:
                 await FallingEdge(self.clk)
                 if d.h_ready.value:
@@ -66,6 +67,18 @@ class PortSim(Transport):
             await First(self.dut.o_run.value_change, Timer(left, unit="ns"))
         return True
 
+    async def _wait_any(self, mask: int, cycles: int) -> int:
+        end = get_sim_time("ns") + 10 * cycles
+        while True:
+            down = mask & ~int(self.dut.o_run.value)
+            left = end - get_sim_time("ns")
+            if down or left <= 0:
+                return down
+            await First(self.dut.o_run.value_change, Timer(left, unit="ns"))
+
+    async def _now(self) -> float:
+        return get_sim_time("ns") / 1e9
+
     # blocking API (wpu.device.Transport)
     def read(self, addr: int) -> int:
         return resume(self._xfer)(False, addr)
@@ -76,11 +89,21 @@ class PortSim(Transport):
     def read_block(self, addr: int, n: int) -> list[int]:
         return resume(self._read_block)(addr, n)
 
+    def write_be(self, addr: int, value: int, be: int) -> None:
+        resume(self._xfer)(True, addr, value, be)
+
     def write_block(self, addr: int, words) -> None:
         resume(self._write_block)(addr, list(words))
 
     def wait_stop(self, ctx: int, timeout_s: float) -> bool:
         return resume(self._wait_stop)(ctx, int(min(timeout_s, 5.0) * 100e6))
+
+    def wait_any(self, mask: int, timeout_s: float) -> int:
+        return resume(self._wait_any)(mask, max(1, int(min(timeout_s, 5.0) * 100e6)))
+
+    def now(self) -> float:
+        """Simulated seconds: deadlines (timed waits) follow the simulation's clock."""
+        return resume(self._now)()
 
 
 async def reset(dut, port_signals: bool = True) -> None:
@@ -89,6 +112,7 @@ async def reset(dut, port_signals: bool = True) -> None:
         dut.h_we.value = 0
         dut.h_addr.value = 0
         dut.h_wdata.value = 0
+        dut.h_be.value = 0xF
     dut.rst_n.value = 0
     await ClockCycles(dut.clk, 3)
     dut.rst_n.value = 1

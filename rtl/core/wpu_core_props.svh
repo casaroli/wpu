@@ -16,10 +16,16 @@
 //     write to that context, and only while the context is neither RUNNING nor in the
 //     core.
 //  P5 context separation: a context's architectural state and state code change only
-//     by the host (writes, commands) or while that context itself is in the core.
+//     by the host (writes, commands) or while that context itself is in the core; the
+//     one exception is a notify waking a WAITING context (P7), which only makes it
+//     RUNNING. Its wait registers change only while it is in the core.
 //  P6 the fill engine never writes a context while that context is RUNNING or in the
 //     core (it would overwrite what the guest stores), and writes only inside the
 //     linear-memory region of the context it was started for.
+//  P7 wait and notify (R2, D-076, D-078): a WAITING context is never in the core; a
+//     wait's address lies in the waiter's linear-memory region; a notify wakes only a
+//     WAITING context without a timeout whose address is the notify's, which lies in
+//     the notifier's region (so a program wakes only waiters on its own memory).
 
     logic f_past = 1'b0;
     always_ff @(posedge clk) f_past <= 1'b1;
@@ -33,6 +39,11 @@
         inv_win:      assert (win_top <= WIN_MAX);
         inv_code_off: assert (34'(code_off) + 34'(CODE_SZ) <= 34'(WIN_MAX));
         inv_us:   assert (us <= U_SWITCH);              // a valid state encoding
+        // the address a wait or notify computed lies in the active region (U_AA checked)
+        if (loaded && (wt_go || us == U_NTF)) begin
+            inv_n_pa: assert (34'(n_pa) >= 34'(d.mem_base) &&
+                              34'(n_pa) + 34'(4) <= 34'(d.mem_base) + 34'(d.mem_bytes));
+        end
     end
 
     // ---- P1 + P2 -----------------------------------------------------------------
@@ -115,13 +126,39 @@
             end
             if (st_b[c] != $past(st_b[c])) begin
                 p5_state: assert ($past(host_here && h_we) ||
-                                  ($past(loaded) && $past(cur) == CW'(c)));
+                                  ($past(loaded) && $past(cur) == CW'(c)) ||
+                                  ($past(n_wake) && $past(n_oi) == CW'(c) &&
+                                   $past(st_b[c]) == S_WAITING && st_b[c] == S_RUNNING));
+            end
+            if (wt_pa[c] != $past(wt_pa[c]) || wt_tm[c] != $past(wt_tm[c])) begin
+                p5_wait: assert ($past(loaded) && $past(cur) == CW'(c));
+            end
+            // entering WAITING: only from the core, at an address in the waiter's region
+            if (st_b[c] == S_WAITING && $past(st_b[c]) != S_WAITING) begin
+                p7_wait_self:      assert ($past(loaded) && $past(cur) == CW'(c));
+                p7_wait_in_region: assert (34'(wt_pa[c]) >= 34'($past(d.mem_base)) &&
+                                           34'(wt_pa[c]) + 34'(4) <=
+                                           34'($past(d.mem_base)) + 34'($past(d.mem_bytes)));
             end
             // a context running in the core is never written by the host
             if ($past(loaded) && $past(cur) == CW'(c) && $past(us) != U_SWITCH &&
                 abank[c] != $past(abank[c])) begin
                 p5_no_host_write_while_in_core: assert (0);
             end
+        end
+    end
+
+    // ---- P7 ------------------------------------------------------------------------
+    always_comb if (rst_n) begin
+        if (loaded && us != U_SWITCH) begin
+            p7_not_scheduled: assert (st_b[cur] != S_WAITING);
+        end
+        if (n_wake) begin
+            p7_wake_waiting:   assert (st_b[n_oi] == S_WAITING && n_oi != cur);
+            p7_wake_untimed:   assert (!wt_tm[n_oi]);
+            p7_wake_match:     assert (wt_pa[n_oi] == n_pa);
+            p7_wake_in_region: assert (34'(wt_pa[n_oi]) >= 34'(d.mem_base) &&
+                                       34'(wt_pa[n_oi]) < 34'(d.mem_base) + 34'(d.mem_bytes));
         end
     end
 
@@ -150,4 +187,6 @@
                          st_b[cur] == S_RUNNING);                   // preemption by quantum
         c_two:    cover (st_b[0] == S_RUNNING && st_b[1] == S_RUNNING && loaded);
         c_fill:   cover (f_len != 0 && loaded);                      // a fill beside a guest
+        c_wait:   cover (st_b[0] == S_WAITING && !wt_tm[0]);         // a wait that blocks
+        c_wake:   cover (n_wake);                                    // a notify that wakes
     end

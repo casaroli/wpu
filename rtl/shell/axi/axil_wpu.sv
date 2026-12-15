@@ -5,9 +5,11 @@
 // 0x0000000 (registers), 0x1000000 (code pool) ... 0x8000000 (linear memory, in DDR); see
 // rtl/core/wpu_core.sv and docs/core.md.
 //
-// 32-bit accesses only: a write whose WSTRB is not 4'hF is acknowledged and dropped
-// (the core has no byte enables on its host port). Never SLVERR: a bus error on the
-// PS side can be fatal. One transaction at a time; a pending write goes first.
+// 32-bit accesses, except that writes to linear memory (0x8000000 up) pass WSTRB on
+// as the core's byte enables (R2: the manager writes bytes without rewriting the rest
+// of the word, which another thread may store); elsewhere a write whose WSTRB is not
+// 4'hF is acknowledged and dropped. Never SLVERR: a bus error on the PS side can be
+// fatal. One transaction at a time; a pending write goes first.
 // While the fill engine runs, pool accesses wait for it (a few hundred microseconds at most).
 
 `default_nettype none
@@ -72,11 +74,12 @@ module axil_wpu #(
     // ---------------------------------------------------------------- core
     logic        h_valid, h_we, h_ready;
     logic [31:0] h_addr, h_wdata, h_rdata;
+    logic [3:0]  h_be;
 
     wpu_core #(.NCTX(NCTX), .CODE_AW(CODE_AW), .STACK_AW(STACK_AW), .CSTACK_AW(CSTACK_AW),
                .GLOBALS_AW(GLOBALS_AW), .TABLE_AW(TABLE_AW), .MEM_AW(MEM_AW),
                .BUILD_ID(BUILD_ID)) u_core (
-        .clk, .rst_n, .h_valid, .h_we, .h_addr, .h_wdata, .h_ready, .h_rdata, .o_running, .o_run, .o_irq,
+        .clk, .rst_n, .h_valid, .h_we, .h_addr, .h_wdata, .h_be, .h_ready, .h_rdata, .o_running, .o_run, .o_irq,
         .m_axi_araddr, .m_axi_arvalid, .m_axi_arready, .m_axi_rdata, .m_axi_rresp, .m_axi_rlast,
         .m_axi_rvalid, .m_axi_rready, .m_axi_awaddr, .m_axi_awvalid, .m_axi_awready,
         .m_axi_wdata, .m_axi_wstrb, .m_axi_wvalid, .m_axi_wready, .m_axi_bresp, .m_axi_bvalid,
@@ -99,7 +102,7 @@ module axil_wpu #(
         if (!rst_n) begin
             aw_have <= 0; w_have <= 0; ar_have <= 0;
             busy <= 0; busy_we <= 0;
-            h_valid <= 0; h_we <= 0; h_addr <= '0; h_wdata <= '0;
+            h_valid <= 0; h_we <= 0; h_addr <= '0; h_wdata <= '0; h_be <= 4'hF;
             s_axil_bvalid <= 0; s_axil_rvalid <= 0; s_axil_rdata <= '0;
         end else begin
             if (s_axil_awvalid && s_axil_awready) begin aw_have <= 1; aw_addr <= s_axil_awaddr; end
@@ -125,10 +128,10 @@ module axil_wpu #(
                     end
                 end
             end else if (aw_have && w_have && !s_axil_bvalid) begin
-                if (w_strb == 4'hF) begin
+                if (w_strb == 4'hF || aw_addr[27]) begin
                     busy <= 1; busy_we <= 1;
                     h_valid <= 1; h_we <= 1;
-                    h_addr  <= 32'(aw_addr); h_wdata <= w_data;
+                    h_addr  <= 32'(aw_addr); h_wdata <= w_data; h_be <= w_strb;
                 end else begin                    // partial write: acknowledge, drop
                     s_axil_bvalid <= 1;
                     aw_have <= 0; w_have <= 0;

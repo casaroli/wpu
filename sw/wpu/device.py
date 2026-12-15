@@ -47,7 +47,7 @@ G = dict(ID=0x000, VERSION=0x004, NCTX=0x008, BUILD=0x00C, CODE_MAX=0x010, STACK
          FENCE=0x040, SWITCHES=0x044, FILL_BUSY=0x048, NDBG=0x04C, DDR_BASE=0x050,
          DDR_SIZE=0x054, MCACHE=0x058, MEM_WIN=0x05C,
          ICACHE=0x060, IC_FILLS=0x064, IRQ_EN=0x068, IRQ_PEND=0x06C, CODE_OFF=0x070,
-         PORT_BASE=0x074)
+         PORT_BASE=0x074, SWAIT=0x078)
 BP, WP = 0x100, 0x180           # + 16*i: breakpoint / watchpoint registers
 # per-context registers: 0x1000 + 0x100*c + offset
 CTX_REGS = 0x1000
@@ -58,15 +58,18 @@ R = dict(CTX=0x00, STATE=0x08, TRAP=0x0C, TRAP_PC=0x10, CMD=0x14, CTRL=0x18, ENT
          HC_IDX=0x6C, HC_NARGS=0x70, HC_NRES=0x74, CYC_LO=0x90, CYC_HI=0x94,
          FILL_ADDR=0x98, FILL_LEN=0x9C, SIG_LO=0xA0, SIG_HI=0xA4, STOP_LO=0xA8,
          STOP_HI=0xAC, CODE_BASE=0xC0, STACK_BASE=0xC4, CSTACK_BASE=0xC8,
-         GLOBALS_BASE=0xCC, TABLE_BASE=0xD0, MEM_BASE=0xD4, DEBUG=0xD8, DBG=0xDC, GEN=0xE0)
-CMD_INVOKE, CMD_RESUME, CMD_HALT, CMD_FILL = 1, 2, 3, 4
-S_READY, S_RUNNING, S_DONE, S_TRAPPED, S_HOSTCALL, S_HALTED, S_PREEMPTED = range(7)
-STATE_NAMES = ("READY", "RUNNING", "DONE", "TRAPPED", "HOSTCALL", "HALTED", "PREEMPTED")
+         GLOBALS_BASE=0xCC, TABLE_BASE=0xD0, MEM_BASE=0xD4, DEBUG=0xD8, DBG=0xDC, GEN=0xE0,
+         WAIT_PA=0xB0, WAIT_INFO=0xB4, HC=0xB8)
+CMD_INVOKE, CMD_RESUME, CMD_HALT, CMD_FILL, CMD_WAKE = 1, 2, 3, 4, 5
+S_READY, S_RUNNING, S_DONE, S_TRAPPED, S_HOSTCALL, S_HALTED, S_PREEMPTED, S_WAITING = range(8)
+STATE_NAMES = ("READY", "RUNNING", "DONE", "TRAPPED", "HOSTCALL", "HALTED", "PREEMPTED",
+               "WAITING")
+HC_IMPORT, HC_GROW, HC_NOTIFY = 0, 1, 2          # HC_KIND (R2: the rest of a notify)
 CTRL_STEP, CTRL_FUEL, CTRL_STOP, CTRL_YIELD = 1, 2, 4, 8
 DBG_NAMES = {1: "BRK", 2: "STEP", 3: "STOP", 4: "HALT", 5: "BREAKPOINT", 6: "WATCHPOINT",
              7: "ENTRY"}
 CORE_ID = 0x57505531
-VERSION = 8
+VERSION = 9
 IC_SPREAD = 64 << 10      # carve(): spread code bases over an instruction cache this size
 
 CAPS = ("CODE_MAX", "STACK_MAX", "CSTACK_MAX", "GLOBALS_MAX", "TABLE_MAX", "MEM_MAX")
@@ -124,20 +127,60 @@ class Transport:
         for i, w in enumerate(words):
             self.write(addr + 4 * i, w)
 
+    def write_bytes(self, addr: int, data: bytes) -> None:
+        """Write bytes into the host port's linear-memory region (from 0x800_0000):
+        whole words as words, the rest with byte enables, so no other byte of a word
+        is rewritten (another thread may store it, R2)."""
+        n, i = len(data), 0
+        while i < n:
+            a = addr + i
+            k = min(4 - (a & 3), n - i)              # bytes of this word
+            if k == 4:
+                self.write(a, int.from_bytes(data[i:i + 4], "little"))
+            else:
+                sh = a & 3
+                v = int.from_bytes(data[i:i + k], "little") << 8 * sh
+                self.write_be(a & ~3, v, ((1 << k) - 1) << sh)
+            i += k
+
+    def write_be(self, addr: int, value: int, be: int) -> None:
+        """One word write with byte enables (linear memory only)."""
+        raise NotImplementedError
+
     def ddr_window(self, win: int) -> tuple[int, int]:
         """(physical base, bytes) of DDR the WPU may use for linear memory, at most
         `win` bytes (the core's window). There is no default: physical address 0 is
         the Linux kernel on the board."""
         raise NotImplementedError("this transport has no DDR window for linear memory")
 
+    def live(self, ctx: int) -> bool:
+        """The core's o_run bit: RUNNING, or WAITING for a notify the core delivers
+        (a wait without a timeout). A context that is not live waits for the host."""
+        base = REG | CTX_REGS | ctx << 8
+        st = self.read(base | R["STATE"])
+        return st == S_RUNNING or (st == S_WAITING and not self.read(base | R["WAIT_INFO"]) & 1)
+
     def wait_stop(self, ctx: int, timeout_s: float) -> bool:
-        """Wait until context `ctx` is not RUNNING; False on timeout."""
+        """Wait until context `ctx` is not live (see `live`); False on timeout."""
         end = time.monotonic() + timeout_s
-        a = REG | CTX_REGS | ctx << 8 | R["STATE"]
-        while self.read(a) == S_RUNNING:
+        while self.live(ctx):
             if time.monotonic() > end:
                 return False
         return True
+
+    def wait_any(self, mask: int, timeout_s: float) -> int:
+        """Wait until a context in `mask` is not live; returns those that are not
+        (0 on timeout). Level, not edge: a context the host has not served stays in."""
+        end = time.monotonic() + timeout_s
+        while True:
+            down = sum(1 << c for c in range(mask.bit_length())
+                       if mask >> c & 1 and not self.live(c))
+            if down or time.monotonic() > end:
+                return down
+
+    def now(self) -> float:
+        """Seconds, for the manager's deadlines (a simulation gives its own time)."""
+        return time.monotonic()
 
 
 class MMIOTransport(Transport):
@@ -168,6 +211,13 @@ class MMIOTransport(Transport):
         a, b = self.a, addr >> 2
         for i, w in enumerate(words):
             a[b + i] = w
+
+    def write_be(self, addr: int, value: int, be: int) -> None:
+        # byte stores: the shell passes their WSTRB on for linear memory
+        b8 = self.a.view("uint8")
+        for k in range(4):
+            if be >> k & 1:
+                b8[addr + k] = value >> 8 * k & 0xFF
 
 
 def pynq_transport(phys_addr: int, addr_range: int, mem_bytes: int = 64 << 20):
@@ -400,6 +450,9 @@ class Device:
         self.rbase = REG | CTX_REGS | index << 8
         self.allocated = False
         self.code_key: bytes | None = None
+        # [contexts using this context's linear memory]: one list object for a program
+        # and its threads, which share the region (R2, D-077)
+        self.mem_users: list[int] = [0]
         self.bases: dict[str, int] = {}
         self.caps = {k: 0 for k in CAPS}
         self.CODE, self.STACK, self.CSTACK = CODE, STACK, CSTACK
@@ -413,22 +466,32 @@ class Device:
         self.replay_log: dict[int, HostEvent] | None = None   # answers when re-executing
 
     # ------------------------------------------------------------ regions
-    def allocate(self, sizes: dict, code_key: bytes | None = None) -> None:
+    def allocate(self, sizes: dict, code_key: bytes | None = None,
+                 mem_of: Device | None = None) -> None:
         """Give this context a region of each pool (sizes keyed like CAPS). With
         `code_key` (a hash of the image's code) contexts running the same code share
         one code region: the core never writes code, and each context's descriptor
-        still bounds its own fetches."""
+        still bounds its own fetches. With `mem_of` (a thread, R2) the context uses
+        that context's linear-memory region."""
         self.release()
         got = {}
         shared = self.wpu.shared_code.get(code_key) if code_key is not None else None
+        if mem_of is not None:
+            sizes = {**sizes, "MEM_MAX": mem_of.caps["MEM_MAX"]}
+
+        def borrowed(k):
+            return (k == "CODE_MAX" and shared is not None) or (k == "MEM_MAX" and mem_of)
         for k in CAPS:
             if k == "CODE_MAX" and shared is not None:
                 got[k] = shared[0]
                 continue
+            if k == "MEM_MAX" and mem_of is not None:
+                got[k] = mem_of.bases[k]
+                continue
             b = self.wpu.pools[k].alloc(sizes.get(k, 0))
             if b is None:
                 for kk, bb in got.items():
-                    if not (kk == "CODE_MAX" and shared is not None):
+                    if not borrowed(kk):
                         self.wpu.pools[kk].free(bb)
                 raise MemoryError(f"context {self.index}: no room for {sizes[k]} in {k}")
             got[k] = b
@@ -436,6 +499,8 @@ class Device:
             if shared is None:
                 shared = self.wpu.shared_code[code_key] = [got["CODE_MAX"], 0, False]
             shared[1] += 1
+        self.mem_users = mem_of.mem_users if mem_of is not None else [0]
+        self.mem_users[0] += 1
         self.code_key = code_key
         self.bases, self.caps, self.allocated = got, {k: sizes.get(k, 0) for k in CAPS}, True
         if self.state == S_RUNNING:
@@ -448,17 +513,24 @@ class Device:
                            TABLE: "TABLE", MEM: "MEM"}[addr], addr + unit * got[k])
 
     def release(self) -> None:
-        """Clear the context and return its regions (memory zeroed first)."""
+        """Clear the context and return its regions (memory zeroed first, unless
+        another context, a thread of the same program, still uses it)."""
         if not self.allocated:
             return
         if self.state == S_RUNNING:
             self.set("CMD", CMD_HALT)
             self.t.wait_stop(self.index, 1.0)
         self.set("STATE", S_READY)
-        self.set("MEM", self.caps["MEM_MAX"])
-        self.fill_zero(0, self.caps["MEM_MAX"])
+        self.mem_users[0] -= 1
+        last = self.mem_users[0] == 0
+        self.mem_users = [0]
+        if last:
+            self.set("MEM", self.caps["MEM_MAX"])
+            self.fill_zero(0, self.caps["MEM_MAX"])
         for k, (_, _, breg, _) in POOLS.items():
             self.set(breg, self.bases[k])       # limits back to 0
+            if k == "MEM_MAX" and not last:
+                continue
             if k == "CODE_MAX" and self.code_key is not None:
                 sh = self.wpu.shared_code[self.code_key]
                 sh[1] -= 1
@@ -537,8 +609,11 @@ class Device:
         return lo | self.reg("CYC_HI") << 32       # may tear across a carry; good enough
 
     # ------------------------------------------------------------ loading
-    def load(self, ctx: Context, import_cap: int, imports: dict, debug: bool = True) -> None:
-        """Load an instantiated model context's state (the manager's job)."""
+    def load(self, ctx: Context, import_cap: int, imports: dict, debug: bool = True,
+             mem_bytes: int | None = None) -> None:
+        """Load an instantiated model context's state (the manager's job). With
+        `mem_bytes` the linear memory is shared and already set up (a thread, R2):
+        the context gets that size and the memory is left as it is."""
         img = ctx.image
         code = bytes(img.code) + b"\0" * (-len(img.code) % 4)
         need = {"CODE_MAX": len(code), "STACK_MAX": ctx.stack_slots,
@@ -564,14 +639,17 @@ class Device:
         self.set("N_GLOBALS", len(ctx.globals))
         self.wr64_block(self.TABLE, [(pc & M32) | (tid & 0xFFFF) << 32 for pc, tid in ctx.table])
         self.set("TABLE_LEN", len(ctx.table))
-        n = len(ctx.mem)
-        self.set("MEM", n)
-        self.fill_zero(0, n)                  # the region may hold an earlier tenant's data
-        mem = bytes(ctx.mem)
-        for i in range(0, n, 4):
-            w = int.from_bytes(mem[i:i + 4], "little")
-            if w:
-                self.wr(self.MEM + i, w)
+        if mem_bytes is not None:
+            self.set("MEM", mem_bytes)
+        else:
+            n = len(ctx.mem)
+            self.set("MEM", n)
+            self.fill_zero(0, n)              # the region may hold an earlier tenant's data
+            mem = bytes(ctx.mem)
+            for i in range(0, n, 4):
+                w = int.from_bytes(mem[i:i + 4], "little")
+                if w:
+                    self.wr(self.MEM + i, w)
         self.mem_max_pages = min(ctx.mem_max_pages, self.caps["MEM_MAX"] // PAGE)
         self.set("STACK_LIM", ctx.stack_slots)
         self.set("CSTACK_LIM", ctx.call_depth)
@@ -666,10 +744,11 @@ class Device:
 
     def _hostcall(self) -> bool:
         """Serve the host call. False: the manager answered it with a trap."""
-        sp = self.reg("SP")
+        hc = self.reg("HC")              # SP, counts, index and kind in one read (R2)
+        sp = hc >> 16 if hc >> 16 != 0xFFFF else self.reg("SP")
         ret = self.retired
         logged = self.replay_log.get(ret) if self.replay_log is not None else None
-        if self.reg("HC_KIND") == 1:                             # memory.grow
+        if hc & 3 == HC_GROW:                                    # memory.grow
             delta = self.rd(self.STACK + 8 * sp)
             mem = self.reg("MEM")
             pages = mem // PAGE
@@ -687,8 +766,9 @@ class Device:
                 raise Mismatch(f"re-execution: memory.grow({delta}) = {r} at {ret}, "
                                f"the log has {logged}")
             return True
-        idx = self.reg("HC_IDX")
-        nargs, nres = self.reg("HC_NARGS"), self.reg("HC_NRES")
+        idx, nres, nargs = hc >> 2 & 63, hc >> 8 & 15, hc >> 12 & 15
+        if nargs == 15:
+            nargs = self.reg("HC_NARGS")
         args = tuple(self.rd64_block(self.STACK + 8 * sp, nargs))
         if idx == BULK_IMPORT and idx in self.imports:
             # deterministic, from the image: executed again on replay, never logged
@@ -1035,7 +1115,7 @@ class Program:
     def __init__(self, wpu: Wpu, module, imports: dict | None = None,
                  stack_slots: int = 2048, call_depth: int = 128, max_pages: int = 1,
                  ctx: int | None = None, debug: bool = True, name: str = "",
-                 share_code: bool = True):
+                 share_code: bool = True, mem_of: Program | None = None):
         if isinstance(module, (bytes, bytearray)):
             from .convert import convert
             module = convert(bytes(module))
@@ -1049,12 +1129,16 @@ class Program:
         dev.allocate({"CODE_MAX": -(-len(img.code) // 4) * 4, "STACK_MAX": stack_slots,
                       "CSTACK_MAX": call_depth, "GLOBALS_MAX": len(img.globals),
                       "TABLE_MAX": table, "MEM_MAX": pages * PAGE},
-                     code_key=hashlib.sha256(bytes(img.code)).digest() if share_code else None)
+                     code_key=hashlib.sha256(bytes(img.code)).digest() if share_code else None,
+                     mem_of=mem_of.dev if mem_of is not None else None)
         mctx = Context(dataclasses.replace(img, start=None), imports=self.host,
                        stack_slots=stack_slots, call_depth=call_depth, max_pages=pages,
                        max_table=table)
         self.dev, self.wpu, self.image = dev, wpu, img
-        dev.load(mctx, mctx.import_cap, self.host, debug=debug)
+        self.limits = dict(stack_slots=stack_slots, call_depth=call_depth, max_pages=pages,
+                           max_table=table)
+        dev.load(mctx, mctx.import_cap, self.host, debug=debug,
+                 mem_bytes=mem_of.dev.reg("MEM") if mem_of is not None else None)
         if img.start is not None:
             self.call_index(img.start, [])
 

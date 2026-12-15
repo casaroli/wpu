@@ -34,18 +34,19 @@ def _u32s(th: Threads, addr: int, n: int) -> list[int]:
             for i in range(n)]
 
 
-# Three threads wait on address 0; main wakes them one notify at a time.
-# Memory: [0] the futex word, [4] threads that arrived, [8] wake counter, [12] done,
-# [16..] each thread's wait result, [32..] the order it was woken in.
+# Three threads wait on address 0, in the reverse of the order they were spawned in
+# (so the order of waiting is not the order of their contexts); main wakes them one
+# notify at a time. Memory: [0] the futex word, [4] threads that arrived, [8] wake
+# counter, [12] done, [16..] each thread's wait result, [32..] the order it was woken.
 WAKE = """
 (module
   (import "wasi" "thread-spawn" (func $spawn (param i32) (result i32)))
   (memory (export "memory") 1 1 shared)
   (func (export "wasi_thread_start") (param $tid i32) (param $i i32)
     (local $r i32)
-    ;; arrive, in order: thread i waits until i threads have arrived
+    ;; arrive, in reverse order: thread i waits until 2 - i threads have arrived
     (block $go (loop $l
-      (br_if $go (i32.eq (i32.atomic.load (i32.const 4)) (local.get $i)))
+      (br_if $go (i32.eq (i32.atomic.load (i32.const 4)) (i32.sub (i32.const 2) (local.get $i))))
       (br $l)))
     (drop (i32.atomic.rmw.add (i32.const 4) (i32.const 1)))
     (local.set $r (memory.atomic.wait32 (i32.const 0) (i32.const 0) (i64.const -1)))
@@ -75,7 +76,7 @@ def test_wait_notify_wakes_oldest_first():
     th = _threads(WAKE, quantum=16)
     assert th.run() == 0
     assert _u32s(th, 16, 3) == [0, 0, 0]          # every wait returned "ok"
-    assert _u32s(th, 32, 3) == [0, 1, 2]          # woken in the order they waited
+    assert _u32s(th, 32, 3) == [2, 1, 0]          # woken in the order they waited
     assert th.waits == 3 and th.woken == 3
 
 
@@ -123,6 +124,85 @@ def test_unaligned_atomic_traps_before_bounds():
     with pytest.raises(TrapError) as e:
         th.run()
     assert e.value.code == Trap.UNALIGNED_ATOMIC
+
+
+# Two threads wait on address 0, thread 0 with a long timeout and thread 1 without one;
+# main notifies until both are woken. On the WPU the core wakes thread 1 and leaves
+# thread 0 to the manager (HC_NOTIFY). Memory: [4] arrived, [8] total woken, [12] done,
+# [16..] each thread's wait result.
+TIMED_NOTIFY = """
+(module
+  (import "wasi" "thread-spawn" (func $spawn (param i32) (result i32)))
+  (memory (export "memory") 1 1 shared)
+  (func (export "wasi_thread_start") (param $tid i32) (param $i i32)
+    (block $go (loop $l
+      (br_if $go (i32.eq (i32.atomic.load (i32.const 4)) (local.get $i)))
+      (br $l)))
+    (drop (i32.atomic.rmw.add (i32.const 4) (i32.const 1)))
+    (i32.store (i32.add (i32.const 16) (i32.shl (local.get $i) (i32.const 2)))
+      (memory.atomic.wait32 (i32.const 0) (i32.const 0)
+        (select (i64.const 1000000000000) (i64.const -1) (i32.eqz (local.get $i)))))
+    (drop (i32.atomic.rmw.add (i32.const 12) (i32.const 1))))
+  (func (export "_start")
+    (local $woken i32)
+    (drop (call $spawn (i32.const 0)))
+    (drop (call $spawn (i32.const 1)))
+    (block $a (loop $l
+      (br_if $a (i32.eq (i32.atomic.load (i32.const 4)) (i32.const 2)))
+      (br $l)))
+    (block $done (loop $l
+      (local.set $woken (i32.add (local.get $woken)
+                                 (memory.atomic.notify (i32.const 0) (i32.const 2))))
+      (br_if $done (i32.ge_u (local.get $woken) (i32.const 2)))
+      (br $l)))
+    (i32.store (i32.const 8) (local.get $woken))
+    (block $all (loop $l
+      (br_if $all (i32.eq (i32.atomic.load (i32.const 12)) (i32.const 2)))
+      (br $l))))
+)
+"""
+
+
+def test_notify_wakes_timed_and_untimed_waiters():
+    th = _threads(TIMED_NOTIFY, quantum=16)
+    assert th.run() == 0
+    assert _u32s(th, 8, 1) == [2] and _u32s(th, 16, 2) == [0, 0]
+    assert th.timeouts == 0
+
+
+# Two threads spin (memory.size, an atomic add) while main grows the memory; then
+# each stores into the new page. Memory: [0] spins, [4] threads done, [65536..] theirs.
+GROW = """
+(module
+  (import "wasi" "thread-spawn" (func $spawn (param i32) (result i32)))
+  (memory (export "memory") 1 4 shared)
+  (func (export "wasi_thread_start") (param $tid i32) (param $i i32)
+    (block $go (loop $l
+      (br_if $go (i32.ge_u (memory.size) (i32.const 2)))
+      (drop (i32.atomic.rmw.add (i32.const 0) (i32.const 1)))
+      (br $l)))
+    (i32.atomic.store (i32.add (i32.const 65536) (i32.shl (local.get $i) (i32.const 2)))
+                      (i32.add (local.get $i) (i32.const 100)))
+    (drop (i32.atomic.rmw.add (i32.const 4) (i32.const 1))))
+  (func (export "_start")
+    (drop (call $spawn (i32.const 0)))
+    (drop (call $spawn (i32.const 1)))
+    (block $b (loop $l
+      (br_if $b (i32.ge_u (i32.atomic.load (i32.const 0)) (i32.const 50)))
+      (br $l)))
+    (drop (memory.grow (i32.const 1)))
+    (block $d (loop $l
+      (br_if $d (i32.eq (i32.atomic.load (i32.const 4)) (i32.const 2)))
+      (br $l))))
+)
+"""
+
+
+def test_grow_while_threads_run():
+    th = _threads(GROW, max_pages=4, quantum=16)
+    assert th.run() == 0
+    assert len(th.memory) == 2 * PAGE
+    assert _u32s(th, 4, 1) == [2] and _u32s(th, PAGE, 2) == [100, 101]
 
 
 # ---------------------------------------------------------------- real programs
@@ -178,15 +258,18 @@ def test_rust_threads():
     assert th.max_live == 9
 
 
+# The threads live until main has spawned three (the limit counts live threads).
 SPAWN3 = """
 (module
   (import "wasi" "thread-spawn" (func $spawn (param i32) (result i32)))
   (memory (export "memory") 1 1 shared)
-  (func (export "wasi_thread_start") (param i32 i32))
+  (func (export "wasi_thread_start") (param i32 i32)
+    (block $b (loop $l (br_if $b (i32.atomic.load (i32.const 12))) (br $l))))
   (func (export "_start")
     (i32.store (i32.const 0) (call $spawn (i32.const 0)))
     (i32.store (i32.const 4) (call $spawn (i32.const 0)))
-    (i32.store (i32.const 8) (call $spawn (i32.const 0))))
+    (i32.store (i32.const 8) (call $spawn (i32.const 0)))
+    (i32.atomic.store (i32.const 12) (i32.const 1)))
 )
 """
 
@@ -196,3 +279,50 @@ def test_thread_limit():
     th = _threads(SPAWN3, max_threads=3)          # main and two more
     assert th.run() == 0
     assert _u32s(th, 0, 3) == [1, 2, 0xFFFF_FFFF]
+
+
+# ---------------------------------------------------------------- the manager's side
+def test_partial_words_use_byte_enables():
+    """With threads, the manager writes part of a word with byte enables, never by
+    reading the word and writing it back whole (D-079)."""
+    import random
+
+    from wpu.device import MEM, Transport
+    from wpu.wasi import DeviceMemory
+
+    class Fake(Transport):
+        def __init__(self):
+            self.m = bytearray(256)
+            self.partial = 0
+
+        def read(self, a):
+            raise AssertionError("a write must not read memory")
+
+        def write(self, a, v):
+            assert a % 4 == 0
+            self.m[a - MEM:a - MEM + 4] = v.to_bytes(4, "little")
+
+        def write_be(self, a, v, be):
+            assert a % 4 == 0 and 0 < be < 15
+            for k in range(4):
+                if be >> k & 1:
+                    self.m[a - MEM + k] = v >> 8 * k & 255
+            self.partial += 1
+
+    class Dev:
+        def __init__(self, t):
+            self.t, self.MEM = t, MEM
+
+        def reg(self, name):
+            return 256
+
+    rng = random.Random(1)
+    for _ in range(3000):
+        t = Fake()
+        t.m[:] = rng.randbytes(256)
+        want = bytearray(t.m)
+        addr, n = rng.randrange(0, 200), rng.randrange(0, 40)
+        data = rng.randbytes(n)
+        DeviceMemory(Dev(t)).write(addr, data)
+        want[addr:addr + n] = data
+        assert t.m == want and t.partial <= 2, (addr, n)

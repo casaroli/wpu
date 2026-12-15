@@ -42,6 +42,7 @@ pub mod g {
     pub const IRQ_PEND: u32 = 0x06c;
     pub const CODE_OFF: u32 = 0x070;
     pub const PORT_BASE: u32 = 0x074;
+    pub const SWAIT: u32 = 0x078;
 }
 
 pub const CTX_REGS: u32 = 0x1000;
@@ -92,12 +93,16 @@ pub mod r {
     pub const DEBUG: u32 = 0xd8;
     pub const DBG: u32 = 0xdc;
     pub const GEN: u32 = 0xe0;
+    pub const WAIT_PA: u32 = 0xb0;
+    pub const WAIT_INFO: u32 = 0xb4;
+    pub const HC: u32 = 0xb8;
 }
 
 pub const CMD_INVOKE: u32 = 1;
 pub const CMD_RESUME: u32 = 2;
 pub const CMD_HALT: u32 = 3;
 pub const CMD_FILL: u32 = 4;
+pub const CMD_WAKE: u32 = 5;
 pub const S_READY: u32 = 0;
 pub const S_RUNNING: u32 = 1;
 pub const S_DONE: u32 = 2;
@@ -105,12 +110,16 @@ pub const S_TRAPPED: u32 = 3;
 pub const S_HOSTCALL: u32 = 4;
 pub const S_HALTED: u32 = 5;
 pub const S_PREEMPTED: u32 = 6;
+pub const S_WAITING: u32 = 7;
+pub const HC_IMPORT: u32 = 0;
+pub const HC_GROW: u32 = 1;
+pub const HC_NOTIFY: u32 = 2;
 pub const CTRL_STEP: u32 = 1;
 pub const CTRL_FUEL: u32 = 2;
 pub const CTRL_STOP: u32 = 4;
 pub const CTRL_YIELD: u32 = 8;
 pub const CORE_ID: u32 = 0x57505531;
-pub const VERSION: u32 = 8;
+pub const VERSION: u32 = 9;
 
 /// trap codes (sw/wpu/isa.py Trap)
 pub mod trap {

@@ -30,7 +30,7 @@ M = {
  "memory bounds":    (RAND, ("if ({1'b0, e} + 34'(sz) > {1'b0, d.mem_bytes})", "if (1'b0)")),
  "table bounds":     (RAND, ("if (tos[31:0] >= d.table_len) trap(TRAP_INDIRECT_OOB);", "if (1'b0) trap(TRAP_INDIRECT_OOB);")),
  "type check":       (RAND, ("else if ({16'd0, tb_rdata[47:32]} != ib) trap(TRAP_INDIRECT_TYPE);", "")),
- "call depth":       (RAND, ("if (a.csp >= d.cstack_limit) trap(TRAP_CALL_DEPTH);", "if (1'b0) trap(TRAP_CALL_DEPTH);")),
+ "call depth":       (RAND, ("if (!c_tail && a.csp >= d.cstack_limit) trap(TRAP_CALL_DEPTH);", "if (1'b0) trap(TRAP_CALL_DEPTH);")),
  "ENTER landing pad": (RAND, ("if (code_rdata[11:0] != {OPC_ENTER, LEN_64}) trap(TRAP_BAD_CALL_TARGET);", "if (1'b0) trap(TRAP_BAD_CALL_TARGET);")),
  "frame overflow":   (RAND, ("else if ({1'b0, 33'(a.sp)} + {2'b0, code_rdata[63:32]} > 34'(d.stack_limit))", "else if (1'b0)")),
  "branch underflow": (RAND, ("end else if (need_fail(spv, frame_base, 34'(k) + 34'(dr))) begin", "end else if (1'b0) begin")),
@@ -55,8 +55,8 @@ M = {
  "pipeline: fuel":   (RAND, ("!(d.debug_en && bp_at(seq_pc)) && !(fuel_en && a.fuel == 64'd1);", "!(d.debug_en && bp_at(seq_pc));")),
  "pipeline: breakpoint": (("cocotb", "debug_units"), ("!(d.debug_en && bp_at(seq_pc)) && !(fuel_en", "!(fuel_en")),
  "pipeline: one globals port": (("cocotb", "hazards"), ("OPC_GLOBAL_GET: if (n_b >= d.n_globals || x_gw) n_ok = 0;", "OPC_GLOBAL_GET: if (n_b >= d.n_globals) n_ok = 0;")),
- "pipeline: stack read fence": (("formal",), ("wire             stk_a_en  = (sa_req && !sa_we && sa_ok) || (sr_req && sr_ok);",
-                                              "wire             stk_a_en  = (sa_req && !sa_we && sa_ok) || sr_req;"),
+ "pipeline: stack read fence": (("formal",), ("wire             stk_a_en  = ((sa_req && !sa_we && sa_ok) || (sr_req && sr_ok)) && !stall;",
+                                              "wire             stk_a_en  = ((sa_req && !sa_we && sa_ok) || sr_req) && !stall;"),
                                              ("|| (sr_req && !sr_ok) ||", "||"),
                                              ("wire          n_rd   = n_lg || (n_sp >= SW'(2) && n_sp - SW'(2) < d.stack_limit);",
                                               "wire          n_rd   = 1'b1;")),
@@ -68,11 +68,11 @@ M = {
  "fast call: push only on success": (RAND, ("                U_CF1: if (cf1_ok) begin", "                U_CF1: if (1'b1) begin")),
  "load/store pipeline: sp after load": (("cocotb", "hazards"), ("wire [SW-1:0] n_sp = us == U_LW ? a.sp + 1'b1 :", "wire [SW-1:0] n_sp = us == U_LW ? a.sp :")),
  # ---- M4: contexts, descriptors, debug capability
- "fence: memory":    (("formal",), ("wire             mm_a_en   = ma_req && ma_ok;", "wire             mm_a_en   = ma_req;"),
+ "fence: memory":    (("formal",), ("wire             mm_a_en   = ma_req && ma_ok && !i_stall;", "wire             mm_a_en   = ma_req && !i_stall;"),
                                    ("if ({1'b0, e} + 34'(sz) > {1'b0, d.mem_bytes})", "if (1'b0)")),
- "fence: stack":     (("formal",), ("wire             stk_w_en  = sa_req && sa_we && sa_ok;", "wire             stk_w_en  = sa_req && sa_we;")),
- "sanitize at load": (("formal",), ("        y.mem_bytes    = (x.mem_bytes > lim(32'hFFFF_FFFF, MEM_AW, 32'(y.mem_base)))\n"
-                                    "                         ? lim(32'hFFFF_FFFF, MEM_AW, 32'(y.mem_base)) : x.mem_bytes;\n", "")),
+ "fence: stack":     (("formal",), ("wire             stk_w_en  = sa_req && sa_we && sa_ok && !stall;", "wire             stk_w_en  = sa_req && sa_we && !stall;")),
+ "sanitize at load": (("formal",), ("        y.mem_bytes    = (x.mem_bytes > mem_lim(32'hFFFF_FFFF, 32'(y.mem_base)))\n"
+                                    "                         ? mem_lim(32'hFFFF_FFFF, 32'(y.mem_base)) : x.mem_bytes;\n", "")),
  "busy context write": (("formal",), ("wire h_ctx_wr  = h_new && h_we && h_isctx && h_ctx_ok && us != U_SWITCH && !h_ctx_busy;",
                                       "wire h_ctx_wr  = h_new && h_we && h_isctx && h_ctx_ok && us != U_SWITCH;")),
  "invoke waits for fills": (("formal",), ("CMD_INVOKE: if (f_len != 0) h_ready <= 0;\n                                else if (!h_ctx_busy) begin",
@@ -82,6 +82,14 @@ M = {
  "BRK capability":   (("cocotb", "debug_units"), ("OPC_BRK: if (d.debug_en) stop(", "OPC_BRK: if (1'b1) stop(")),
  "breakpoint capability": (("cocotb", "debug_units"), ("                    if (bp_hit && d.debug_en && !skip_bp)\n", "                    if (bp_hit && !skip_bp)\n")),
  "step capability":  (("cocotb", "debug_units"), ("wire step_on = d.ctrl[0] && d.debug_en;", "wire step_on = d.ctrl[0];")),
+ # ---- R2: atomics, wait and notify (D-075, D-076)
+ "atomic alignment": (RAND, ("if ((e[2:0] & 3'(sz - 4'd1)) != 3'd0)\n                        trap(TRAP_UNALIGNED_ATOMIC);\n                    else ", "")),
+ "atomic bounds":    (RAND, ("else if (34'(e) + 34'(sz) > 34'(d.mem_bytes))", "else if (1'b0)")),
+ "notify: address match": (("formal",), ("here = st_b[c] == S_WAITING && wt_pa[c] == n_pa;", "here = st_b[c] == S_WAITING;")),
+ "notify: timed waiters stay": (("formal",), ("n_m[c]  = here && !wt_tm[c];", "n_m[c]  = here;")),
+ "notify: oldest first": (("cocotb", "threads"), ("if (j != c && n_m[j] && w_old[j][c]) older = 1;", "")),
+ "a wait leaves the core": (("formal",), ("                if (CW'(j) != cur) w_old[j][cur] <= 1'b1;\n            end\n            us <= U_SWITCH;",
+                                          "                if (CW'(j) != cur) w_old[j][cur] <= 1'b1;\n            end")),
 }
 
 

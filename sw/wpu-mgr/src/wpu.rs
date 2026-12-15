@@ -274,6 +274,7 @@ pub struct Program {
     edropped: Vec<bool>,
     /// host-call index -> its result types
     rtypes: HashMap<u32, Vec<u8>>,
+    ptypes: HashMap<u32, Vec<u8>>,
     pub host_calls: u64,
     pub host_ns: u64,
     /// host-call stages (WPU_PROFILE): total ns and count per stage, see PROF_STAGES
@@ -340,7 +341,7 @@ impl Program {
         let rbase = REG | CTX_REGS | ctx << 8;
         let mut p = Program { wpu: wpu.clone(), img, ctx, rbase, bases: [0; 6], sizes, code_key: None, own_mem: false,
                               parked: None, since: Instant::now(), swaps: 0,
-                              mem_max_pages: max_pages, generation: 0, granted: 0, dropped: Vec::new(), edropped: Vec::new(), rtypes: HashMap::new(),
+                              mem_max_pages: max_pages, generation: 0, granted: 0, dropped: Vec::new(), edropped: Vec::new(), rtypes: HashMap::new(), ptypes: HashMap::new(),
                               host_calls: 0, host_ns: 0, port_fallbacks: 0,
                               prof: std::env::var_os("WPU_PROFILE").map(|_| Box::new([(0, 0); PROF_N])),
                               t_go: None, t_stop: None, t_res: None, cyc_go: 0 };
@@ -415,6 +416,8 @@ impl Program {
         p.set(r::RET_HI, 0);
         p.rtypes = p.img.imports.iter()
             .map(|im| (im.wasm_index, p.img.types[im.type_id as usize].results.clone())).collect();
+        p.ptypes = p.img.imports.iter()
+            .map(|im| (im.wasm_index, p.img.types[im.type_id as usize].params.clone())).collect();
         Ok(p)
     }
 
@@ -765,6 +768,18 @@ impl Program {
         self.wpu.t.read_block(base, &mut w);
         (0..n).map(|i| w[2 * i] as u64 | (w[2 * i + 1] as u64) << 32).collect()
     }
+    /// A host call's n arguments at `slots`: when every parameter is 32-bit (most
+    /// WASI calls), one read each instead of two.
+    fn read_args(&self, idx: u32, slots: u32, n: usize) -> Vec<u64> {
+        match self.ptypes.get(&idx) {
+            Some(pt) if pt.len() == n && pt.iter().all(|&t| vmask(t) == 0xFFFF_FFFF) => {
+                let mut w = vec![0u32; n];
+                self.wpu.t.read_low(slots, &mut w);
+                w.into_iter().map(u64::from).collect()
+            }
+            _ => self.rd64_block(slots, n),
+        }
+    }
     fn fill_zero(&self, addr: u32, n: u32) {
         if n > 0 {
             self.set(r::FILL_ADDR, addr);
@@ -1017,9 +1032,10 @@ impl Program {
     fn hostcall(&mut self, host: &mut dyn Host) -> Result<Option<Outcome>, String> {
         let t0 = Instant::now();
         self.host_calls += 1;
-        let sp = self.reg(r::SP);
+        let hc = self.reg(r::HC); // SP, counts, index and kind in one read (R2)
+        let sp = if hc >> 16 != 0xFFFF { hc >> 16 } else { self.reg(r::SP) };
         let slots = self.region(P_STACK) + 8 * sp;
-        if self.reg(r::HC_KIND) == 1 {
+        if hc & 3 == HC_GROW {
             // memory.grow: the manager's policy is the program's page limit
             let delta = self.wpu.t.read(slots);
             let mem = self.reg(r::MEM);
@@ -1036,12 +1052,17 @@ impl Program {
             self.host_ns += t0.elapsed().as_nanos() as u64;
             return Ok(None);
         }
-        let idx = self.reg(r::HC_IDX);
-        let (nargs, nres) = (self.reg(r::HC_NARGS) as usize, self.reg(r::HC_NRES) as usize);
-        if idx >= 64 || self.granted >> idx & 1 == 0 {
-            return Err(format!("context {}: host call {idx}, which the manager did not grant", self.ctx));
+        let idx = hc >> 2 & 63;
+        let nres = (hc >> 8 & 15) as usize;
+        let nargs = match hc >> 12 & 15 {
+            15 => self.reg(r::HC_NARGS) as usize,
+            n => n as usize,
+        };
+        if hc & 3 != HC_IMPORT || self.granted >> idx & 1 == 0 {
+            return Err(format!("context {}: host call {idx} (kind {}), which the manager did not grant",
+                               self.ctx, hc & 3));
         }
-        let args = self.rd64_block(slots, nargs);
+        let args = self.read_args(idx, slots, nargs);
         if let Some(t) = self.t_stop.take() {
             self.prof_add(1, t);
         }

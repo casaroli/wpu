@@ -38,9 +38,10 @@ def render() -> str:
         L.append(f"    pub const {k}: u32 = {v:#04x};")
     L.append("}")
     L.append("")
-    for n in ("CMD_INVOKE", "CMD_RESUME", "CMD_HALT", "CMD_FILL", "S_READY", "S_RUNNING",
-              "S_DONE", "S_TRAPPED", "S_HOSTCALL", "S_HALTED", "S_PREEMPTED", "CTRL_STEP",
-              "CTRL_FUEL", "CTRL_STOP", "CTRL_YIELD"):
+    for n in ("CMD_INVOKE", "CMD_RESUME", "CMD_HALT", "CMD_FILL", "CMD_WAKE", "S_READY",
+              "S_RUNNING", "S_DONE", "S_TRAPPED", "S_HOSTCALL", "S_HALTED", "S_PREEMPTED",
+              "S_WAITING", "HC_IMPORT", "HC_GROW", "HC_NOTIFY", "CTRL_STEP", "CTRL_FUEL",
+              "CTRL_STOP", "CTRL_YIELD"):
         L.append(f"pub const {n}: u32 = {getattr(d, n)};")
     L.append(f"pub const CORE_ID: u32 = {d.CORE_ID:#x};")
     L.append(f"pub const VERSION: u32 = {d.VERSION};")

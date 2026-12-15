@@ -956,6 +956,102 @@ async def wasi(dut):
 
 
 @cocotb.test()
+async def threads(dut):
+    """Threads (R2, D-076..D-078): wasi-threads programs on several contexts, served by
+    the manager's loop (wpu.threads.DeviceThreads): spawn, wait and notify in the
+    core, timed waits and memory.grow in the manager. The model then replays the
+    interleaving the core ran, from the commit log (wpu.threads.Replay): every
+    instruction must match, then the memory, the output and the exit status."""
+    import wasmtime
+    from tests.common.simcore import run_jobs
+    from tests.sw.test_threads import GROW, SPAWN3, TIMED, TIMED_NOTIFY, WAKE
+    from wpu.device import Wpu
+    from wpu.threads import Deadlock, DeviceThreads, Replay
+    from wpu.wasi import Wasi
+    t, demux = await _setup(dut)
+    if demux.f:
+        demux.f.close()                 # the replay reads the log whole
+
+    def make(buf, args):
+        return Wasi(args=args, env={"USER": "wpu"}, stdout=buf.append, stderr=buf.append,
+                    clock=lambda: 1_800_000_000 * 10**9, random=lambda n: bytes(n))
+
+    def u32s(mem, addr, n):
+        return [int.from_bytes(mem[addr + 4 * i:addr + 4 * i + 4], "little")
+                for i in range(n)]
+
+    def one(name, wasm, args=("t",), **kw):
+        pos = TRACE.stat().st_size
+        out: list = []
+        run = DeviceThreads(Wpu(t), wasm, make(out, list(args)), **kw)
+        code = run.run()
+        lines = [x for x in TRACE.read_bytes()[pos:].decode().splitlines()
+                 if x.startswith("@")]
+        mout: list = []
+        rp = Replay(run, make(mout, list(args)))
+        rp.feed(lines)
+        rp.finish()
+        assert run.main.dev.reg("MEM") == len(rp.memory), name
+        # (the log already compares every load and store; a whole read-back of a
+        # large memory costs minutes of simulation)
+        mem = bytes(rp.memory)
+        if len(rp.memory) <= 1 << 20:
+            mem = run.main.memory_read(0, len(rp.memory))
+            assert mem == bytes(rp.memory), f"{name}: memory differs from the model's"
+        assert b"".join(out) == b"".join(mout), name
+        run.close()
+        dut._log.info(f"{name}: exit {code}, {rp.lines} instructions in {rp.groups} "
+                      f"slices, {len(run.spawns)} spawns, {len(run.wakes)} host wakes, "
+                      f"{run.grows} grows, {run.host_notifies} host notifies")
+        return code, b"".join(out), mem
+
+    def body():
+        w = wasmtime.wat2wasm
+        code, _, mem = one("wake", w(WAKE), max_pages=1)
+        assert code == 0 and u32s(mem, 16, 3) == [0, 0, 0] and u32s(mem, 32, 3) == [2, 1, 0]
+        code, _, mem = one("timed", w(TIMED), max_pages=1)
+        assert code == 0 and u32s(mem, 16, 3) == [2, 1, 2]
+        code, _, mem = one("timed and untimed waiters", w(TIMED_NOTIFY), max_pages=1)
+        assert code == 0 and u32s(mem, 8, 1) == [2] and u32s(mem, 16, 2) == [0, 0]
+        code, _, mem = one("spawn limit", w(SPAWN3), max_threads=3, max_pages=1)
+        assert code == 0 and u32s(mem, 0, 3) == [1, 2, 0xFFFF_FFFF]
+        code, _, mem = one("grow", w(GROW), max_pages=4)
+        assert code == 0 and len(mem) == 2 * 65536
+        assert u32s(mem, 4, 1) == [2] and u32s(mem, 65536, 2) == [100, 101]
+        dl = DeviceThreads(Wpu(t), w("""(module (memory 1 1 shared)
+          (func (export "_start")
+            (drop (memory.atomic.wait32 (i32.const 0) (i32.const 0) (i64.const -1)))))"""),
+            make([], ["t"]), max_pages=1)
+        try:
+            dl.run()
+            raise AssertionError("a wait nobody can end was not reported")
+        except Deadlock:
+            pass
+        finally:
+            dl.close()
+        # unmodified threaded programs (make wasi-progs), if built
+        def work(i):
+            x = i
+            for _ in range(16):
+                x = (x * 6364136223846793005 + 1442695040888963407) & (1 << 64) - 1
+            return x >> 40
+        nt, ni = int(os.environ.get("WPU_THREADS", 3)), int(os.environ.get("WPU_ITEMS", 60))
+        total = sum(work(i) for i in range(ni))
+        for prog, want, pages in (
+                ("pthreads", f"{nt} threads, {ni} items ({ni} by the workers): sum {total}, "
+                             "correct\n", 16),
+                ("threads", f"{nt} threads, {ni} items: sum {total}, correct\n", 160)):
+            path = ROOT / f"build/board/wasi/{prog}.wasm"
+            if not path.exists():
+                dut._log.warning(f"{path} not built: skipped (make wasi-progs)")
+                continue
+            code, out, _ = one(prog, path.read_bytes(), [prog, str(nt), str(ni)],
+                               max_pages=pages)
+            assert (code, out.decode()) == (0, want), (prog, code, out)
+    await run_jobs([body])
+
+
+@cocotb.test()
 async def perf(dut):
     """Cycles per instruction of the demo programs on one context (the board's
     benchmark with smaller inputs; the core's timing does not depend on the host).

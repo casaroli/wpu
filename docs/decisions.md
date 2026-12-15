@@ -75,6 +75,7 @@ One line per decision; the full text, with the reasons, is in the sections below
 | D-076 | 2026-12-14 | wait/notify in hardware, with a software path | agreed |
 | D-077 | 2026-12-14 | Threads in the manager and wpu-run | agreed |
 | D-078 | 2026-12-14 | Verification and the R2 RTL build | agreed |
+| D-079 | 2026-12-15 | Byte enables on the host port for linear memory | proposed |
 
 ## Project and scope
 
@@ -166,6 +167,7 @@ One line per decision; the full text, with the reasons, is in the sections below
 | D-076 | 2026-12-14 | **wait/notify in hardware, with a software path.** A wait whose value matches (timeout not 0) retires with result 0 and puts the context in WAITING with its wait address (physical, in the window); notify wakes up to count matching WAITING contexts, oldest first, result 0. Timed waits stop to the host; the manager may park a waiting thread and keep it in a software table; a per-context SWAIT flag makes notify also stop to the host for those | agreed | Physical wait addresses make isolation free: regions of different programs never overlap. 8 contexts = 8 comparisons. `r2.md` §2 |
 | D-077 | 2026-12-14 | **Threads in the manager and wpu-run.** A thread is a context of the same program: shared code and memory region, its own stacks, globals and table, then `wasi_thread_start(tid, arg)`; limit 32 per program (`--threads`); `memory.grow` halts the other threads, raises MEM in all, resumes; `proc_exit` or a trap ends the whole program; threads are sliced and parked like programs (waiting ones first); wpu-run serves each thread's system calls in its own OS thread | agreed | wasi-threads semantics; a blocked read in one thread must not stop another thread's output. `r2.md` §2 |
 | D-078 | 2026-12-14 | **Verification and the R2 RTL build.** Lockstep with switch points: the simulation logs every switch and wakeup with the retired count, the model replays the same interleaving on one shared memory and compares every instruction. Formal: WAITING contexts are never scheduled, notify wakes only matching waiters, the wait address lies in the waiter's region. Same build (VERSION 9): the host call in one read, a faster divider if timing allows | agreed | D-060's replay by switch points, used first for verification. `r2.md` §2 |
+| D-079 | 2026-12-15 | **Byte enables on the host port for linear memory.** A manager writing part of a word (a WASI result, a string) used to read the word and write it back whole; with threads, another thread may store a byte of that word in between, and the write-back would undo it. The host port gets byte enables for linear memory (`h_be`; the AXI shell passes WSTRB on for 0x800_0000 up and still drops partial writes elsewhere); the managers write partial words with them (`Transport.write_bytes`). In the VERSION 9 build | proposed | Found while building R2's manager loop (D-077): the race needs no bad program, only two threads whose data share a word. `r2.md` §4 |
 
 ## Details
 
