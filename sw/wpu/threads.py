@@ -290,10 +290,23 @@ class DeviceThreads:
                 self._serve(c)
 
     def _deadlock(self) -> None:
+        """Every thread WAITING without a timeout at one instant: nobody is left to
+        notify. The states come from one read (STATES0 holds eight contexts): read
+        one by one, a thread can be woken after its read and the waker wait before
+        its own. A second look with no instruction retired in between covers the
+        two registers of more than eight contexts."""
         from .device import S_WAITING
         if self.timed:
             return
-        if all(p.dev.state == S_WAITING for p in self.threads.values()):
+
+        def waiting() -> bool:
+            st = self.wpu.states()
+            return all(st[c] == S_WAITING for c in self.threads)
+
+        if not waiting():
+            return
+        r0 = [p.dev.retired for p in self.threads.values()]
+        if waiting() and r0 == [p.dev.retired for p in self.threads.values()]:
             raise Deadlock(f"{len(self.threads)} threads wait and none can be woken")
 
     def _serve(self, c: int) -> None:

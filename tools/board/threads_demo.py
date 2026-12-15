@@ -108,8 +108,12 @@ def main() -> int:
     print(f"{'PASS' if good else 'FAIL'} {'byte enables':<26} {time.perf_counter() - t0:7.3f} s")
 
     # 2. the small programs, with the simulation's checks
+    # WAKE: each waiter woken once, by notify ("ok"). The order is the order they
+    # waited in, which the board cannot see (a quantum may end between a thread's
+    # arrival and its wait); simulation checks oldest first against the commit log.
     checks = {
-        "WAKE": (1, lambda m: u32s(m, 16, 3) == [0, 0, 0] and u32s(m, 32, 3) == [2, 1, 0]),
+        "WAKE": (1, lambda m: u32s(m, 16, 3) == [0, 0, 0]
+                 and sorted(u32s(m, 32, 3)) == [0, 1, 2]),
         "TIMED": (1, lambda m: u32s(m, 16, 3) == [2, 1, 2]),
         "TIMED_NOTIFY": (1, lambda m: u32s(m, 8, 1) == [2] and u32s(m, 16, 2) == [0, 0]),
         "SPAWN3": (1, lambda m: u32s(m, 0, 3) == [1, 2, 0xFFFF_FFFF]),
@@ -124,7 +128,11 @@ def main() -> int:
                             max_pages=pages, **kw)
         code = run.run()
         mem = run.main.memory_read(0, run.main.dev.reg("MEM"))
-        report(name.lower(), code == 0 and check(mem), run, t0)
+        good = code == 0 and check(mem)
+        report(name.lower(), good, run, t0,
+               f", wake order {u32s(mem, 32, 3)}" if name == "WAKE" else "")
+        if not good:
+            print(f"        exit {code}, memory words 0..11: {u32s(mem, 0, 12)}")
         run.close()
 
     # 3. a wait nobody can end is reported, not hung
