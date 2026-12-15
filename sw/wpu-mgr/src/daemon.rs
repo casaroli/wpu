@@ -28,6 +28,7 @@ use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::collections::VecDeque;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -164,7 +165,14 @@ struct Slots {
     st: Mutex<SlotState>,
     cv: Condvar,
     max_alive: usize,
+    /// programs holding a memory buffer of their own (D-070): one that finds none
+    /// waits while any does
+    with_mem: std::sync::atomic::AtomicUsize,
 }
+
+/// How long a program that finds no memory buffer waits even when no other program
+/// holds one: the kernel frees a buffer only once its client has exited.
+const MEM_GRACE: Duration = Duration::from_secs(3);
 
 struct SlotState {
     free: Vec<bool>,
@@ -176,7 +184,7 @@ struct SlotState {
 impl Slots {
     fn new(nctx: u32, max_alive: usize) -> Slots {
         Slots { st: Mutex::new(SlotState { free: vec![true; nctx as usize], queue: VecDeque::new(), next: 0, alive: 0 }),
-                cv: Condvar::new(), max_alive }
+                cv: Condvar::new(), max_alive, with_mem: Default::default() }
     }
 
     /// The first waiter that could go now.
@@ -541,14 +549,30 @@ pub fn main(wpu: Arc<Wpu>, mut a: Vec<String>) -> Result<u8, String> {
     // live programs: twice the contexts by default (the rest are swapped out, D-072)
     let alive = alive.unwrap_or(2 * nctx);
     // a program's memory, unless it asks (--pages): an equal share of what is there
-    // for every live program: buffers of their own (D-070) come from the CMA the
-    // kernel has free now (the code area is already out of it; other drivers use
-    // some), less a spare for those drivers and fragmentation; carved, the window's
-    // linear-memory pool
+    // for every live program. Carved: the window's linear-memory pool. Buffers of
+    // their own (D-070) come from the pinned CMA, the window, less the code area and
+    // a spare for other drivers and fragmentation; but other drivers hold some, and
+    // CmaFree does not say how much: the kernel lends free CMA to the page cache,
+    // which an allocation moves out again (after hours up CmaFree said half). So
+    // the live programs' buffers are allocated once, and the share is what fit
     let (win, mem_pool) = (wpu.t.ddr_window().1, wpu.caps[5] as u64);
     let avail = if wpu.t.code_area().is_some() {
-        let cma = cma_free().unwrap_or(win);
-        cma.min(win).saturating_sub(16 << 20)
+        let code = 1u64 << wpu.g(crate::regs::g::CODE_MAX).max(1).ilog2();
+        let target = (win.saturating_sub(code).saturating_sub(16 << 20) / alive as u64) & !0xFFFF;
+        let t0 = std::time::Instant::now();
+        let mut got = Vec::new();
+        while got.len() < alive as usize && target > 0 {
+            match wpu.t.alloc_mem(target) {
+                Some(Ok(off)) => got.push(off),
+                _ => break,
+            }
+        }
+        for &o in &got {
+            wpu.t.free_mem(o);
+        }
+        eprintln!("wpu-mgrd: memory: {} of {alive} buffers of {} pages fit ({} ms; CmaFree now {} MiB)", got.len(),
+                  target >> 16, t0.elapsed().as_millis(), cma_free().unwrap_or(0) >> 20);
+        got.len() as u64 * target
     } else {
         mem_pool
     };
@@ -657,14 +681,41 @@ fn run(wpu: &Arc<Wpu>, slots: &Arc<Slots>, img: Image, ctx: u32, max_pages: u32,
     // threads (R2): thread-spawn is the daemon's own
     let threaded = crate::wpu::spawn_import(&img).filter(|_| img.export_func(THREAD_START).is_some());
     grants.extend(threaded);
-    let mut p = match Program::new(wpu.clone(), img, ctx, &grants, lim) {
-        Ok(p) => p,
-        Err(e) => return (reply(s, 1, ctx, &e, &[]), Some(ctx)),
+    let (img, t0, mut ctx, mut said) = (Arc::new(img), std::time::Instant::now(), ctx, false);
+    let mut p = loop {
+        match Program::new_arc(wpu.clone(), img.clone(), ctx, &grants, lim) {
+            Ok(p) => break p,
+            // no buffer for its memory now (D-070: CMA is short): while another
+            // program holds one, or for a moment (a client that just exited), wait
+            // without the context, then try again
+            Err(e) if e.contains(crate::wpu::NO_BUFFER)
+                && (slots.with_mem.load(Ordering::Acquire) > 0 || t0.elapsed() < MEM_GRACE) => {
+                if !said {
+                    eprintln!("wpu-mgrd: {who}: waiting for memory ({e})");
+                    said = true;
+                }
+                slots.give_back(ctx);
+                std::thread::sleep(Duration::from_millis(100));
+                match slots.take(s.as_raw_fd(), false, &|| false) {
+                    Ok(Some(c)) => ctx = c,
+                    Ok(None) => return (Err("the client left while waiting for memory".into()), None),
+                    Err(e) => return (Err(e), None),
+                }
+            }
+            Err(e) => return (reply(s, 1, ctx, &e, &[]), Some(ctx)),
+        }
     };
+    let own = p.own_mem().is_some();
+    if own {
+        slots.with_mem.fetch_add(1, Ordering::AcqRel);
+    }
     let nslots = if threaded.is_some() { threads.max(1) } else { 1 };
     let r = run_program(wpu, slots, &mut p, s, who, grants, lim, nslots);
     let held = (!p.is_parked()).then_some(p.ctx);
     drop(p); // releases the regions (and the context's registers, if it holds one)
+    if own {
+        slots.with_mem.fetch_sub(1, Ordering::AcqRel);
+    }
     (r, held)
 }
 

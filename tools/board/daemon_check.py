@@ -12,8 +12,10 @@ The gate for software-only changes to the daemon and wpu-run; the simulation
    - Ctrl-Z: one program stopped and continued, one killed while stopped;
    - one more run after the kills (the contexts came back);
    - threads (R2): the threaded programs of tests/sw/daemon_threads.py and pthreads
-     (C, wasi-libc) and Rust std threads, each alone, then together with more threads than contexts and
-     an R1 program beside them.
+     (C, wasi-libc) and Rust std threads, each alone, then together with more threads
+     than contexts and an R1 program beside them;
+   - memory: three programs asking for more memory than fits at once (the last
+     waits for a buffer).
 3. Every output and status equal to the model's (threaded programs: the status
    each program computes from its own checks; pthreads: its exact output); the
    daemon's log: swaps happened, waits were kept, the stopped one was paused and
@@ -182,6 +184,12 @@ def board_script(cs, copies: int, nctx_hint: int, tcs) -> str:
     for name, prog, args, *_, opts in tcs:
         lines.append(thr("thrmany", name, prog, args, opts) + " &")
     lines += ["bash one.sh thrmany primes primes 20000 &", "wait",
+              "# 6. memory: three programs asking for 1500 pages each, more than fits at once:",
+              "# the last waits for a buffer (D-070), then runs"]
+    for k in range(3):
+        lines.append(f"{run} /usr/local/bin/wpu-run --pages 1500 ./primes.wasm {STOP_N} < /dev/null "
+                     f"> res/mem{k}-primes.txt 2> res/mem{k}-primes.err &")
+    lines += ["wait",
               'sudo journalctl -u wpu-mgrd --since "$since" --no-pager -o cat > res/daemon.log',
               "systemctl is-active wpu-mgrd > res/active.txt"]
     return "\n".join(lines) + "\n"
@@ -258,6 +266,13 @@ def main() -> int:
     ref = (res / "ref-big.txt").read_bytes()
     if not ref:
         bad.append(f"primes {STOP_N} alone printed nothing")
+    for out in sorted(res.glob("mem*-primes.txt")):
+        n += 1
+        if out.read_bytes() != ref:
+            err = out.with_suffix(".err").read_text(errors="replace").strip()[-200:]
+            bad.append(f"{out.stem}: output differs from primes {STOP_N} alone; {err}")
+    if not any("waiting for memory" in ln for ln in log):
+        bad.append("memory: no program waited for a buffer (three of 1500 pages should not fit at once)")
     for out in sorted(res.glob("stop*-primes.txt")):
         n += 1
         # the killed one: whatever it printed before the kill, a prefix
@@ -284,7 +299,8 @@ def main() -> int:
     if kept == 0:
         bad.append("threads: no wait was kept by the daemon")
     for ln in log:
-        if any(w in ln.lower() for w in ("error", "panick", "failed")):
+        # (a program waiting for a buffer quotes the kernel's "os error 12": phase 6)
+        if any(w in ln.lower() for w in ("error", "panick", "failed")) and "waiting for memory" not in ln:
             bad.append(f"daemon: {ln}")
     if (res / "active.txt").read_text().strip() != "active":
         bad.append("wpu-mgrd is not active at the end")

@@ -88,6 +88,9 @@ pub const BLOCKED: Duration = Duration::from_millis(10);
 const TICK: Duration = Duration::from_millis(100);
 /// A wait's timeout at most (a year): the deadline must fit an Instant.
 const MAX_WAIT_NS: i64 = 365 * 86_400 * 1_000_000_000;
+/// In the error of a program whose memory buffer (D-070) the kernel could not give
+/// now: the daemon waits for other programs to end rather than fail it.
+pub const NO_BUFFER: &str = "no memory buffer now";
 
 /// Registers a parked program keeps (D-072), written back in this order after the
 /// region bases (a base clears its limit, so limits come after).
@@ -349,6 +352,12 @@ impl Program {
         Program::build(wpu, Arc::new(img), ctx, grants, lim, None)
     }
 
+    /// `new` with the image shared (the daemon may try again: `NO_BUFFER`).
+    pub fn new_arc(wpu: Arc<Wpu>, img: Arc<Image>, ctx: u32, grants: &[u32], lim: Limits)
+                   -> Result<Program, String> {
+        Program::build(wpu, img, ctx, grants, lim, None)
+    }
+
     /// A thread of a program (R2, D-077) in context `ctx`, mailbox slot `slot` of
     /// `group`: a new instance of `img` on the program's code and memory (`seed`, from
     /// any of its threads): globals and table anew, memory as it is, no data
@@ -538,7 +547,7 @@ impl Program {
                         self.own_mem = true;
                         Ok(off as u32)
                     }
-                    Some(Err(e)) => Err(e),
+                    Some(Err(e)) => Err(format!("{NO_BUFFER}: {e}")),
                     None => sh.pools[i].alloc(self.sizes[i]).ok_or(String::new()),
                 }
             } else {

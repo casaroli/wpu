@@ -230,9 +230,14 @@ with the paths the board no longer takes (memory through the mailbox).
   asks for memory through the mailbox. The host port reaches a program's memory at
   PORT_BASE (the fallback when the write buffer does not drain).
 - **Swapping (D-072):** up to `--alive` programs (default twice the contexts) are
-  live; each gets `--pages` or an equal share of the memory (with buffers of their
-  own: the CMA free when the daemon starts, less 16 MiB for other drivers and
-  fragmentation; 222 pages each on the board). A program gives its
+  live; each gets `--pages` or an equal share of the memory. With buffers of their
+  own the share is measured when the daemon starts: it allocates the live
+  programs' buffers (the CMA window less the code area and 16 MiB for other
+  drivers and fragmentation, split evenly), counts those that fit and frees them.
+  CmaFree would mislead: the kernel lends free CMA to the page cache, which an
+  allocation moves out again (after hours up it said half). A program whose buffer
+  still does not fit waits, without a context, while another program holds one
+  (logged `waiting for memory`). A program gives its
   context to a waiting one after a slice (100 ms), while its client is stopped, or
   when a host call has blocked 10 ms (stdin): it is **parked** (registers and the
   used stack, call stack, globals and table saved in the daemon; code and memory stay
