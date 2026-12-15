@@ -99,6 +99,7 @@ setup: [docs/toolchain.md](docs/toolchain.md). The board: an Ultra96-v2 with PYN
 | [r1.md](docs/r1.md) | R1 explained: the parts, how a program runs, isolation, verification |
 | [roadmap.md](docs/roadmap.md) | Where we are and where we are going |
 | [r2.md](docs/r2.md) | R2 (threads): the design |
+| [ideas.md](docs/ideas.md) | Ideas and explorations: questions explored, not decisions or plans |
 | [decisions.md](docs/decisions.md) | Every design decision, with its reasons |
 | [core.md](docs/core.md) | The core's hardware in detail: pools, contexts, pipeline, caches, registers, proofs |
 | [isa.md](docs/isa.md) | The WPU instruction set |
