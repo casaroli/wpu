@@ -91,6 +91,9 @@ pub trait Transport: Send + Sync {
     fn code_area(&self) -> Option<u64> {
         None
     }
+    /// A program with threads (R2) starts (true) or ends: the simulation keeps its
+    /// stop waits short while any runs (`Sim::wait_stop`).
+    fn threaded(&self, _on: bool) {}
     /// Wait until context `ctx` is not live (`live`); false on timeout.
     fn wait_stop(&self, ctx: u32, timeout: Duration) -> bool {
         let end = Instant::now() + timeout;
@@ -481,13 +484,15 @@ pub mod board {
 pub struct Sim {
     s: Mutex<TcpStream>,
     window: (u64, u64),
+    /// programs with threads running (`threaded`)
+    threads: std::sync::atomic::AtomicU32,
 }
 
 impl Sim {
     pub fn connect(addr: &str) -> Result<Sim, String> {
         let s = TcpStream::connect(addr).map_err(|e| format!("connect {addr}: {e}"))?;
         s.set_nodelay(true).ok();
-        let mut sim = Sim { s: Mutex::new(s), window: (0, 0) };
+        let mut sim = Sim { s: Mutex::new(s), window: (0, 0), threads: Default::default() };
         let mut b = [0u8; 16];
         sim.req(b"I", &[], &mut b);
         sim.window = (u64::from_le_bytes(b[..8].try_into().unwrap()),
@@ -509,7 +514,8 @@ fn le32(v: u32) -> [u8; 4] {
     v.to_le_bytes()
 }
 
-/// The longest stop wait one request asks the simulation for, in simulated ms.
+/// The longest stop wait one request asks the simulation for while a program with
+/// threads runs, in simulated ms.
 const SIM_WAIT_MS: u32 = 1;
 
 impl Transport for Sim {
@@ -567,12 +573,27 @@ impl Transport for Sim {
         a.extend_from_slice(data);
         self.req(b"E", &a, &mut [0u8; 1]);
     }
+    fn threaded(&self, on: bool) {
+        use std::sync::atomic::Ordering::AcqRel;
+        if on {
+            self.threads.fetch_add(1, AcqRel);
+        } else {
+            self.threads.fetch_sub(1, AcqRel);
+        }
+    }
     fn wait_stop(&self, ctx: u32, timeout: Duration) -> bool {
         // the timeout is simulated time, and the simulation serves one request at a
-        // time: at most 1 ms (100,000 cycles), so the manager's other threads (a
-        // program's threads, R2) get their turn; the caller's tick comes sooner
+        // time: while a program with threads runs, at most 1 ms (100,000 cycles), so
+        // its other threads get their turn (one waiting in the core needs another's
+        // notify); otherwise the whole wait (each request costs real time)
+        let ms = timeout.as_millis();
+        let ms = if self.threads.load(std::sync::atomic::Ordering::Acquire) > 0 {
+            ms.clamp(1, SIM_WAIT_MS as u128)
+        } else {
+            ms.min(u32::MAX as u128)
+        };
         let mut a = le32(ctx).to_vec();
-        a.extend_from_slice(&le32(timeout.as_millis().clamp(1, SIM_WAIT_MS as u128) as u32));
+        a.extend_from_slice(&le32(ms as u32));
         let mut b = [0u8; 1];
         self.req(b"S", &a, &mut b);
         b[0] != 0

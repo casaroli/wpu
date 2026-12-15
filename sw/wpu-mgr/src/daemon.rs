@@ -710,7 +710,14 @@ fn run(wpu: &Arc<Wpu>, slots: &Arc<Slots>, img: Image, ctx: u32, max_pages: u32,
         slots.with_mem.fetch_add(1, Ordering::AcqRel);
     }
     let nslots = if threaded.is_some() { threads.max(1) } else { 1 };
+    // the simulation keeps its stop waits short while a program with threads runs
+    if threaded.is_some() {
+        wpu.t.threaded(true);
+    }
     let r = run_program(wpu, slots, &mut p, s, who, grants, lim, nslots);
+    if threaded.is_some() {
+        wpu.t.threaded(false);
+    }
     let held = (!p.is_parked()).then_some(p.ctx);
     drop(p); // releases the regions (and the context's registers, if it holds one)
     if own {
