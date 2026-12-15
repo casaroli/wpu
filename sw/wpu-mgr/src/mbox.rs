@@ -6,6 +6,11 @@
 //!                   worker: MEMOP ─▶ broker copies ─▶ MEMDONE ─▶ worker ...
 //!           worker: DONE ─▶ broker writes the results, resumes the context
 //!   broker: QUIT ─▶ the worker exits
+//!
+//! A program with threads (R2) has a slot like this per thread, one after another
+//! in the same memfd (slot 0: the main thread). The daemon sets a thread's bit in
+//! slot 0's `spawned` and bumps `spawn_seq` (a futex) before the thread's first call;
+//! the client then serves that slot too.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -59,6 +64,10 @@ pub struct Mbox {
     /// coherent, instead of invalidating the whole cache
     pub nw: u32,
     pub wr: [[u32; 2]; MAX_WRITES],
+    /// slot 0 only (R2): the slots that have a thread (bit per slot), and a futex word
+    /// the daemon bumps when it sets one
+    pub spawned: AtomicU32,
+    pub spawn_seq: AtomicU32,
     pub args: [u64; MAX_ARGS],
     pub results: [u64; MAX_RESULTS],
     pub data: [u8; DATA],
@@ -71,12 +80,34 @@ pub const SIZE: usize = size_of::<Mbox>().next_multiple_of(4096);
 pub struct Shared(pub *mut Mbox);
 
 unsafe impl Send for Shared {}
+unsafe impl Sync for Shared {}
 
 impl Shared {
     /// Map the mailbox in `fd` (a memfd of `SIZE` bytes).
     pub fn map(fd: i32) -> Result<Shared, String> {
+        Shared::map_n(fd, 1)
+    }
+
+    /// Create a new mailbox; returns it and its fd (for the worker).
+    pub fn create(name: &str) -> Result<(Shared, i32), String> {
+        Shared::create_n(name, 1)
+    }
+
+    /// Create `n` mailbox slots in one memfd (a program with threads, R2); returns
+    /// slot 0 (`slot` gives the others) and the fd.
+    pub fn create_n(name: &str, n: usize) -> Result<(Shared, i32), String> {
+        let c = std::ffi::CString::new(name).unwrap();
+        let fd = unsafe { libc::memfd_create(c.as_ptr(), 0) };
+        if fd < 0 || unsafe { libc::ftruncate(fd, (n * SIZE) as libc::off_t) } != 0 {
+            return Err(format!("mailbox: {}", std::io::Error::last_os_error()));
+        }
+        Ok((Shared::map_n(fd, n)?, fd))
+    }
+
+    /// Map `n` mailbox slots from `fd`.
+    pub fn map_n(fd: i32, n: usize) -> Result<Shared, String> {
         let p = unsafe {
-            libc::mmap(std::ptr::null_mut(), SIZE, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd, 0)
+            libc::mmap(std::ptr::null_mut(), n * SIZE, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd, 0)
         };
         if p == libc::MAP_FAILED {
             return Err(format!("map the mailbox: {}", std::io::Error::last_os_error()));
@@ -84,14 +115,24 @@ impl Shared {
         Ok(Shared(p as *mut Mbox))
     }
 
-    /// Create a new mailbox; returns it and its fd (for the worker).
-    pub fn create(name: &str) -> Result<(Shared, i32), String> {
-        let n = std::ffi::CString::new(name).unwrap();
-        let fd = unsafe { libc::memfd_create(n.as_ptr(), 0) };
-        if fd < 0 || unsafe { libc::ftruncate(fd, SIZE as libc::off_t) } != 0 {
-            return Err(format!("mailbox: {}", std::io::Error::last_os_error()));
+    /// Slot `i` of a mailbox made by `create_n` (this is slot 0).
+    pub fn slot(&self, i: usize) -> Shared {
+        Shared(unsafe { (self.0 as *mut u8).add(i * SIZE) } as *mut Mbox)
+    }
+
+    /// Unmap `n` slots (this is slot 0).
+    pub fn unmap(&self, n: usize) {
+        unsafe { libc::munmap(self.0 as *mut _, n * SIZE) };
+    }
+
+    /// Slot 0 (R2): slot `i` has a thread now; wakes the client's dispatcher.
+    pub fn announce(&self, i: usize) {
+        let m = self.m();
+        m.spawned.fetch_or(1 << i, Ordering::Release);
+        m.spawn_seq.fetch_add(1, Ordering::Release);
+        unsafe {
+            libc::syscall(libc::SYS_futex, &m.spawn_seq as *const AtomicU32, libc::FUTEX_WAKE, i32::MAX, 0, 0, 0);
         }
-        Ok((Shared::map(fd)?, fd))
     }
 
     #[allow(clippy::mut_from_ref)]
@@ -141,7 +182,8 @@ impl Shared {
                 return None;
             }
             tick();
-            let ts = libc::timespec { tv_sec: 0, tv_nsec: ms * 1_000_000 };
+            // tv_nsec below one second, or the kernel refuses the wait (EINVAL) at once
+            let ts = libc::timespec { tv_sec: ms / 1000, tv_nsec: ms % 1000 * 1_000_000 };
             unsafe {
                 libc::syscall(libc::SYS_futex, st as *const AtomicU32, libc::FUTEX_WAIT, s, &ts, 0, 0);
             }

@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use crate::guest::{self, Fault, GuestMem};
 use crate::image::{FuncType, Image, vmask};
 use crate::regs::{self, *};
+use crate::threads::Group;
 use crate::transport::Transport;
 
 pub const PAGE: u64 = 65536;
@@ -83,6 +84,10 @@ struct Shared {
 /// has had it for SLICE, or when it has waited in a host call for BLOCKED.
 pub const SLICE: Duration = Duration::from_millis(100);
 pub const BLOCKED: Duration = Duration::from_millis(10);
+/// How often a running context's owner is checked (cancel, pause, a slice used up).
+const TICK: Duration = Duration::from_millis(100);
+/// A wait's timeout at most (a year): the deadline must fit an Instant.
+const MAX_WAIT_NS: i64 = 365 * 86_400 * 1_000_000_000;
 
 /// Registers a parked program keeps (D-072), written back in this order after the
 /// region bases (a base clears its limit, so limits come after).
@@ -105,7 +110,7 @@ struct Parked {
 }
 
 /// WPU_MGR_TRACE is set: every host call is logged (read once, not per call).
-fn trace() -> bool {
+pub(crate) fn trace() -> bool {
     static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *T.get_or_init(|| std::env::var_os("WPU_MGR_TRACE").is_some())
 }
@@ -142,6 +147,8 @@ pub struct Wpu {
     pub irq: std::sync::OnceLock<Arc<crate::irq::Irq>>,
     /// PORT_BASE is one register for every context: held while using it (D-072)
     port: Mutex<()>,
+    /// SWAIT, one bit per context (threads, D-076): held while changing it
+    pub swait: Mutex<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -176,15 +183,12 @@ impl Wpu {
         // running, then point the DDR window at our buffer (an earlier manager's buffer
         // may have gone back to the kernel) and drop the cache's lines of the old one.
         let nctx = g(g::NCTX);
+        t.write(REG | g::SWAIT, 0);
         for c in 0..nctx {
             let st = REG | CTX_REGS | c << 8;
-            if t.read(st | r::STATE) == S_RUNNING {
-                t.write(st | r::CMD, CMD_HALT);
-                if !t.wait_stop(c, Duration::from_secs(1)) {
-                    return Err(format!("context {c} does not stop"));
-                }
+            if !stop_ctx(&*t, c) {
+                return Err(format!("context {c} does not stop"));
             }
-            t.write(st | r::STATE, S_READY);
             t.write(st | r::CAP_LO, 0);
             t.write(st | r::CAP_HI, 0);
         }
@@ -217,7 +221,7 @@ impl Wpu {
             .map(|(i, &s)| Pool { size: s, align: match i { P_CODE => 4, P_MEM => PAGE as u32, _ => 1 }, used: vec![] })
             .collect();
         Ok(Wpu { nctx, caps, t, sh: Mutex::new(Shared { pools, code: HashMap::new() }), irq: Default::default(),
-                 port: Mutex::new(()) })
+                 port: Mutex::new(()), swait: Mutex::new(0) })
     }
 
     pub fn g(&self, a: u32) -> u32 {
@@ -251,7 +255,7 @@ impl Default for Limits {
 /// A module instantiated in one hardware context.
 pub struct Program {
     pub wpu: Arc<Wpu>,
-    pub img: Image,
+    pub img: Arc<Image>,
     pub ctx: u32,
     rbase: u32,
     bases: [u32; 6],
@@ -285,6 +289,25 @@ pub struct Program {
     t_res: Option<Instant>,
     cyc_go: u32,
     pub port_fallbacks: u64,
+    /// the threads of its program (R2), and its mailbox slot among them (0: main)
+    pub group: Option<Arc<Group>>,
+    pub slot: usize,
+    /// a thread: the memory region is the main thread's (never allocated, zeroed or
+    /// freed here)
+    shared_mem: bool,
+    /// MEM as last written to the context (`go` brings it up to the group's)
+    mem_seen: u32,
+    /// the import `wasi.thread-spawn`, if the program has it (served by the host)
+    spawn_idx: Option<u32>,
+}
+
+/// What a new thread of a program takes from the one that spawns it (R2): the
+/// program's memory region and page limit.
+#[derive(Debug, Clone, Copy)]
+pub struct Seed {
+    mem_base: u32,
+    mem_bytes: u32,
+    max_pages: u32,
 }
 
 pub trait Host {
@@ -311,6 +334,11 @@ pub trait Host {
     fn take(&mut self) -> Option<u32> {
         None
     }
+    /// wasi.thread-spawn (R2): start a thread that runs `wasi_thread_start(tid, arg)`
+    /// on the program's memory (`seed`); its id (> 0), or -1 if it cannot start.
+    fn spawn(&mut self, _seed: Seed, _arg: u32) -> i32 {
+        -1
+    }
 }
 
 impl Program {
@@ -318,6 +346,33 @@ impl Program {
     /// `grants`: the host-call indexes (import function indexes) the host serves.
     pub fn new(wpu: Arc<Wpu>, img: Image, ctx: u32, grants: &[u32], lim: Limits)
                -> Result<Program, String> {
+        Program::build(wpu, Arc::new(img), ctx, grants, lim, None)
+    }
+
+    /// A thread of a program (R2, D-077) in context `ctx`, mailbox slot `slot` of
+    /// `group`: a new instance of `img` on the program's code and memory (`seed`, from
+    /// any of its threads): globals and table anew, memory as it is, no data
+    /// segments. Its start function has not run yet (`run_start`).
+    pub fn new_thread(wpu: Arc<Wpu>, img: Arc<Image>, ctx: u32, grants: &[u32], lim: Limits, seed: Seed,
+                      group: Arc<Group>, slot: usize) -> Result<Program, String> {
+        let mut p = Program::build(wpu, img, ctx, grants, lim, Some((seed, group, slot)))?;
+        p.mem_max_pages = seed.max_pages;
+        Ok(p)
+    }
+
+    /// The program's threads (R2): every program has a group, of one at first.
+    pub fn group(&self) -> &Arc<Group> {
+        self.group.as_ref().expect("a program has a group")
+    }
+
+    /// What a thread spawned from this program needs (`new_thread`).
+    pub fn seed(&self) -> Seed {
+        Seed { mem_base: self.bases[P_MEM], mem_bytes: self.sizes[P_MEM], max_pages: self.mem_max_pages }
+    }
+
+    /// `thread`: a thread's (seed, group, slot); None: a program's main thread.
+    fn build(wpu: Arc<Wpu>, img: Arc<Image>, ctx: u32, grants: &[u32], lim: Limits,
+             thread: Option<(Seed, Arc<Group>, usize)>) -> Result<Program, String> {
         if uses_internal(&img, regs::image::FLOAT_NAME) {
             return Err("image computes floats in the host (converted with host_float); \
                         the native manager runs floats on the core only".into());
@@ -335,25 +390,38 @@ impl Program {
         // the most it can grow to: a buffer of its own (D-070) or a region of the window
         let region_pages = if img.memory.is_some() { max_pages } else { 0 };
         let code_len = (img.code.len() as u32).div_ceil(4) * 4;
-        let sizes = [code_len, lim.stack_slots, lim.call_depth, img.globals.len() as u32,
-                     table_reserve(&img),
-                     u32::try_from(region_pages as u64 * PAGE).map_err(|_| "memory too large")?];
+        let mut sizes = [code_len, lim.stack_slots, lim.call_depth, img.globals.len() as u32,
+                         table_reserve(&img),
+                         u32::try_from(region_pages as u64 * PAGE).map_err(|_| "memory too large")?];
+        if let Some((seed, _, _)) = &thread {
+            sizes[P_MEM] = seed.mem_bytes;
+        }
         let rbase = REG | CTX_REGS | ctx << 8;
         let mut p = Program { wpu: wpu.clone(), img, ctx, rbase, bases: [0; 6], sizes, code_key: None, own_mem: false,
                               parked: None, since: Instant::now(), swaps: 0,
                               mem_max_pages: max_pages, generation: 0, granted: 0, dropped: Vec::new(), edropped: Vec::new(), rtypes: HashMap::new(), ptypes: HashMap::new(),
                               host_calls: 0, host_ns: 0, port_fallbacks: 0,
                               prof: std::env::var_os("WPU_PROFILE").map(|_| Box::new([(0, 0); PROF_N])),
-                              t_go: None, t_stop: None, t_res: None, cyc_go: 0 };
+                              t_go: None, t_stop: None, t_res: None, cyc_go: 0,
+                              group: None, slot: 0, shared_mem: thread.is_some(), mem_seen: 0,
+                              spawn_idx: None };
         if ctx >= wpu.nctx {
             return Err(format!("no context {ctx} (the WPU has {})", wpu.nctx));
         }
+        let mem_base = thread.as_ref().map(|t| t.0.mem_base);
+        let (group, slot) = match thread {
+            Some((_, g, slot)) => (g, slot),
+            None => (Group::new(wpu.clone(), 0, crate::threads::MAX_THREADS), 0),
+        };
+        group.hold(slot, Some(ctx));
+        p.group = Some(group);
+        p.slot = slot;
         let code: Arc<[u8]> = {
             let mut c = p.img.code.clone();
             c.resize(code_len as usize, 0);
             c.into()
         };
-        let write_code = p.allocate(code.clone())?;
+        let write_code = p.allocate(code.clone(), mem_base)?;
         p.stop_and_ready();
         for (i, &(_, _, breg)) in POOL_REGS.iter().enumerate() {
             p.set(breg, p.bases[i]); // also clears the region's limit
@@ -381,15 +449,23 @@ impl Program {
         let tw: Vec<u64> = table.iter().map(|&(pc, tid)| pc as u64 | (tid as u64) << 32).collect();
         p.wr64_block(p.region(P_TABLE), &tw);
         p.set(r::TABLE_LEN, table.len() as u32);
-        let n = min_pages as u64 * PAGE;
-        p.set(r::MEM, n as u32);
-        p.fill_zero(0, n as u32); // the region may hold an earlier tenant's data
-        for (off, d) in &p.img.data {
-            if *off as u64 + d.len() as u64 > n {
-                return Err("instantiation: data segment out of memory".into());
+        if p.shared_mem {
+            // a thread: the memory is shared and set up (its size is the program's;
+            // `go` raises it if a thread grows it meanwhile)
+            let mem = p.group().mem();
+            p.set(r::MEM, mem);
+            p.mem_seen = mem;
+        } else {
+            let n = min_pages as u64 * PAGE;
+            p.set(r::MEM, n as u32);
+            p.mem_seen = n as u32;
+            p.group().set_mem(n as u32);
+            p.fill_zero(0, n as u32); // the region may hold an earlier tenant's data
+            for (off, d) in &p.img.data {
+                if *off as u64 + d.len() as u64 > n {
+                    return Err("instantiation: data segment out of memory".into());
+                }
             }
-        }
-        {
             let segs = p.img.data.clone();
             let mut m = Mem::begin(&mut p);
             for (off, d) in &segs {
@@ -418,6 +494,7 @@ impl Program {
             .map(|im| (im.wasm_index, p.img.types[im.type_id as usize].results.clone())).collect();
         p.ptypes = p.img.imports.iter()
             .map(|im| (im.wasm_index, p.img.types[im.type_id as usize].params.clone())).collect();
+        p.spawn_idx = spawn_import(&p.img);
         Ok(p)
     }
 
@@ -440,7 +517,7 @@ impl Program {
     }
 
     /// Take a region of every pool; true if the code must be written.
-    fn allocate(&mut self, code: Arc<[u8]>) -> Result<bool, String> {
+    fn allocate(&mut self, code: Arc<[u8]>, mem_base: Option<u32>) -> Result<bool, String> {
         let mut sh = self.wpu.sh.lock().unwrap();
         let shared = sh.code.get(&code).map(|e| e.0);
         let mut got = [0u32; 6];
@@ -450,6 +527,10 @@ impl Program {
                     got[i] = b;
                     continue;
                 }
+            }
+            if i == P_MEM && let Some(b) = mem_base {
+                got[i] = b; // a thread: the main thread's memory
+                continue;
             }
             let b = if i == P_MEM {
                 match self.wpu.t.alloc_mem(self.sizes[i] as u64) {
@@ -467,7 +548,7 @@ impl Program {
                 Ok(b) => got[i] = b,
                 Err(e) => {
                     for k in 0..i {
-                        if !(k == P_CODE && shared.is_some()) {
+                        if !(k == P_CODE && shared.is_some()) && !(k == P_MEM && mem_base.is_some()) {
                             sh.pools[k].free(got[k], self.sizes[k]);
                         }
                     }
@@ -488,6 +569,9 @@ impl Program {
     }
 
     fn release(&mut self) {
+        if let Some(g) = &self.group {
+            g.hold(self.slot, None);
+        }
         let Some(key) = self.code_key.take() else { return };
         if self.parked.take().is_some() {
             // swapped out: its block-RAM regions are already free and the context is
@@ -499,7 +583,9 @@ impl Program {
                 sh.code.remove(&key);
                 sh.pools[P_CODE].free(self.bases[P_CODE], self.sizes[P_CODE]);
             }
-            if self.own_mem {
+            if self.shared_mem {
+                // a thread: the memory is the main thread's
+            } else if self.own_mem {
                 drop(sh);
                 self.wpu.t.free_mem(self.bases[P_MEM] as u64);
                 self.own_mem = false;
@@ -511,7 +597,8 @@ impl Program {
         self.stop_and_ready();
         // a buffer of its own goes back to the kernel, which zeroes pages before it
         // hands them out again; a region of the window is zeroed for the next program
-        if !self.own_mem {
+        // (a thread's memory is the main thread's, which goes last)
+        if !self.own_mem && !self.shared_mem {
             self.set(r::MEM, self.sizes[P_MEM]);
             self.fill_zero(0, self.sizes[P_MEM]);
         }
@@ -527,14 +614,17 @@ impl Program {
                 }
                 continue;
             }
-            if i == P_MEM && self.own_mem {
+            if i == P_MEM && (self.own_mem || self.shared_mem) {
                 continue;
             }
             sh.pools[i].free(self.bases[i], self.sizes[i]);
         }
         drop(sh);
-        if self.own_mem {
+        if self.own_mem || self.shared_mem {
             self.set(r::MEM_BASE, 0);
+            self.set(r::MEM, 0);
+        }
+        if self.own_mem {
             self.wpu.t.free_mem(self.bases[P_MEM] as u64);
             self.own_mem = false;
         }
@@ -544,11 +634,16 @@ impl Program {
     }
 
     fn stop_and_ready(&self) {
-        if self.reg(r::STATE) == S_RUNNING {
-            self.set(r::CMD, CMD_HALT);
-            self.wpu.wait_stop(self.ctx, Duration::from_secs(1));
+        stop_ctx(&*self.wpu.t, self.ctx);
+    }
+
+    /// WPU_MGR_TRACE: a thread's starts and stops with its context's registers.
+    fn tlog(&self, what: std::fmt::Arguments) {
+        if trace() {
+            let g = |o| self.reg(o);
+            eprintln!("[thr s{} c{}] {what}: st {} pc {:#x} sp {} csp {} fp {} gen {}", self.slot, self.ctx,
+                      g(r::STATE), g(r::PC), g(r::SP), g(r::CSP), g(r::FP), g(r::GEN));
         }
-        self.set(r::STATE, S_READY);
     }
 
     // ------------------------------------------------------------ registers
@@ -581,6 +676,7 @@ impl Program {
         if self.parked.is_some() {
             return Err("already parked".into());
         }
+        self.tlog(format_args!("park"));
         let st = self.reg(r::STATE);
         let state = match st {
             S_HALTED | S_PREEMPTED => S_HALTED,
@@ -614,6 +710,9 @@ impl Program {
             eprintln!("[park] ctx {} state {} pc {:#x} sp {} csp {} stack {} table {} bases {:?}", self.ctx, pk.state,
                       g(r::PC), g(r::SP), g(r::CSP), pk.stack.len(), pk.table.len(), self.bases);
         }
+        if let Some(g) = &self.group {
+            g.hold(self.slot, None);
+        }
         self.parked = Some(pk);
         self.swaps += 1;
         Ok(self.ctx)
@@ -646,6 +745,9 @@ impl Program {
         self.ctx = ctx;
         self.rbase = REG | CTX_REGS | ctx << 8;
         self.stop_and_ready();
+        if let Some(g) = &self.group {
+            g.hold(self.slot, Some(ctx));
+        }
         for (i, &(_, _, breg)) in POOL_REGS.iter().enumerate() {
             self.set(breg, self.bases[i]); // also clears the region's limit
         }
@@ -659,11 +761,14 @@ impl Program {
         if pk.state != S_READY {
             self.set(r::STATE, pk.state);
         }
+        // MEM as saved: `go` raises it to the program's if a thread grew it meanwhile
+        self.mem_seen = pk.regs.iter().find(|x| x.0 == r::MEM).map_or(0, |x| x.1);
         if std::env::var_os("WPU_SWAP_CHECK").is_some() {
             self.swap_check(&pk);
         }
         self.generation = self.reg(r::GEN);
         self.since = Instant::now();
+        self.tlog(format_args!("unparked"));
         Ok(())
     }
 
@@ -819,25 +924,40 @@ impl Program {
             self.set(r::FUEL_HI, (f >> 32) as u32);
         }
         self.set(r::ENTRY, entry);
-        self.set(r::CMD, CMD_INVOKE);
+        self.go(CMD_INVOKE);
         self.generation = self.reg(r::GEN);
         self.t_go = None;
         loop {
             // a HALT is sent once; `pausing` tells a pause from a cancel when the
             // context stops HALTED. A HALT that loses to a host call (or the end) is
             // dropped by the core when it stops; the pause is retried after it.
-            // `yielding`: halted to give the context to a waiting program (D-072)
+            // `yielding`: halted to give the context to a waiting program (D-072).
+            // A HALT that loses to a wait without a timeout (R2) is dropped too: the
+            // context stays live, WAITING. A wait found at a tick while the context is
+            // wanted (or the owner is stopped) is parked (`park_waiter`): waiting
+            // threads go before running ones, which get their slice (D-077).
             let (mut halting, mut pausing, mut yielding) = (false, false, false);
-            while !self.wpu.wait_stop(self.ctx, Duration::from_millis(100)) {
-                if halting {
-                    continue;
-                }
-                if host.cancelled() {
-                    if !pausing && !yielding {
-                        self.set(r::CMD, CMD_HALT);
+            while !self.wpu.wait_stop(self.ctx, TICK) {
+                let st = self.reg(r::STATE);
+                if halting || host.cancelled() {
+                    // again every tick: a HALT (or a waiter's freeze) the core dropped
+                    match st {
+                        S_RUNNING => self.set(r::CMD, CMD_HALT),
+                        S_WAITING => self.set(r::STATE, S_HALTED),
+                        _ => {}
                     }
                     halting = true;
-                } else if !pausing && !yielding {
+                    continue;
+                }
+                if st == S_WAITING {
+                    (pausing, yielding) = (false, false);
+                    if (host.paused() || host.contended())
+                        && let Some(o) = self.park_waiter(host)? {
+                        return Ok(o);
+                    }
+                    continue;
+                }
+                if !pausing && !yielding {
                     if host.paused() {
                         self.set(r::CMD, CMD_HALT);
                         pausing = true;
@@ -857,36 +977,50 @@ impl Program {
                 }
             }
             let st = self.reg(r::STATE);
+            self.tlog(format_args!("stop"));
             match st {
-                S_HALTED if (pausing || yielding) && !halting => {
+                S_HALTED if halting => return Ok(Outcome::Halted),
+                S_HALTED if pausing || yielding => {
                     if yielding {
                         self.park_out(host)?;
                     }
                     // a stopped owner: wait, giving the context to others meanwhile;
                     // gone first (a dead owner is no longer stopped either)
-                    while pausing {
-                        if host.cancelled() {
-                            return Ok(Outcome::Halted);
-                        }
-                        if !host.paused() {
-                            break;
-                        }
+                    while pausing && !host.cancelled() && host.paused() {
                         if !self.is_parked() && host.contended() {
                             self.park_out(host)?;
                         }
                         std::thread::sleep(Duration::from_millis(100));
                     }
+                    if host.cancelled() {
+                        return Ok(Outcome::Halted);
+                    }
                     if self.is_parked() && !self.park_in(host)? {
                         return Ok(Outcome::Halted);
                     }
-                    self.set(r::CMD, CMD_RESUME | self.generation << 16);
+                    self.go(CMD_RESUME | self.generation << 16);
+                }
+                // halted by another thread's memory.grow (R2): on once it is done
+                S_HALTED if !self.group().ended() && !host.cancelled() => {
+                    self.go(CMD_RESUME | self.generation << 16);
+                }
+                // a wait with a timeout (R2): the manager keeps its deadline
+                S_WAITING => {
+                    let sp = self.reg(r::SP);
+                    let ns = self.rd64_block(self.region(P_STACK) + 8 * (sp + 1), 1)[0] as i64;
+                    let deadline = Instant::now() + Duration::from_nanos(ns.clamp(0, MAX_WAIT_NS) as u64);
+                    let g = self.group().clone();
+                    g.keep_timed(self.slot, self.reg(r::WAIT_PA), deadline);
+                    if let Some(o) = self.kept_wait(host, &g)? {
+                        return Ok(o);
+                    }
                 }
                 S_HOSTCALL => match self.hostcall(host)? {
                     None => {
                         if self.prof.is_some() {
                             self.cyc_go = self.reg(r::CYC_LO);
                         }
-                        self.set(r::CMD, CMD_RESUME | self.generation << 16);
+                        self.go(CMD_RESUME | self.generation << 16);
                         if self.prof.is_some() {
                             self.t_go = Some(match self.t_res.take() {
                                 Some(t) => self.prof_add(6, t),
@@ -906,6 +1040,115 @@ impl Program {
                 _ => return Err(format!("context {}: unexpected state {st}", self.ctx)),
             }
         }
+    }
+
+    /// Start the context: `cmd` is INVOKE, RESUME or WAKE. Under `world` read, so no
+    /// thread's memory.grow runs meanwhile, and with the program's memory size.
+    fn go(&mut self, cmd: u32) {
+        let g = self.group().clone();
+        let _w = g.world.read().unwrap();
+        self.sync_mem(&g);
+        self.tlog(format_args!("go {cmd:#x}"));
+        self.set(r::CMD, cmd);
+    }
+
+    /// MEM up to the program's (another thread grew it while this one was out of its
+    /// context, or since it read it); under `world` read.
+    fn sync_mem(&mut self, g: &Group) {
+        let m = g.mem();
+        if m != self.mem_seen {
+            self.set(r::MEM, m);
+            self.mem_seen = m;
+        }
+    }
+
+    /// A wait without a timeout that lasts while the context is wanted, or while its
+    /// owner is stopped (R2, D-080): frozen (HALTED written to its STATE) and kept by
+    /// the group, which set SWAIT first so that a notify on its address stops to the
+    /// host; then parked. The core takes a STATE write in any state but RUNNING, so
+    /// the program's other contexts are halted first (`world` written: none starts
+    /// meanwhile): only a notify of theirs can wake the wait, and a woken one could
+    /// have stopped again (a host call, the end) by the time of the write. Ok(None):
+    /// it goes on (a notify woke it before the freeze, or after).
+    fn park_waiter(&mut self, host: &mut dyn Host) -> Result<Option<Outcome>, String> {
+        let g = self.group().clone();
+        let (t, rbase) = (self.wpu.t.clone(), self.rbase);
+        let frozen = {
+            let _w = g.world.write().unwrap();
+            g.park_wait(self.slot, &mut || {
+                if t.read(rbase | r::STATE) != S_WAITING {
+                    return None;
+                }
+                let pa = t.read(rbase | r::WAIT_PA);
+                t.write(rbase | r::STATE, S_HALTED);
+                // dropped while the core still has the context loaded
+                (t.read(rbase | r::STATE) == S_HALTED).then_some(pa)
+            })
+        };
+        self.tlog(format_args!("freeze {frozen}"));
+        if !frozen {
+            return Ok(None);
+        }
+        self.park_out(host)?;
+        self.kept_wait(host, &g)
+    }
+
+    /// Wait for a kept wait's end (R2): a notify through the host (0) or the deadline
+    /// (2). A wait still in its context (one with a timeout) is parked meanwhile if
+    /// the context is wanted. Then it goes on: the result at stack[SP-1], WAKE (or,
+    /// frozen, RESUME; parked, after a context again). Some: the program ends.
+    fn kept_wait(&mut self, host: &mut dyn Host, g: &Arc<Group>) -> Result<Option<Outcome>, String> {
+        let slot = self.slot;
+        let mut err = None;
+        let r = g.await_wake(slot, &mut || {
+            if host.cancelled() {
+                return false;
+            }
+            if !self.is_parked() && host.contended() {
+                let (t, rbase) = (self.wpu.t.clone(), self.rbase);
+                g.park_timed(slot, &mut || {
+                    t.write(rbase | r::STATE, S_HALTED);
+                    t.read(rbase | r::STATE); // frozen before a notify can look
+                });
+                if let Err(e) = self.park_out(host) {
+                    err = Some(e);
+                    return false;
+                }
+            }
+            true
+        });
+        if let Some(e) = err {
+            return Err(e);
+        }
+        let Some(res) = r else { return Ok(Some(Outcome::Halted)) };
+        if self.is_parked() {
+            g.woken(slot, &mut || {});
+            if !self.park_in(host)? {
+                return Ok(Some(Outcome::Halted));
+            }
+            if res != 0 {
+                let sp = self.reg(r::SP);
+                self.wr64_block(self.region(P_STACK) + 8 * (sp - 1), &[res as u64]);
+            }
+            self.go(CMD_RESUME | self.generation << 16);
+            return Ok(None);
+        }
+        // still WAITING in its context: WAKE under the group's lock (a notify must not
+        // find it waiting with its wait no longer kept) and `world` read
+        let _w = g.world.read().unwrap();
+        self.sync_mem(g);
+        let (t, rbase, stack, gn) = (self.wpu.t.clone(), self.rbase, self.region(P_STACK), self.generation);
+        g.woken(slot, &mut || {
+            if res != 0 {
+                let sp = t.read(rbase | r::SP);
+                t.write(stack + 8 * (sp - 1), res);
+                t.write(stack + 8 * (sp - 1) + 4, 0);
+            }
+            t.write(rbase | r::CMD, CMD_WAKE | gn << 16);
+            t.read(rbase | r::STATE); // the WAKE has reached the core
+        });
+        self.tlog(format_args!("woken {res}"));
+        Ok(None)
     }
 
     /// Serve the host call the context stopped in. Some(outcome): the program ends.
@@ -1036,19 +1279,41 @@ impl Program {
         let sp = if hc >> 16 != 0xFFFF { hc >> 16 } else { self.reg(r::SP) };
         let slots = self.region(P_STACK) + 8 * sp;
         if hc & 3 == HC_GROW {
-            // memory.grow: the manager's policy is the program's page limit
+            // memory.grow: the manager's policy is the program's page limit. With
+            // threads (R2) the others halt first (`world` written: none starts
+            // meanwhile) and all get the new size before any goes on
             let delta = self.wpu.t.read(slots);
-            let mem = self.reg(r::MEM);
+            let g = self.group().clone();
+            let _w = g.world.write().unwrap();
+            let mem = g.mem();
             let pages = mem / PAGE as u32;
             let res = if pages as u64 + delta as u64 <= self.mem_max_pages as u64 {
                 let new = mem + delta * PAGE as u32;
-                self.set(r::MEM, new);
-                self.fill_zero(mem, new - mem);
+                if delta > 0 {
+                    self.set(r::MEM, new);
+                    self.mem_seen = new;
+                    self.fill_zero(mem, new - mem);
+                    // the zero fill (through the cache) ends before anyone sees the
+                    // new pages: a host call of another thread may write them next
+                    while self.wpu.g(g::FILL_BUSY) != 0 {}
+                    g.grow(self.slot, new);
+                }
                 pages
             } else {
                 u32::MAX
             };
             self.wr64_block(slots, &[res as u64]);
+            self.host_ns += t0.elapsed().as_nanos() as u64;
+            return Ok(None);
+        }
+        if hc & 3 == HC_NOTIFY {
+            // the rest of a notify (R2): the core woke WAIT_INFO[12:8] waiters and
+            // left the count's rest to the host (waits it keeps: timed, or parked);
+            // the result is the total
+            let count = self.wpu.t.read(slots + 8);
+            let woken = self.reg(r::WAIT_INFO) >> 8 & 31;
+            let n = if count > woken { self.group().notify(self.reg(r::WAIT_PA), count - woken) } else { 0 };
+            self.wr64_block(slots, &[(woken + n) as u64]);
             self.host_ns += t0.elapsed().as_nanos() as u64;
             return Ok(None);
         }
@@ -1065,6 +1330,13 @@ impl Program {
         let args = self.read_args(idx, slots, nargs);
         if let Some(t) = self.t_stop.take() {
             self.prof_add(1, t);
+        }
+        if Some(idx) == self.spawn_idx {
+            // wasi.thread-spawn (R2): the host starts the thread; its id, or -1
+            let tid = host.spawn(self.seed(), args.first().copied().unwrap_or(0) as u32);
+            self.wr64_block(slots, &[tid as u32 as u64]);
+            self.host_ns += t0.elapsed().as_nanos() as u64;
+            return Ok(None);
         }
         if idx == regs::image::BULK_IMPORT {
             let r = self.bulk(&args);
@@ -1144,6 +1416,30 @@ impl Drop for Program {
     fn drop(&mut self) {
         self.release();
     }
+}
+
+/// Stop context `ctx` and make it READY, whatever it does: HALT while it runs, then
+/// READY written (to a waiter too; a notify that wakes it first makes it RUNNING and
+/// the core drops the write, so try again). False if it does not stop within 1 s.
+pub fn stop_ctx(t: &dyn Transport, ctx: u32) -> bool {
+    let a = REG | CTX_REGS | ctx << 8;
+    let end = Instant::now() + Duration::from_secs(1);
+    loop {
+        match t.read(a | r::STATE) {
+            S_READY => return true,
+            S_RUNNING => t.write(a | r::CMD, CMD_HALT),
+            _ => t.write(a | r::STATE, S_READY),
+        }
+        if Instant::now() > end {
+            return false;
+        }
+    }
+}
+
+/// The import that starts a thread (`wasi.thread-spawn`, wasi-threads): its index.
+pub fn spawn_import(img: &Image) -> Option<u32> {
+    img.imports.iter().find(|i| i.module == crate::threads::SPAWN_MODULE && i.name == crate::threads::SPAWN)
+        .map(|i| i.wasm_index)
 }
 
 /// Table entries to reserve: the table's size, or its declared maximum when it may
@@ -1271,42 +1567,29 @@ impl<'a> Mem<'a> {
             self.p.wpu.t.ddr_write(self.p.bases[P_MEM] as u64 + addr as u64, data);
             self.dirty = true;
         } else {
-            let n = data.len() as u32;
-            let (lo, hi) = (addr & !3, (addr + n + 3) & !3);
+            // byte enables at the edges (D-079): the rest of a partial word is not
+            // read and written back, since another thread may store it meanwhile
             let _port = self.p.port_at_mem();
-            let t = &self.p.wpu.t;
-            let base = MEM;
-            let mut buf = vec![0u8; (hi - lo) as usize];
-            if addr != lo {
-                buf[..4].copy_from_slice(&t.read(base + lo).to_le_bytes());
-            }
-            if (addr + n) & 3 != 0 {
-                let l = buf.len();
-                buf[l - 4..].copy_from_slice(&t.read(base + hi - 4).to_le_bytes());
-            }
-            buf[(addr - lo) as usize..(addr - lo + n) as usize].copy_from_slice(data);
-            let w: Vec<u32> = buf.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
-            t.write_block(base + lo, &w);
+            self.p.wpu.t.write_bytes(MEM + addr, data);
         }
         Ok(())
     }
 
     /// Someone wrote [addr, addr+n) of DDR directly (the worker, in its mapping): write
-    /// the same words again through the port, which updates the WPU's cache, so no
+    /// the same bytes again through the port, which updates the WPU's cache, so no
     /// invalidation is needed. A few words; the caller falls back to `mark_dirty`.
     pub fn rewrite(&mut self, addr: u32, n: u32) -> Result<(), Fault> {
         self.check(addr, n as usize)?;
         if n == 0 {
             return Ok(());
         }
-        let (lo, hi) = (addr & !3, (addr as u64 + n as u64 + 3) as u32 & !3);
-        let mut buf = vec![0u8; (hi - lo) as usize];
-        // whole words from DDR, which is current: the write buffer drained before the
-        // call, and the worker's stores completed before it answered
-        self.p.wpu.t.ddr_read(self.p.bases[P_MEM] as u64 + lo as u64, &mut buf);
-        let w: Vec<u32> = buf.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        // exactly those bytes from DDR (the worker's stores completed before it
+        // answered), with byte enables at the edges: the rest of a word may be another
+        // thread's store, which a whole-word write would undo (D-079)
+        let mut buf = vec![0u8; n as usize];
+        self.p.wpu.t.ddr_read(self.p.bases[P_MEM] as u64 + addr as u64, &mut buf);
         let _port = self.p.port_at_mem();
-        self.p.wpu.t.write_block(MEM + lo, &w);
+        self.p.wpu.t.write_bytes(MEM + addr, &buf);
         Ok(())
     }
 

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -18,6 +19,9 @@ from wpu.isa import Trap
 from wpu.model import TrapError
 from wpu.threads import Deadlock, Threads
 from wpu.wasi import Wasi
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from daemon_threads import PROGRAMS as DAEMON_PROGRAMS  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 WASI_SDK = Path("/opt/wasi-sdk")
@@ -326,3 +330,18 @@ def test_partial_words_use_byte_enables():
         DeviceMemory(Dev(t)).write(addr, data)
         want[addr:addr + n] = data
         assert t.m == want and t.partial <= 2, (addr, n)
+
+
+# ---------------------------------------------------------------- the daemon's programs
+@pytest.mark.parametrize("name", sorted(DAEMON_PROGRAMS))
+def test_daemon_programs_on_the_model(name):
+    """The threaded programs the daemon runs (tests/sw/daemon_threads.py) end as they
+    say on the model: their exit status, or their trap."""
+    wat, code, err = DAEMON_PROGRAMS[name]
+    th = _threads(wat, max_threads=32, quantum=64)
+    if code == 128:
+        with pytest.raises(TrapError) as e:
+            th.run()
+        assert e.value.code.name == err
+    else:
+        assert th.run() == code

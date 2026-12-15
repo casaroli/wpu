@@ -58,6 +58,10 @@ pub struct Wasi {
     pub fs: Option<crate::fs::Fs>,
     pub calls: HashMap<&'static str, u64>,
     start: Instant,
+    /// poll_oneoff leaves its sleep in `nap` instead of sleeping (threads, R2: the
+    /// caller sleeps without holding the Wasi others use)
+    pub defer_sleep: bool,
+    nap: Option<Duration>,
 }
 
 impl Wasi {
@@ -67,7 +71,18 @@ impl Wasi {
             env: env.into_iter().map(|(k, v)| format!("{k}={v}").into_bytes()).collect(),
             stdin, stdin_pos: 0, stdin_fd: None, stdout, stderr, clock: None, random: None,
             bound: HashMap::new(), fs: None, calls: HashMap::new(), start: Instant::now(),
+            defer_sleep: false, nap: None,
         }
+    }
+
+    /// The sleep the last call left to its caller (`defer_sleep`).
+    pub fn take_nap(&mut self) -> Option<Duration> {
+        self.nap.take()
+    }
+
+    /// Host call `idx` with `args` reads stdin live (it may block): its descriptor.
+    pub fn reads_stdin(&self, idx: u32, args: &[u64]) -> Option<i32> {
+        (self.bound.get(&idx) == Some(&"fd_read") && args.first() == Some(&0)).then_some(self.stdin_fd).flatten()
     }
 
     /// Bind host-call indexes to WASI functions by name (a worker gets them from the
@@ -279,7 +294,11 @@ impl Wasi {
                     m.write(events.wrapping_add(32 * i), &ev)?;
                 }
                 if wait > 0 {
-                    std::thread::sleep(Duration::from_nanos(wait));
+                    if self.defer_sleep {
+                        self.nap = Some(Duration::from_nanos(wait));
+                    } else {
+                        std::thread::sleep(Duration::from_nanos(wait));
+                    }
                 }
                 m.put32(a32(3), n)?;
                 SUCCESS

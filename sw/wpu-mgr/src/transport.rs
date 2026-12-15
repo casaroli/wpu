@@ -8,7 +8,18 @@ use std::net::TcpStream;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use crate::regs::{CTX_REGS, REG, S_RUNNING, r};
+use crate::regs::{CTX_REGS, REG, S_RUNNING, S_WAITING, r};
+
+/// Is a context live, as the core's o_run says: RUNNING, or WAITING for a notify the
+/// core delivers (a wait without a timeout, R2). One that is not waits for the host.
+pub fn live<T: Transport + ?Sized>(t: &T, ctx: u32) -> bool {
+    let base = REG | CTX_REGS | ctx << 8;
+    match t.read(base | r::STATE) {
+        S_RUNNING => true,
+        S_WAITING => t.read(base | r::WAIT_INFO) & 1 == 0,
+        _ => false,
+    }
+}
 
 pub trait Transport: Send + Sync {
     fn read(&self, addr: u32) -> u32;
@@ -21,6 +32,32 @@ pub trait Transport: Send + Sync {
     fn write_block(&self, addr: u32, words: &[u32]) {
         for (i, w) in words.iter().enumerate() {
             self.write(addr + 4 * i as u32, *w);
+        }
+    }
+    /// One word write with byte enables `be` (linear memory only, D-079: the other
+    /// bytes of the word are left as they are, which another thread may store).
+    fn write_be(&self, addr: u32, v: u32, be: u32);
+    /// Bytes into the host port's linear-memory region: whole words as words, the rest
+    /// with byte enables, so no other byte of a word is written (D-079).
+    fn write_bytes(&self, addr: u32, data: &[u8]) {
+        let part = |a: u32, d: &[u8]| {
+            // at most one word's bytes, from a
+            let mut w = [0u8; 4];
+            w[(a & 3) as usize..(a & 3) as usize + d.len()].copy_from_slice(d);
+            self.write_be(a & !3, u32::from_le_bytes(w), ((1u32 << d.len()) - 1) << (a & 3));
+        };
+        let head = (((4 - (addr & 3)) & 3) as usize).min(data.len());
+        if head > 0 {
+            part(addr, &data[..head]);
+        }
+        let mid = (data.len() - head) / 4 * 4;
+        if mid > 0 {
+            let w: Vec<u32> = data[head..head + mid].chunks(4)
+                .map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+            self.write_block(addr + head as u32, &w);
+        }
+        if head + mid < data.len() {
+            part(addr + (head + mid) as u32, &data[head + mid..]);
         }
     }
     /// The low words of n 64-bit slots from addr (32-bit host-call arguments).
@@ -54,12 +91,11 @@ pub trait Transport: Send + Sync {
     fn code_area(&self) -> Option<u64> {
         None
     }
-    /// Wait until context `ctx` is not RUNNING; false on timeout.
+    /// Wait until context `ctx` is not live (`live`); false on timeout.
     fn wait_stop(&self, ctx: u32, timeout: Duration) -> bool {
-        let a = REG | CTX_REGS | ctx << 8 | r::STATE;
         let end = Instant::now() + timeout;
         let mut spins = 0u32;
-        while self.read(a) == S_RUNNING {
+        while live(self, ctx) {
             spins += 1;
             if spins > 2000 {
                 if Instant::now() > end {
@@ -354,6 +390,28 @@ pub mod board {
             assert!((addr as usize) < self.regs_len);
             unsafe { ptr::write_volatile(self.regs.add(addr as usize >> 2), v) }
         }
+        fn write_be(&self, addr: u32, v: u32, be: u32) {
+            // narrow stores to device memory: the AXI write carries WSTRB for exactly
+            // these bytes, which the shell passes on as byte enables (D-079)
+            assert!((addr as usize) < self.regs_len && be & 0xF != 0);
+            let p = self.regs as *mut u8;
+            let b = v.to_le_bytes();
+            match be & 0xF {
+                0xF => self.write(addr, v),
+                0x3 | 0xC => unsafe {
+                    let o = if be & 0xF == 0x3 { 0 } else { 2 };
+                    let h = u16::from_le_bytes([b[o], b[o + 1]]);
+                    ptr::write_volatile(p.add(addr as usize + o) as *mut u16, h)
+                },
+                m => {
+                    for i in 0..4 {
+                        if m >> i & 1 != 0 {
+                            unsafe { ptr::write_volatile(p.add(addr as usize + i), b[i]) }
+                        }
+                    }
+                }
+            }
+        }
         fn ddr_window(&self) -> (u64, u64) {
             (self.win_phys, self.win_len)
         }
@@ -419,6 +477,7 @@ pub mod board {
 ///   'D' off:u64 n       -> n bytes      'E' off:u64 n bytes     -> 'k'
 ///   'S' ctx timeout_ms  -> u8 stopped   'I'                     -> base:u64 size:u64
 ///   'B' addr n          -> n u32        'K' addr n u32...       -> 'k'
+///   'P' addr value be   -> 'k' (a write with byte enables, linear memory)
 pub struct Sim {
     s: Mutex<TcpStream>,
     window: (u64, u64),
@@ -450,6 +509,9 @@ fn le32(v: u32) -> [u8; 4] {
     v.to_le_bytes()
 }
 
+/// The longest stop wait one request asks the simulation for, in simulated ms.
+const SIM_WAIT_MS: u32 = 1;
+
 impl Transport for Sim {
     fn read(&self, addr: u32) -> u32 {
         let mut b = [0u8; 4];
@@ -460,6 +522,12 @@ impl Transport for Sim {
         let mut a = le32(addr).to_vec();
         a.extend_from_slice(&le32(v));
         self.req(b"W", &a, &mut [0u8; 1]);
+    }
+    fn write_be(&self, addr: u32, v: u32, be: u32) {
+        let mut a = le32(addr).to_vec();
+        a.extend_from_slice(&le32(v));
+        a.extend_from_slice(&le32(be));
+        self.req(b"P", &a, &mut [0u8; 1]);
     }
     fn read_block(&self, addr: u32, out: &mut [u32]) {
         let mut a = le32(addr).to_vec();
@@ -500,8 +568,11 @@ impl Transport for Sim {
         self.req(b"E", &a, &mut [0u8; 1]);
     }
     fn wait_stop(&self, ctx: u32, timeout: Duration) -> bool {
+        // the timeout is simulated time, and the simulation serves one request at a
+        // time: at most 1 ms (100,000 cycles), so the manager's other threads (a
+        // program's threads, R2) get their turn; the caller's tick comes sooner
         let mut a = le32(ctx).to_vec();
-        a.extend_from_slice(&le32(timeout.as_millis().min(u32::MAX as u128) as u32));
+        a.extend_from_slice(&le32(timeout.as_millis().clamp(1, SIM_WAIT_MS as u128) as u32));
         let mut b = [0u8; 1];
         self.req(b"S", &a, &mut b);
         b[0] != 0
@@ -521,5 +592,63 @@ mod tests {
         assert_eq!(cma_pinned("cma=256M"), None);            // not pinned
         assert_eq!(cma_pinned("quiet"), None);
         assert_eq!(cma_pinned("cma=64M@0x1000 cma=128M@0x2000"), Some((0x2000, 128 << 20))); // the last wins
+    }
+}
+
+#[cfg(test)]
+mod byte_enables {
+    use super::Transport;
+    use std::sync::Mutex;
+
+    /// Memory that takes word writes and byte-enabled writes; any read fails the test
+    /// (a partial word must never be read and written back whole, D-079).
+    struct Fake {
+        m: Mutex<Vec<u8>>,
+        partial: Mutex<u32>,
+    }
+
+    impl Transport for Fake {
+        fn read(&self, _addr: u32) -> u32 {
+            panic!("write_bytes read memory")
+        }
+        fn write(&self, addr: u32, v: u32) {
+            assert_eq!(addr & 3, 0);
+            self.m.lock().unwrap()[addr as usize..addr as usize + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        fn write_be(&self, addr: u32, v: u32, be: u32) {
+            assert_eq!(addr & 3, 0);
+            assert!(be != 0 && be != 0xF && be < 16, "byte enables {be:#x}");
+            *self.partial.lock().unwrap() += 1;
+            let mut m = self.m.lock().unwrap();
+            for i in 0..4 {
+                if be >> i & 1 == 1 {
+                    m[addr as usize + i] = v.to_le_bytes()[i];
+                }
+            }
+        }
+        fn ddr_window(&self) -> (u64, u64) {
+            (0, 0)
+        }
+        fn ddr_read(&self, _off: u64, _buf: &mut [u8]) {}
+        fn ddr_write(&self, _off: u64, _data: &[u8]) {}
+    }
+
+    #[test]
+    fn write_bytes_touches_only_its_bytes() {
+        for addr in 0..8u32 {
+            for n in 0..20usize {
+                let f = Fake { m: Mutex::new(vec![0xEE; 40]), partial: Mutex::new(0) };
+                let data: Vec<u8> = (0..n as u8).map(|i| i + 1).collect();
+                f.write_bytes(addr, &data);
+                let m = f.m.lock().unwrap();
+                for (i, &b) in m.iter().enumerate() {
+                    let inside = i >= addr as usize && i < addr as usize + n;
+                    let want = if inside { data[i - addr as usize] } else { 0xEE };
+                    assert_eq!(b, want, "addr {addr} n {n} byte {i}");
+                }
+                // at most a partial word at each end
+                assert!(*f.partial.lock().unwrap() <= 2);
+            }
+        }
     }
 }

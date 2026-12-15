@@ -12,7 +12,7 @@
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::regs::{CTX_REGS, REG, S_RUNNING, g, r};
+use crate::regs::{REG, g};
 use crate::transport::Transport;
 
 struct State {
@@ -89,10 +89,11 @@ impl Irq {
     }
 
     fn running(&self, ctx: u32) -> bool {
-        self.t.read(REG | CTX_REGS | ctx << 8 | r::STATE) == S_RUNNING
+        crate::transport::live(&*self.t, ctx)
     }
 
-    /// Wait until context `ctx` is not RUNNING: spin, then sleep on the interrupt.
+    /// Wait until context `ctx` is not live (RUNNING, or WAITING without a timeout:
+    /// o_run): spin, then sleep on the interrupt.
     /// False after `timeout`.
     pub fn wait_stop(&self, ctx: u32, timeout: Duration) -> bool {
         let t0 = Instant::now();

@@ -15,7 +15,7 @@
 #   make board-wasi    R1: run unmodified WASI programs, several tenants at once, on the board
 #   make board-mgr     R1: the same demo, and the host-call benchmark, under the native manager
 #   make board-mgrd    R1: install wpu-mgrd, wpu-run and binfmt_misc: ./prog.wasm on the board
-#   make board-daemon  R1: check the installed daemon against the model (swaps, Ctrl-Z, kills)
+#   make board-daemon  R1/R2: check the installed daemon against the model (swaps, Ctrl-Z, kills, threads)
 #   make board-demo    R1: the demo (docs/demo.md): Wasmtime, WAMR and the WPU side by side
 #   make board-bench   M5: the benchmarks against Wasm3, WAMR and native code
 #   make riscv-compare the RISC-V comparison: Ibex (RV32IMC) running WAMR, Wasm3 and native code,
@@ -204,7 +204,7 @@ board-mgrd: $(WPU_OUT)/wpu.bit $(MGR_BIN) $(MGRD_DEMO)
 # program alone, all at once with more programs than contexts (swapping), stdin
 # waits, Ctrl-Z and kills. The gate for software-only changes to wpu-mgrd/wpu-run;
 # the simulation (tests/rtl/test_mgr.py) stays the gate for RTL changes.
-board-daemon: board-mgrd $(BOARD_DIR)/wasi/bench/writes.wasm
+board-daemon: board-mgrd $(BOARD_DIR)/wasi/bench/writes.wasm $(THREAD_PROGS)
 	.venv/bin/python tools/board/daemon_check.py --board $(BOARD)
 .PHONY: board-daemon
 

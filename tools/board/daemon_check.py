@@ -10,9 +10,14 @@ The gate for software-only changes to the daemon and wpu-run; the simulation
    - all at once, several copies, more programs than contexts (swapping), the
      `hello`s waiting for their stdin (parked);
    - Ctrl-Z: one program stopped and continued, one killed while stopped;
-   - one more run after the kills (the contexts came back).
-3. Every output and status equal to the model's; the daemon's log: swaps happened,
-   the stopped one was paused and continued, the killed one halted, no errors.
+   - one more run after the kills (the contexts came back);
+   - threads (R2): the threaded programs of tests/sw/daemon_threads.py and pthreads
+     (C, wasi-libc) and Rust std threads, each alone, then together with more threads than contexts and
+     an R1 program beside them.
+3. Every output and status equal to the model's (threaded programs: the status
+   each program computes from its own checks; pthreads: its exact output); the
+   daemon's log: swaps happened, waits were kept, the stopped one was paused and
+   continued, the killed one halted, no errors.
 
     python3 tools/board/daemon_check.py [--board xilinx@192.168.3.1] [--copies 3]
 """
@@ -28,7 +33,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT / "sw")]
+sys.path[:0] = [str(ROOT / "sw"), str(ROOT / "tests" / "sw")]
 PROGS = ROOT / "build" / "board" / "wasi"
 OUT = ROOT / "build" / "board-daemon"
 REMOTE = "/tmp/wpu-daemon-check"
@@ -59,6 +64,33 @@ def cases() -> list[tuple[str, str, list[str], bytes]]:
         ("segments", "segments", [], b""),      # ends in a trap
         ("snoop", "snoop", [], b""),            # ends in a trap
     ]
+
+
+def _work(i: int) -> int:
+    x = i
+    for _ in range(16):
+        x = (x * 6364136223846793005 + 1442695040888963407) & (1 << 64) - 1
+    return x >> 40
+
+
+def pthreads_out(t: int, n: int) -> bytes:
+    """What tests/wasi/pthreads.c prints for T workers and N items."""
+    return f"{t} threads, {n} items ({n} by the workers): sum {sum(_work(i) for i in range(n))}, correct\n".encode()
+
+
+def thread_cases() -> list[tuple[str, str, list[str], int, str, bytes | None, list[str]]]:
+    """(name, program, arguments, status, text in stderr, output or None, wpu-run
+    options): R2."""
+    from daemon_threads import PROGRAMS
+    cs = [(name, name, [], code, err, None, []) for name, (_, code, err) in PROGRAMS.items()]
+    cs += [("pthreads-4", "pthreads", ["4", "2000"], 0, "", pthreads_out(4, 2000), []),
+           ("pthreads-12", "pthreads", ["12", "20000"], 0, "", pthreads_out(12, 20000), [])]
+    # Rust std threads (tests/wasi/threads): channels, a Mutex<HashMap>, a barrier.
+    # Each thread's stack (std's default, 2 MiB) comes from the program's memory, so
+    # 8 need more than the default share (14 MiB): it asks for 32 MiB
+    rust = f"8 threads, 1000 items: sum {sum(_work(i) for i in range(1000))}, correct\n".encode()
+    cs += [("rust-threads", "threads", ["8", "1000"], 0, "", rust, ["--pages", "512"])]
+    return cs
 
 
 def wasm_of(prog: str) -> Path:
@@ -98,7 +130,7 @@ echo $? > res/$tag-$name.rc
 """
 
 
-def board_script(cs, copies: int, nctx_hint: int) -> str:
+def board_script(cs, copies: int, nctx_hint: int, tcs) -> str:
     """The shell script that runs everything on the board into $REMOTE/res."""
     env = " ".join(f"{k}={shlex.quote(v)}" for k, v in ENV.items())
     run = f"env -i {env}"
@@ -138,6 +170,18 @@ def board_script(cs, copies: int, nctx_hint: int) -> str:
               "echo $v > res/stopped.pid; echo $k > res/killed.pid",
               "# 4. one more after the kills",
               "bash one.sh after primes primes 20000",
+              "# 5. threads (R2): each alone, then all at once beside an R1 program"]
+    def thr(tag: str, name: str, prog: str, args: list[str], opts: list[str]) -> str:
+        if not opts:
+            return f"bash one.sh {tag} {name} {prog} {' '.join(args)}"
+        # wpu-run with options (binfmt_misc passes none)
+        return (f"( {run} /usr/local/bin/wpu-run {' '.join(opts)} ./{prog}.wasm {' '.join(args)} < in/{name} "
+                f"> res/{tag}-{name}.out 2> res/{tag}-{name}.err; echo $? > res/{tag}-{name}.rc )")
+    for name, prog, args, *_, opts in tcs:
+        lines.append(thr("thr", name, prog, args, opts))
+    for name, prog, args, *_, opts in tcs:
+        lines.append(thr("thrmany", name, prog, args, opts) + " &")
+    lines += ["bash one.sh thrmany primes primes 20000 &", "wait",
               'sudo journalctl -u wpu-mgrd --since "$since" --no-pager -o cat > res/daemon.log',
               "systemctl is-active wpu-mgrd > res/active.txt"]
     return "\n".join(lines) + "\n"
@@ -149,6 +193,7 @@ def main() -> int:
     ap.add_argument("--copies", type=int, default=3)
     a = ap.parse_args()
     cs = cases()
+    tcs = thread_cases()
     t0 = time.time()
     want = {name: expect(prog, args, stdin) for name, prog, args, stdin in cs}
     print(f"model: {len(cs)} cases ready ({time.time() - t0:.0f} s)")
@@ -160,12 +205,19 @@ def main() -> int:
         (stage / "in" / name).write_bytes(stdin)
         (stage / f"{prog}.wasm").write_bytes(wasm_of(prog).read_bytes())
         (stage / f"{prog}.wasm").chmod(0o755)
-    (stage / "run.sh").write_text(board_script(cs, a.copies, 8))
+    from daemon_threads import write
+    tw = write(OUT / "threads")
+    for name, prog, *_ in tcs:
+        (stage / "in" / name).write_bytes(b"")
+        src = tw[prog] if prog in tw else wasm_of(prog)
+        (stage / f"{prog}.wasm").write_bytes(src.read_bytes())
+        (stage / f"{prog}.wasm").chmod(0o755)
+    (stage / "run.sh").write_text(board_script(cs, a.copies, 8, tcs))
     (stage / "one.sh").write_text(ONE.format(env=" ".join(f"{k}={shlex.quote(v)}" for k, v in ENV.items())))
     subprocess.run(["ssh", a.board, f"rm -rf {REMOTE} && mkdir -p {REMOTE}"], check=True)
     subprocess.run(["rsync", "-a", f"{stage}/", f"{a.board}:{REMOTE}/"], check=True)
     t1 = time.time()
-    subprocess.run(["ssh", a.board, f"bash {REMOTE}/run.sh"], check=True, timeout=1800)
+    subprocess.run(["ssh", a.board, f"bash {REMOTE}/run.sh"], check=True, timeout=2400)
     print(f"board: ran in {time.time() - t1:.0f} s")
     res = OUT / "res"
     subprocess.run(["rm", "-rf", str(res)], check=True)
@@ -173,11 +225,22 @@ def main() -> int:
 
     bad: list[str] = []
     n = 0
+    tw = {name: (code, err, o) for name, _, _, code, err, o, _ in tcs}
     for out in sorted(res.glob("*.out")):
         tag, name = out.stem.split("-", 1)
         rc_f = out.with_suffix(".rc")
         if tag.startswith("stop"):
             continue                                  # checked below
+        if tag.startswith("thr") and name in tw:
+            n += 1
+            code, msg, o = tw[name]
+            rc = int(rc_f.read_text()) if rc_f.exists() else None
+            err = out.with_suffix(".err").read_text(errors="replace")
+            if rc != code or msg not in err:
+                bad.append(f"{tag} {name}: status {rc}, want {code} {msg}; {err.strip()[-200:]}")
+            if o is not None and out.read_bytes() != o:
+                bad.append(f"{tag} {name}: output {out.read_bytes()[-120:]!r}, want {o!r}")
+            continue
         n += 1
         w = want[name]
         rc = int(rc_f.read_text()) if rc_f.exists() else None
@@ -212,13 +275,22 @@ def main() -> int:
     swaps = sum(int(ln.rsplit(", ", 1)[1].split()[0]) for ln in log if "ended:" in ln and ln.endswith(" swaps"))
     if swaps == 0:
         bad.append("no swaps: more programs than contexts should have been swapped")
+    # threads: more threads than contexts, so waits were kept (parked or timed)
+    kept = sum(int(ln.split(" waits kept")[0].rsplit(" ", 1)[1]) for ln in log if " waits kept" in ln)
+    # host calls of threaded programs whose memory went through the port (the write
+    # buffer did not drain while other threads stored): measured, not a failure
+    port = sum(int(ln.split(" host calls through the port")[0].rsplit(" ", 1)[1])
+               for ln in log if " host calls through the port" in ln)
+    if kept == 0:
+        bad.append("threads: no wait was kept by the daemon")
     for ln in log:
         if any(w in ln.lower() for w in ("error", "panick", "failed")):
             bad.append(f"daemon: {ln}")
     if (res / "active.txt").read_text().strip() != "active":
         bad.append("wpu-mgrd is not active at the end")
 
-    print(f"{n} runs checked against the model; {swaps} swaps; {(res / 'time.txt').read_text().strip()}")
+    print(f"{n} runs checked; {swaps} swaps; {kept} waits kept; {port} threaded host calls through the port; "
+          f"{(res / 'time.txt').read_text().strip()}")
     for b in bad:
         print("FAIL", b)
     print("BOARD DAEMON CHECK " + ("FAIL" if bad else "PASS"))

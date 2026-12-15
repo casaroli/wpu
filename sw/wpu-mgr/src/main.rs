@@ -31,6 +31,7 @@ mod irq;
 mod mbox;
 mod regs;
 mod sha256;
+mod threads;
 mod transport;
 mod wasi;
 mod worker;

@@ -149,7 +149,9 @@ Found on the way:
 - seccomp needs `renameat` (38) on this aarch64 musl, not only `renameat2`; the
   kernel's audit log names the syscall that was refused.
 
-`WPU_MGR_TRACE=1` prints every host call with its arguments and result to stderr.
+`WPU_MGR_TRACE=1` prints every host call with its arguments and result to stderr, and
+for threads (R2) every start, stop, park and unpark with the context's PC, SP, CSP,
+FP and GEN, and the contexts a memory.grow or a park halts.
 
 ## ./prog.wasm (D-069)
 
@@ -167,7 +169,10 @@ wpu-mgrd and wpu-run, about 1 minute (`tools/board/daemon_check.py`). Eight prog
 of each at once with the `hello`s waiting 3 s for stdin, then 10 long ones with one
 stopped and continued and one killed while stopped, then one more. Every output and
 status is compared with the Python model's (cached in `build/board-daemon/expect`),
-and the daemon's log must show swaps, the pause, the halt, and no errors. The
+and the daemon's log must show swaps, the pause, the halt, and no errors. Then the
+threaded programs (R2: `tests/sw/daemon_threads.py`, pthreads in C, Rust std
+threads) alone and all at once, each checked by its exit status or exact output,
+and the log must show waits the daemon kept. The
 simulation (`tests/rtl/test_mgr.py`, about 75 minutes) stays the gate for RTL changes
 and before a Vivado build: it checks the manager against the RTL itself, deterministic,
 with the paths the board no longer takes (memory through the mailbox).
@@ -240,3 +245,12 @@ with the paths the board no longer takes (memory through the mailbox).
   waiting for stdin give their contexts away, and Ctrl-Z parks a program while
   others wait. With `WPU_SWAP_CHECK` set the daemon reads back every swap-in and
   logs any difference (the simulation test does).
+- **Threads (R2, D-077, D-080):** a program that imports `wasi.thread-spawn` runs
+  each thread in a context of its own, from an OS thread of the daemon, up to 32
+  threads (`wpu-run --threads N`). Threads queue for contexts and swap like
+  programs. A thread waiting without a timeout is parked when another needs its
+  context (HALTED written to its STATE while the program's other contexts are
+  halted, so nothing wakes it in between), and a notify finds it through the host
+  (SWAIT). wpu-run serves each thread's calls from a thread of its own (a mailbox
+  slot each), so a blocked read does not stop another thread's output. Details:
+  `r2.md` §7.

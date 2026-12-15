@@ -219,6 +219,6 @@ feature.
   core.
 - XMPU or SMMU as a second fence for the DDR window under PYNQ (D-016).
 - Timing side channels between programs through the shared caches: R2 threads can
-  build a fine-grained timer; partition, flush or gang-schedule (`r2.md` §5,
+  build a fine-grained timer; partition, flush or gang-schedule (`r2.md` §6,
   `r1.md` §6.1).
 - How many contexts per core (block RAM; swapping makes this less pressing).

@@ -302,16 +302,36 @@ pub fn main() -> Result<u8, String> {
         crate::fix(&mut w);
     }
     w.bind_names(&s.imports);
-    serve(&mb, slice.map(|b| (b, s.slice.1)), &mut w, &|| true);
+    serve(&mb, slice.map(|b| Slice(b, s.slice.1)), &std::sync::Mutex::new(w), &|| true, 50);
     Ok(0)
 }
 
+/// The program's memory as mapped here: base and bytes.
+#[derive(Clone, Copy)]
+pub struct Slice(pub *mut u8, pub u64);
+
+// the mapping is the process's; threads serve calls against it one call at a time
+unsafe impl Send for Slice {}
+
+/// One stdin reader at a time (wpu-run with threads): it waits for input without
+/// holding the Wasi the other threads use.
+static STDIN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Wait until `fd` has input (or its end).
+fn wait_input(fd: i32) {
+    let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+    while unsafe { libc::poll(&mut p, 1, -1) } < 0
+        && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {}
+}
+
 /// Serve host calls from mailbox `mb` until QUIT, or until `alive` says the broker is
-/// gone. `slice`: the tenant's memory mapped here (base, bytes), used when the broker
-/// says DDR is current; otherwise memory goes through the broker.
-pub fn serve(mb: &Shared, slice: Option<(*mut u8, u64)>, w: &mut Wasi, alive: &dyn Fn() -> bool) {
+/// gone (checked every `ms` once idle). `slice`: the tenant's memory mapped here, used
+/// when the broker says DDR is current; otherwise memory goes through the broker.
+/// `w` may be shared with other threads serving other slots (wpu-run, R2): a call
+/// that blocks (stdin, a sleep) waits without holding it.
+pub fn serve(mb: &Shared, slice: Option<Slice>, w: &std::sync::Mutex<Wasi>, alive: &dyn Fn() -> bool, ms: i64) {
     loop {
-        if mb.wait(&[mbox::CALL, mbox::QUIT], alive) != Some(mbox::CALL) {
+        if mb.wait_tick(&[mbox::CALL, mbox::QUIT], alive, ms, &mut || {}) != Some(mbox::CALL) {
             return;
         }
         let t0 = std::time::Instant::now();
@@ -319,14 +339,26 @@ pub fn serve(mb: &Shared, slice: Option<(*mut u8, u64)>, w: &mut Wasi, alive: &d
             let m = mb.m();
             (m.idx, m.args[..(m.nargs as usize).min(mbox::MAX_ARGS)].to_vec(), m.mem_size, m.direct != 0)
         };
+        let stdin = w.lock().unwrap().reads_stdin(idx, &args);
+        let _reader = stdin.map(|fd| {
+            let g = STDIN.lock().unwrap();
+            wait_input(fd);
+            g
+        });
+        let mut w = w.lock().unwrap();
         let (r, dirty, wr) = match slice {
-            Some((base, len)) if direct && size as u64 <= len => {
+            Some(Slice(base, len)) if direct && size as u64 <= len => {
                 let mut mem = SliceMem { base, size, dirty: false, wr: Vec::new(), wr_bytes: 0 };
                 let r = w.serve(idx, &args, &mut mem);
                 (r, mem.dirty, mem.wr)
             }
-            _ => (w.serve(idx, &args, &mut BrokerMem { mb: &mb, size }), false, Vec::new()),
+            _ => (w.serve(idx, &args, &mut BrokerMem { mb, size }), false, Vec::new()),
         };
+        let nap = w.take_nap();
+        drop(w);
+        if let Some(d) = nap {
+            std::thread::sleep(d);
+        }
         let m = mb.m();
         m.dirty = dirty as u32;
         m.nw = wr.len() as u32;
@@ -467,7 +499,11 @@ const JEQ: u16 = 0x15; // BPF_JMP | BPF_JEQ | BPF_K
 #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 const RET: u16 = 0x06; // BPF_RET | BPF_K
 #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+const JSET: u16 = 0x45; // BPF_JMP | BPF_JSET | BPF_K
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 const ALLOW: u32 = 0x7fff_0000;
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+const ENOSYS: u32 = 0x0005_0000 | 38; // SECCOMP_RET_ERRNO | ENOSYS
 #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 const KILL: u32 = 0x8000_0000; // SECCOMP_RET_KILL_PROCESS
 
@@ -475,6 +511,8 @@ const KILL: u32 = 0x8000_0000; // SECCOMP_RET_KILL_PROCESS
 mod nr {
     pub const ARCH: u32 = 0xC000_00B7; // AUDIT_ARCH_AARCH64
     pub const MMAP: u32 = 222;
+    pub const CLONE: u32 = 220;
+    pub const CLONE3: u32 = 435;
     /// write, writev, futex, clock_gettime, clock_getres, clock_nanosleep, nanosleep,
     /// sched_yield, exit, exit_group, munmap, mremap, brk, madvise, mprotect,
     /// rt_sigreturn, rt_sigprocmask, sigaltstack, rt_sigaction, gettid, getpid,
@@ -490,23 +528,37 @@ mod nr {
 
 #[cfg(target_arch = "aarch64")]
 fn seccomp() -> Result<(), String> {
-    seccomp_with(&[])
+    seccomp_with(&[], false)
 }
 
 /// The filter for wpu-run (client.rs): the worker's, plus ppoll (is the daemon still
-/// there?) and recvfrom (its final message; it cannot carry file descriptors).
+/// there? stdin has input?), recvfrom (its final message; it cannot carry file
+/// descriptors) and threads (R2): clone with CLONE_THREAD only, so never a new
+/// process (the daemon takes the client's pid for its own while the socket is open).
 #[cfg(target_arch = "aarch64")]
 pub fn seccomp_client() -> Result<(), String> {
-    seccomp_with(&[73, 207])
+    seccomp_with(&[73, 207], true)
 }
 
 #[cfg(target_arch = "aarch64")]
-fn seccomp_with(extra: &[u32]) -> Result<(), String> {
+fn seccomp_with(extra: &[u32], threads: bool) -> Result<(), String> {
     let ins = |code, jt, jf, k| SockFilter { code, jt, jf, k };
     let mut f = vec![ins(LD_ABS, 0, 0, 4), ins(JEQ, 1, 0, nr::ARCH), ins(RET, 0, 0, KILL), ins(LD_ABS, 0, 0, 0)];
     for &n in nr::ALLOWED.iter().chain(extra) {
         f.push(ins(JEQ, 0, 1, n));
         f.push(ins(RET, 0, 0, ALLOW));
+    }
+    if threads {
+        // clone: flags (args[0], its low word) must hold CLONE_THREAD
+        f.push(ins(JEQ, 0, 4, nr::CLONE));
+        f.push(ins(LD_ABS, 0, 0, 16));
+        f.push(ins(JSET, 0, 1, libc::CLONE_THREAD as u32));
+        f.push(ins(RET, 0, 0, ALLOW));
+        f.push(ins(RET, 0, 0, KILL));
+        // clone3 keeps its flags in memory, out of the filter's reach: ENOSYS, and
+        // the C library falls back to clone
+        f.push(ins(JEQ, 0, 1, nr::CLONE3));
+        f.push(ins(RET, 0, 0, ENOSYS));
     }
     // mmap: anonymous only (fd == -1), so nothing new can be mapped from a file
     f.push(ins(JEQ, 0, 3, nr::MMAP));

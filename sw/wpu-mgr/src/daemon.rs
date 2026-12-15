@@ -9,12 +9,20 @@
 //! context's memory, and the client never reaches the WPU's registers.
 //!
 //! Wire format (little-endian):
-//!   client: "WPUR" u32 version, u32 max_pages (0: an equal share of the pool), u32 flags, u32 len, image
+//!   client: "WPUR" u32 version, u32 max_pages (0: an equal share of the pool),
+//!           u32 flags ([7:0] most threads, the main one included; 0: MAX_THREADS),
+//!           u32 len, image
 //!   daemon: u32 status (0 ok), u32 ctx, u32 len, message  [+ the mailbox fd when ok]
 //!   ... host calls through the mailbox ...
 //!   daemon: u32 kind, u32 code, u32 pc, u32 len, u64 retired, u64 host_calls,
 //!           u64 host_ns, message
 //! A client that closes its socket ends its program (the daemon halts the context).
+//!
+//! Threads (R2, D-077, D-080): a program that imports `wasi.thread-spawn` (and exports
+//! `wasi_thread_start`) gets a mailbox slot per thread, up to MAX_THREADS; the daemon
+//! serves thread-spawn itself, runs each thread from an OS thread of its own in a
+//! context of its own (queued for one like a program, swapped like one), and ends
+//! them all when one exits or traps, or `_start` returns (`threads.rs`).
 
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
@@ -25,11 +33,13 @@ use std::time::Duration;
 
 use crate::image::Image;
 use crate::mbox::{self, Shared};
+use crate::threads::{End, Group, MAX_THREADS, THREAD_START};
 use crate::wasi::Wasi;
-use crate::wpu::{Host, HostResult, Limits, Mem, Outcome, Program, Wpu};
+use crate::wpu::{Host, HostResult, Limits, Mem, Outcome, Program, Seed, Wpu};
 
 pub const SOCKET: &str = "/run/wpu/wpu.sock";
-pub const VERSION: u32 = 1;
+/// 2: threads (R2), a mailbox slot per thread
+pub const VERSION: u32 = 2;
 pub const MAX_IMAGE: usize = 64 << 20;
 /// programs waiting for a context, at most
 const MAX_QUEUE: usize = 64;
@@ -174,9 +184,10 @@ impl Slots {
         g.queue.iter().find(|&&(_, new)| !new || g.alive < self.max_alive).map(|&(t, _)| t)
     }
 
-    /// Wait for a context; None if the client left meanwhile. `new`: a program not
-    /// yet live (it counts against `max_alive` from now until `leave`).
-    fn take(&self, sock: RawFd, new: bool) -> Result<Option<u32>, String> {
+    /// Wait for a context; None if the client left meanwhile, or `stop` says to give
+    /// up (the program ended). `new`: a program not yet live (it counts against
+    /// `max_alive` from now until `leave`).
+    fn take(&self, sock: RawFd, new: bool, stop: &dyn Fn() -> bool) -> Result<Option<u32>, String> {
         let mut g = self.st.lock().unwrap();
         if new && g.queue.iter().filter(|q| q.1).count() >= MAX_QUEUE {
             return Err(format!("{MAX_QUEUE} programs are already waiting for a context"));
@@ -195,7 +206,7 @@ impl Slots {
                 }
             }
             g = self.cv.wait_timeout(g, Duration::from_millis(100)).unwrap().0;
-            if peer_gone(sock) {
+            if peer_gone(sock) || stop() {
                 break None;
             }
         };
@@ -225,18 +236,118 @@ impl Slots {
     }
 }
 
-/// A client's program: host calls go through its mailbox to the client.
-struct ClientHost {
-    mb: Shared,
-    sock: RawFd,
+/// A client's program: what its threads share (R2).
+struct Prog {
+    wpu: Arc<Wpu>,
     slots: Arc<Slots>,
-    memops: u64,
+    group: Arc<Group>,
+    img: Arc<Image>,
+    grants: Vec<u32>,
+    lim: Limits,
+    /// the mailbox, slot 0 (the main thread's); `nslots` in all
+    mb: Shared,
+    nslots: usize,
+    sock: RawFd,
     /// the client maps the program's memory (a dma-buf, D-070)
     mapped: bool,
-    /// the client's pid (SO_PEERCRED; 0: unknown) and whether it was last seen stopped
+    /// the client's pid (SO_PEERCRED; 0: unknown)
     pid: i32,
-    stopped: bool,
     who: String,
+    /// the OS threads of its threads, joined at the end
+    handles: Mutex<Vec<std::thread::JoinHandle<()>>>,
+}
+
+/// One thread of a client's program: host calls go through its mailbox slot to the
+/// client.
+struct ClientHost {
+    prog: Arc<Prog>,
+    mb: Shared,
+    slot: usize,
+    memops: u64,
+    /// whether the client was last seen stopped
+    stopped: bool,
+}
+
+/// How a thread's run ended, as the program's end (`Group::finish`).
+fn end_of(o: &Result<Outcome, String>) -> End {
+    let (kind, code, pc, msg) = match o {
+        Ok(Outcome::Done(_)) => (K_DONE, 0, 0, String::new()),
+        Ok(Outcome::Exit(c)) => (K_EXIT, *c, 0, String::new()),
+        Ok(Outcome::Trap { code, pc }) => (K_TRAP, *code, *pc, crate::regs::trap_name(*code).to_string()),
+        Ok(Outcome::Halted) | Ok(Outcome::Preempted) => (K_HALTED, 0, 0, "halted".into()),
+        Err(e) => (K_ERROR, 0, 0, e.clone()),
+    };
+    End { kind, code, pc, msg }
+}
+
+impl Prog {
+    fn host(self: &Arc<Self>, slot: usize) -> ClientHost {
+        ClientHost { prog: self.clone(), mb: self.mb.slot(slot), slot, memops: 0, stopped: false }
+    }
+
+    /// The client left, or the program ended.
+    fn gone(&self) -> bool {
+        self.group.ended() || peer_gone(self.sock)
+    }
+
+    /// wasi.thread-spawn: a mailbox slot and an id for the thread, and an OS thread
+    /// that waits for a context and runs it; -1 at the limit.
+    fn spawn(self: &Arc<Self>, seed: Seed, arg: u32) -> i32 {
+        if self.nslots < 2 {
+            return -1;
+        }
+        let Some((slot, tid)) = self.group.add_thread() else { return -1 };
+        if slot >= self.nslots {
+            self.group.remove_thread(slot);
+            return -1;
+        }
+        self.mb.announce(slot);
+        let me = self.clone();
+        match std::thread::Builder::new().spawn(move || me.thread(slot, tid, arg, seed)) {
+            Ok(h) => {
+                self.handles.lock().unwrap().push(h);
+                tid as i32
+            }
+            Err(_) => {
+                self.group.remove_thread(slot);
+                -1
+            }
+        }
+    }
+
+    /// A spawned thread, from its context to its end: a new instance on the program's
+    /// memory, its start function, then `wasi_thread_start(tid, arg)`. Returning ends
+    /// only the thread; exiting, a trap or an error ends the program.
+    fn thread(self: Arc<Self>, slot: usize, tid: u32, arg: u32, seed: Seed) {
+        let mut host = self.host(slot);
+        let me = self.clone();
+        let o = match self.slots.take(self.sock, false, &|| me.group.ended()) {
+            Ok(Some(ctx)) => {
+                let (o, held) = match Program::new_thread(self.wpu.clone(), self.img.clone(), ctx, &self.grants,
+                                                          self.lim, seed, self.group.clone(), slot) {
+                    Ok(mut p) => {
+                        let o = p.run_start(&mut host)
+                            .and_then(|_| p.call_export(THREAD_START, &[tid as u64, arg as u64], None, &mut host));
+                        self.group.account(&p);
+                        let held = (!p.is_parked()).then_some(p.ctx);
+                        drop(p); // its regions; the memory stays the program's
+                        (o, held)
+                    }
+                    Err(e) => (Err(format!("thread {tid}: {e}")), Some(ctx)),
+                };
+                if let Some(c) = held {
+                    self.slots.give_back(c);
+                }
+                o
+            }
+            Ok(None) => Ok(Outcome::Halted),
+            Err(e) => Err(e),
+        };
+        if !matches!(o, Ok(Outcome::Done(_))) {
+            self.group.finish(end_of(&o));
+        }
+        self.group.remove_thread(slot);
+    }
 }
 
 /// The user the daemon becomes once it has opened the WPU (`--user`; `-`: stay).
@@ -333,39 +444,44 @@ pub fn proc_stopped(pid: i32) -> bool {
 
 impl Host for ClientHost {
     fn call(&mut self, idx: u32, args: &[u64], mem: &mut Mem) -> HostResult {
-        let sock = self.sock;
         // a call that blocks (stdin, a stopped client) gives the context to a waiting
         // program (D-072)
-        let (slots, t0) = (self.slots.clone(), std::time::Instant::now());
+        let (prog, t0) = (self.prog.clone(), std::time::Instant::now());
         let mut idle = |m: &mut Mem| {
-            if !m.is_parked() && t0.elapsed() >= crate::wpu::BLOCKED && slots.contended() {
+            if !m.is_parked() && t0.elapsed() >= crate::wpu::BLOCKED && prog.slots.contended() {
                 if let Ok(c) = m.park() {
-                    slots.give_back(c);
+                    prog.slots.give_back(c);
                 }
             }
         };
-        crate::broker::call(&self.mb, self.mapped, &mut self.memops, idx, args, mem, &|| !peer_gone(sock), &mut idle)
+        crate::broker::call(&self.mb, prog.mapped, &mut self.memops, idx, args, mem, &|| !prog.gone(), &mut idle)
             .unwrap_or_else(|| HostResult::Fail("the program's process ended".into()))
     }
     fn cancelled(&mut self) -> bool {
-        peer_gone(self.sock)
+        self.prog.gone()
     }
     fn contended(&mut self) -> bool {
-        self.slots.contended()
+        self.prog.slots.contended()
     }
     fn give_back(&mut self, ctx: u32) {
-        self.slots.give_back(ctx);
+        self.prog.slots.give_back(ctx);
     }
     fn take(&mut self) -> Option<u32> {
-        self.slots.take(self.sock, false).ok().flatten()
+        let g = self.prog.group.clone();
+        self.prog.slots.take(self.prog.sock, false, &|| g.ended()).ok().flatten()
     }
     fn paused(&mut self) -> bool {
-        let st = proc_stopped(self.pid);
+        let st = proc_stopped(self.prog.pid);
         if st != self.stopped {
             self.stopped = st;
-            eprintln!("wpu-mgrd: {}: {}", self.who, if st { "paused" } else { "continued" });
+            if self.slot == 0 {
+                eprintln!("wpu-mgrd: {}: {}", self.prog.who, if st { "paused" } else { "continued" });
+            }
         }
         st
+    }
+    fn spawn(&mut self, seed: Seed, arg: u32) -> i32 {
+        self.prog.spawn(seed, arg)
     }
 }
 
@@ -504,7 +620,7 @@ fn serve_client(wpu: &Arc<Wpu>, slots: &Arc<Slots>, mut s: UnixStream, who: &str
     if &h[..4] != b"WPUR" || u(1) != VERSION {
         return reply(&s, 1, 0, "not a wpu-run request of this version", &[]);
     }
-    let (max_pages, len) = (u(2), u(4) as usize);
+    let (max_pages, threads, len) = (u(2), (u(3) & 0xFF) as usize, u(4) as usize);
     if len > MAX_IMAGE {
         return reply(&s, 1, 0, &format!("image larger than {MAX_IMAGE} bytes"), &[]);
     }
@@ -517,12 +633,13 @@ fn serve_client(wpu: &Arc<Wpu>, slots: &Arc<Slots>, mut s: UnixStream, who: &str
     };
     drop(b);
     let sock = s.as_raw_fd();
-    let ctx = match slots.take(sock, true) {
+    let ctx = match slots.take(sock, true, &|| false) {
         Ok(Some(c)) => c,
         Ok(None) => return Ok(()),
         Err(e) => return reply(&s, 1, 0, &e, &[]),
     };
-    let (r, held) = run(wpu, slots, img, ctx, if max_pages > 0 { max_pages } else { share }, &mut s, who);
+    let threads = if threads == 0 { MAX_THREADS } else { threads.min(MAX_THREADS) };
+    let (r, held) = run(wpu, slots, img, ctx, if max_pages > 0 { max_pages } else { share }, threads, &mut s, who);
     if let Some(c) = held {
         slots.give_back(c);
     }
@@ -532,24 +649,30 @@ fn serve_client(wpu: &Arc<Wpu>, slots: &Arc<Slots>, mut s: UnixStream, who: &str
 
 /// Run one client's program from context `ctx`; also returns the context it holds at
 /// the end (another one, or none, if it was swapped, D-072).
-fn run(wpu: &Arc<Wpu>, slots: &Arc<Slots>, img: Image, ctx: u32, max_pages: u32, s: &mut UnixStream,
-       who: &str) -> (Result<(), String>, Option<u32>) {
+#[allow(clippy::too_many_arguments)]
+fn run(wpu: &Arc<Wpu>, slots: &Arc<Slots>, img: Image, ctx: u32, max_pages: u32, threads: usize,
+       s: &mut UnixStream, who: &str) -> (Result<(), String>, Option<u32>) {
     let lim = Limits { max_pages: max_pages.min(65536), ..Limits::default() };
-    let grants: Vec<u32> = Wasi::imports_of(&img).iter().map(|x| x.0).collect();
+    let mut grants: Vec<u32> = Wasi::imports_of(&img).iter().map(|x| x.0).collect();
+    // threads (R2): thread-spawn is the daemon's own
+    let threaded = crate::wpu::spawn_import(&img).filter(|_| img.export_func(THREAD_START).is_some());
+    grants.extend(threaded);
     let mut p = match Program::new(wpu.clone(), img, ctx, &grants, lim) {
         Ok(p) => p,
         Err(e) => return (reply(s, 1, ctx, &e, &[]), Some(ctx)),
     };
-    let r = run_program(wpu, slots, &mut p, s, who);
+    let nslots = if threaded.is_some() { threads.max(1) } else { 1 };
+    let r = run_program(wpu, slots, &mut p, s, who, grants, lim, nslots);
     let held = (!p.is_parked()).then_some(p.ctx);
     drop(p); // releases the regions (and the context's registers, if it holds one)
     (r, held)
 }
 
-fn run_program(wpu: &Arc<Wpu>, slots: &Arc<Slots>, p: &mut Program, s: &mut UnixStream, who: &str)
-               -> Result<(), String> {
+#[allow(clippy::too_many_arguments)]
+fn run_program(wpu: &Arc<Wpu>, slots: &Arc<Slots>, p: &mut Program, s: &mut UnixStream, who: &str,
+               grants: Vec<u32>, lim: Limits, nslots: usize) -> Result<(), String> {
     let ctx = p.ctx;
-    let (mb, mbfd) = Shared::create("wpu-mailbox")?;
+    let (mb, mbfd) = Shared::create_n("wpu-mailbox", nslots)?;
     let mbfd = unsafe { std::os::fd::OwnedFd::from_raw_fd(mbfd) };
     // the program's memory, for the client to map (D-070): a buffer of its own, so
     // whatever the client keeps mapped is never another program's
@@ -560,26 +683,48 @@ fn run_program(wpu: &Arc<Wpu>, slots: &Arc<Slots>, p: &mut Program, s: &mut Unix
     let mapped = memfd.is_some();
     drop(mbfd);
     drop(memfd);
-    eprintln!("wpu-mgrd: {who}: started in context {ctx}");
+    eprintln!("wpu-mgrd: {who}: started in context {ctx}{}",
+              if nslots > 1 { format!(", threads up to {nslots}") } else { String::new() });
     let pid = peer_pid(s.as_raw_fd());
-    let mut host = ClientHost { mb, sock: s.as_raw_fd(), slots: slots.clone(), memops: 0, mapped, pid, stopped: false, who: who.to_string() };
+    let prog = Arc::new(Prog { wpu: wpu.clone(), slots: slots.clone(), group: p.group().clone(), img: p.img.clone(),
+                               grants, lim, mb, nslots, sock: s.as_raw_fd(), mapped, pid, who: who.to_string(),
+                               handles: Mutex::new(Vec::new()) });
+    let mut host = prog.host(0);
     let o = p.run_start(&mut host).and_then(|_| p.call_export("_start", &[], None, &mut host));
-    host.mb.post(mbox::QUIT);
-    let (kind, code, pc, msg) = match o {
-        Ok(Outcome::Done(_)) => (K_DONE, 0, 0, String::new()),
-        Ok(Outcome::Exit(c)) => (K_EXIT, c, 0, String::new()),
-        Ok(Outcome::Trap { code, pc }) => (K_TRAP, code, pc, crate::regs::trap_name(code).to_string()),
-        Ok(Outcome::Halted) | Ok(Outcome::Preempted) => (K_HALTED, 0, 0, "halted".into()),
-        Err(e) => (K_ERROR, 0, 0, e),
-    };
+    // `_start` returned or the program ended otherwise: every thread ends (within a
+    // tick) before the main thread's memory goes
+    let g = prog.group.clone();
+    g.finish(end_of(&o));
+    let t0 = std::time::Instant::now();
+    g.wait_alone(&mut || {
+        if t0.elapsed() > Duration::from_secs(5) {
+            eprintln!("wpu-mgrd: {who}: still waiting for {} threads to end", g.live() - 1);
+        }
+    });
+    for h in std::mem::take(&mut *prog.handles.lock().unwrap()) {
+        let _ = h.join();
+    }
+    prog.mb.post(mbox::QUIT);
     if let Some(r) = p.prof_report() {
         eprintln!("wpu-mgrd: {who}: {r}");
     }
-    let f = Final { kind, code, pc, msg, retired: p.retired(), host_calls: p.host_calls, host_ns: p.host_ns };
-    eprintln!("wpu-mgrd: {who}: ended: kind {kind} code {code} {}; {} instructions, {} host calls, {} swaps",
-              f.msg, f.retired, f.host_calls, p.swaps);
+    g.account(p);
+    let e = g.lock().end.clone().unwrap_or_else(|| end_of(&o));
+    let st = g.lock();
+    let f = Final { kind: e.kind, code: e.code, pc: e.pc, msg: e.msg, retired: st.retired, host_calls: st.host_calls,
+                    host_ns: st.host_ns };
+    let threads = if nslots > 1 {
+        format!("; {} threads spawned, {} waits kept, {} woken by the host, {} timed out, {} grows, \
+                 {} host calls through the port", st.spawned, st.kept_total, st.host_wakes, st.timeouts, st.grows,
+                st.port_fallbacks)
+    } else {
+        String::new()
+    };
+    eprintln!("wpu-mgrd: {who}: ended: kind {} code {} {}; {} instructions, {} host calls, {} swaps{threads}",
+              f.kind, f.code, f.msg, f.retired, f.host_calls, st.swaps);
+    drop(st);
     let _ = s.write_all(&f.encode());
-    unsafe { libc::munmap(host.mb.0 as *mut _, mbox::SIZE) };
+    prog.mb.unmap(nslots);
     Ok(())
 }
 

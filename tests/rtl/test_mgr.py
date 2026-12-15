@@ -112,6 +112,10 @@ class Server:
                     a, v = get("II")
                     t.write(a, v)
                     f.write(b"k")
+                elif op == b"P":                 # a write with byte enables (D-079)
+                    a, v, be = get("III")
+                    t.write_be(a, v, be)
+                    f.write(b"k")
                 elif op == b"B":
                     a, n = get("II")
                     f.write(struct.pack(f"<{n}I", *t.read_block(a, n)))
@@ -380,6 +384,123 @@ async def daemon(dut):
         bad += [("swap", ln) for ln in log if ln.startswith("[swap]") and not ln.endswith(": ok")]
         if sum(swaps[:len(runs)]) == 0:
             bad.append(("no swaps", [ln for ln in log if "ended" in ln]))
+        for b in bad:
+            dut._log.error(repr(b))
+        assert not bad
+
+    await bridge(body)()
+
+
+def _work(i: int) -> int:
+    x = i
+    for _ in range(16):
+        x = (x * 6364136223846793005 + 1442695040888963407) & (1 << 64) - 1
+    return x >> 40
+
+
+def only_one() -> bool:
+    """WPU_THREADS_ONLY: `daemon_threads` runs only some programs (debugging)."""
+    return bool(os.environ.get("WPU_THREADS_ONLY"))
+
+
+@cocotb.test()
+async def daemon_threads(dut):
+    """Threads through wpu-mgrd and wpu-run (R2 phase 3, D-080) on two contexts: the
+    threaded programs of tests/sw/daemon_threads.py (waits kept and parked, timed
+    waits, notifies the host finishes, memory.grow, the thread limit, a thread's exit
+    and trap, _start returning) and pthreads (C, wasi-libc), each alone, then four at
+    once. More threads than contexts: they queue, swap and park while they wait."""
+    import shutil
+    import signal
+    import threading
+    import time
+    sys.path.insert(0, str(ROOT / "tests" / "sw"))
+    from daemon_threads import PROGRAMS, write
+    t = await _setup(dut)
+    sock = BUILD / "wpu-threads.sock"
+    cache = BUILD / "cache-threads"
+    shutil.rmtree(cache, ignore_errors=True)
+    sock.unlink(missing_ok=True)
+    wasm = write(BUILD / "threads")
+    env = {"PATH": os.environ["PATH"], "WPU_SOCKET": str(sock), "WPU_NO_SANDBOX": "1",
+           "XDG_CACHE_HOME": str(cache), "WPU_CONVERTER": str(ROOT / "tools" / "wpu_convert.py")}
+    pth = ROOT / "build" / "board" / "wasi" / "pthreads.wasm"
+    n_items = 60
+    want_pth = (f"3 threads, {n_items} items ({n_items} by the workers): "
+                f"sum {sum(_work(i) for i in range(n_items))}, correct\n").encode()
+
+    def client(path, args=()):
+        return subprocess.Popen([str(MGR), "exec", "--stats", str(path), *args], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+
+    def check(name, p, bad):
+        out, err = p.communicate(timeout=3600)
+        dut._log.info(f"threads {name}: exit {p.returncode}; {err.decode().strip()[-200:]}")
+        if name == "pthreads":
+            if (p.returncode, out) != (0, want_pth):
+                bad.append((name, p.returncode, out[-300:], err[-300:]))
+            return
+        _, code, msg = PROGRAMS[name]
+        if p.returncode != code or msg not in err.decode():
+            bad.append((name, p.returncode, out[-200:], err[-300:]))
+
+    def body():
+        srv = Server(dut, t)
+        d = subprocess.Popen([str(MGR), "--sim", f"127.0.0.1:{srv.port}", "daemon", "--no-irq",
+                              "--contexts", "2", "--alive", "4", "--socket", str(sock)],
+                             stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+                             env={**os.environ, "WPU_SWAP_CHECK": "1"})
+        bad = []
+        log: list[str] = []
+
+        def read_log():
+            for ln in d.stderr:
+                log.append(ln.rstrip())
+        threading.Thread(target=read_log, daemon=True).start()
+
+        def clients():
+            try:
+                for _ in range(600):
+                    if sock.exists():
+                        break
+                    time.sleep(0.1)
+                # WPU_THREADS_ONLY=a,b: only those (pthreads among them), each alone
+                only = [x for x in os.environ.get("WPU_THREADS_ONLY", "").split(",") if x]
+                order = ["t_timed", "t_return", "t_exit", "t_trap", "t_timed_notify", "t_wake", "t_grow",
+                         "t_many"]
+                for name in order:
+                    if only and name not in only:
+                        continue
+                    t0 = time.time()
+                    check(name, client(wasm[name]), bad)
+                    dut._log.info(f"threads {name}: {time.time() - t0:.0f} s")
+                if only and "pthreads" not in only:
+                    pass
+                elif pth.exists():
+                    check("pthreads", client(pth, ["3", str(n_items)]), bad)
+                else:
+                    dut._log.warning(f"no {pth}: make it (wasi-sdk) to run pthreads here")
+                # four at once: more threads than contexts, two programs' threads mixed
+                both = [] if only else ["t_wake", "t_grow", "t_many", "t_timed_notify"]
+                ps = [(n, client(wasm[n])) for n in both]
+                for n, p in ps:
+                    check(n, p, bad)
+            except Exception as e:      # noqa: BLE001 - reported below
+                bad.append(("clients", repr(e)))
+            finally:
+                d.send_signal(signal.SIGTERM)
+
+        th = threading.Thread(target=clients)
+        th.start()
+        srv.serve()
+        th.join()
+        d.wait(timeout=60)
+        for ln in log:
+            dut._log.info(ln)
+        bad += [("swap", ln) for ln in log if ln.startswith("[swap]") and not ln.endswith(": ok")]
+        ended = [ln for ln in log if "ended:" in ln]
+        if not only_one() and not any("waits kept" in ln and " 0 waits kept" not in ln for ln in ended):
+            bad.append(("no wait was kept", ended))
         for b in bad:
             dut._log.error(repr(b))
         assert not bad

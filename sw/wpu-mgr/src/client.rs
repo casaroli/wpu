@@ -10,16 +10,25 @@
 //! program sees the current directory as "." (read-write) and nothing else, its
 //! arguments, its environment, and stdin (read live), stdout and stderr. Ctrl-C ends this process;
 //! the daemon then halts the context.
+//!
+//! A program with threads (R2) has a mailbox slot per thread: once sandboxed, this
+//! process serves each slot that has a thread from a thread of its own (the daemon
+//! announces them in slot 0), all with one WASI state; the main thread waits for the
+//! daemon's final message, which ends the process whatever the others are doing.
 
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+
 use crate::daemon::{self, Final};
 use crate::image::Image;
-use crate::mbox::Shared;
+use crate::mbox::{self, Shared};
 use crate::wasi::Wasi;
+use crate::worker::Slice;
 
 /// The converter on the board (installed with the daemon) and the Python to run it.
 const CONVERTER: &str = "/usr/local/lib/wpu/tools/wpu_convert.py";
@@ -67,6 +76,7 @@ fn cache_dir() -> PathBuf {
 pub fn main(a: Vec<String>) -> Result<u8, String> {
     let mut a = a;
     let mut pages = 0u32;
+    let mut threads = 0u32;
     let mut stats = std::env::var_os("WPU_STATS").is_some();
     while let Some(f) = a.first().cloned() {
         if !f.starts_with("--") {
@@ -75,6 +85,9 @@ pub fn main(a: Vec<String>) -> Result<u8, String> {
         a.remove(0);
         match f.as_str() {
             "--pages" => pages = a.first().ok_or("--pages N")?.parse().map_err(|_| "--pages N")?,
+            // most threads, the main one included (R2, D-077; 0 or none: 32)
+            "--threads" => threads = a.first().ok_or("--threads N")?.parse::<u32>().map_err(|_| "--threads N")?
+                .min(crate::threads::MAX_THREADS as u32),
             "--stats" => {
                 stats = true;
                 continue;
@@ -83,7 +96,7 @@ pub fn main(a: Vec<String>) -> Result<u8, String> {
         }
         a.remove(0);
     }
-    let path = a.first().ok_or("usage: wpu-run [--pages N] [--stats] PROG.wasm [ARGS...]")?.clone();
+    let path = a.first().ok_or("usage: wpu-run [--pages N] [--threads N] [--stats] PROG.wasm [ARGS...]")?.clone();
     let t0 = std::time::Instant::now();
     let img = image_bytes(&path)?;
     let parsed = Image::parse(&img).map_err(|e| format!("{path}: {e}"))?;
@@ -95,7 +108,7 @@ pub fn main(a: Vec<String>) -> Result<u8, String> {
         .map_err(|e| format!("connect to the WPU daemon at {sockp}: {e} (is wpu-mgrd running?)"))?;
     let mut req = Vec::new();
     req.extend_from_slice(b"WPUR");
-    for v in [daemon::VERSION, pages, 0, img.len() as u32] {
+    for v in [daemon::VERSION, pages, threads, img.len() as u32] {
         req.extend_from_slice(&v.to_le_bytes());
     }
     s.write_all(&req).and_then(|_| s.write_all(&img)).map_err(|e| format!("send the program: {e}"))?;
@@ -109,7 +122,9 @@ pub fn main(a: Vec<String>) -> Result<u8, String> {
     }
     let ctx = u(1);
     let mbfd = *fds.first().ok_or("the daemon sent no mailbox")?;
-    let mb = Shared::map(mbfd)?;
+    // a slot per thread (R2): as many as the memfd holds
+    let nslots = (unsafe { libc::lseek(mbfd, 0, libc::SEEK_END) }.max(0) as usize / mbox::SIZE).max(1);
+    let mb = Shared::map_n(mbfd, nslots)?;
     unsafe { libc::close(mbfd) };
     // the program's memory, if the daemon sent it (D-070): mapped here, host calls
     // reach it without asking the daemon; else they ask (a memory request per access)
@@ -117,7 +132,7 @@ pub fn main(a: Vec<String>) -> Result<u8, String> {
         let m = map_memory(fd);
         unsafe { libc::close(fd) };
         m
-    });
+    }).map(|(b, n)| Slice(b, n));
 
     // WASI: arguments, environment, stdin (read whole unless a terminal), the
     // current directory as "."
@@ -144,7 +159,11 @@ pub fn main(a: Vec<String>) -> Result<u8, String> {
     w.fs = Some(crate::fs::Fs::new(vec![crate::fs::Preopen { guest: ".".into(), host_fd: pre }]));
     w.bind_names(&imports);
     let sock = s.as_raw_fd();
-    crate::worker::serve(&mb, slice, &mut w, &|| !daemon::peer_gone(sock));
+    if nslots == 1 {
+        crate::worker::serve(&mb, slice, &Mutex::new(w), &|| !daemon::peer_gone(sock), 50);
+    } else {
+        serve_threads(mb, nslots, slice, w, sock)?;
+    }
     let f = Final::read(&mut s).map_err(|e| format!("the daemon ended the program without a result: {e}"))?;
     if stats {
         eprintln!("[wpu-run] context {ctx}: {:.3} s, {} instructions, {} host calls ({:.1} us each in the daemon)",
@@ -163,7 +182,53 @@ pub fn main(a: Vec<String>) -> Result<u8, String> {
     }
 }
 
-/// Enter the sandbox (see the module comment); returns the preopened directory.
+/// A program with threads (R2): serve slot 0 and every slot the daemon announces, each
+/// from a thread of its own, and return (to wait for the final message): a thread's
+/// call may still block (stdin, a sleep) when the program ends.
+fn serve_threads(mb: Shared, nslots: usize, slice: Option<Slice>, mut w: Wasi, sock: i32) -> Result<(), String> {
+    w.defer_sleep = true;
+    let w = Arc::new(Mutex::new(w));
+    let mb = Arc::new(mb);
+    // slot 0 ended (QUIT, or the daemon is gone): so does the dispatcher, at once
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let start = |i: usize| -> Result<(), String> {
+        let (mb, w, done) = (mb.clone(), w.clone(), done.clone());
+        // slot 0 notices a daemon that is gone; the others sleep until a call comes
+        let ms = if i == 0 { 50 } else { 1000 };
+        std::thread::Builder::new().spawn(move || {
+            crate::worker::serve(&mb.slot(i), slice, &w, &|| !daemon::peer_gone(sock), ms);
+            if i == 0 {
+                done.store(true, Ordering::Release);
+                let m = mb.m();
+                m.spawn_seq.fetch_add(1, Ordering::Release);
+                unsafe {
+                    libc::syscall(libc::SYS_futex, &m.spawn_seq as *const _, libc::FUTEX_WAKE, i32::MAX, 0, 0, 0);
+                }
+            }
+        }).map(|_| ()).map_err(|e| format!("start a thread: {e}"))
+    };
+    start(0)?;
+    let mut started = 1u64;
+    let m = mb.m();
+    loop {
+        let seq = m.spawn_seq.load(Ordering::Acquire);
+        let bits = m.spawned.load(Ordering::Acquire) as u64 & ((1u64 << nslots) - 1);
+        for i in 1..nslots {
+            if bits >> i & 1 == 1 && started >> i & 1 == 0 {
+                start(i)?;
+                started |= 1 << i;
+            }
+        }
+        if done.load(Ordering::Acquire) || daemon::peer_gone(sock) {
+            return Ok(());
+        }
+        let ts = libc::timespec { tv_sec: 0, tv_nsec: 100_000_000 };
+        unsafe {
+            libc::syscall(libc::SYS_futex, &m.spawn_seq as *const _, libc::FUTEX_WAIT, seq, &ts, 0, 0);
+        }
+    }
+}
+
 /// Map a dma-buf whole (its size from lseek); None if it cannot be.
 fn map_memory(fd: i32) -> Option<(*mut u8, u64)> {
     unsafe {
@@ -180,6 +245,7 @@ fn map_memory(fd: i32) -> Option<(*mut u8, u64)> {
     }
 }
 
+/// Enter the sandbox (see the module comment); returns the preopened directory.
 fn sandbox(cwd: &Path) -> Result<i32, String> {
     if std::env::var_os("WPU_NO_SANDBOX").is_some() {
         let c = std::ffi::CString::new(cwd.as_os_str().as_encoded_bytes()).map_err(|_| "bad path")?;
