@@ -6,6 +6,7 @@ The atomic instructions themselves are covered by the threads spec tests
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 import sys
@@ -244,6 +245,45 @@ def test_pthreads(pthreads, t, n):
     assert th.max_live == t + 1
     if t > 1:
         assert th.waits > 0                         # the mutex was contended
+
+
+@pytest.fixture(scope="module")
+def lockbench(tmp_path_factory) -> bytes:
+    if not (WASI_SDK / "share/wasi-sysroot/lib/wasm32-wasip1-threads").exists():
+        pytest.skip("wasi-sdk with the wasm32-wasip1-threads sysroot is needed")
+    dst = tmp_path_factory.mktemp("threads") / "lockbench.wasm"
+    subprocess.run([str(WASI_SDK / "bin/clang"), "--target=wasm32-wasip1-threads", "-pthread",
+                    "-O2", "-Wl,--max-memory=67108864", "-o", str(dst),
+                    str(ROOT / "tests/wasi/lockbench.c")], check=True)
+    return dst.read_bytes()
+
+
+@pytest.mark.parametrize("mode,t,n", [("heavy", 1, 200), ("heavy", 4, 500), ("light", 4, 5000),
+                                      ("light", 3, 1000)])
+def test_lockbench(lockbench, mode, t, n):
+    code, out, th = _run(lockbench, [mode, str(t), str(n)])
+    total = sum(_work(i) for i in range(n))
+    assert code == 0
+    assert out.splitlines()[0] == f"{mode} {t} threads, {n} items: sum {total}, correct"
+    assert th.max_live <= t + 1                     # a worker can end before the last starts
+
+
+@pytest.mark.parametrize("t,n", [(2, 200), (3, 100), (5, 20)])
+def test_lockbench_pingpong(lockbench, t, n):
+    """The token goes round the ring: every hop is a notify that wakes the next
+    thread, and the program's own counts of its waits and notifies agree with the
+    model's (the model also counts the joins')."""
+    code, out, th = _run(lockbench, ["pingpong", str(t), str(n)])
+    lines = out.splitlines()
+    assert code == 0
+    assert lines[0] == f"pingpong {t} threads, {n} rounds: {n * t} hops, correct"
+    m = re.search(r"(\d+) waits \((\d+) woken, (\d+) not-equal, (\d+) timed out\), "
+                  r"(\d+) notifies \((\d+) woke a thread\)", lines[1])
+    waits, woken, ne, to, notifies, woke = map(int, m.groups())
+    assert to == 0 and waits == woken + ne
+    assert notifies == n * t + t - 1                # each hop, then each thread's last pass
+    assert woke >= n * t - 1                        # one core: the next thread always waits
+    assert th.waits >= waits and th.notifies >= notifies and th.woken >= woke
 
 
 def test_pthreads_is_deterministic(pthreads):
