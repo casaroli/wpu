@@ -5,6 +5,53 @@ not decisions ([decisions.md](decisions.md)) and not plans ([roadmap.md](roadmap
 nothing here commits the project to anything. Numbers marked as estimates were not
 measured. Newest first.
 
+## A microkernel in hardware (15 Dec 2026)
+
+**Question:** what if the microkernel itself were in hardware?
+
+A microkernel offers few mechanisms (isolation, threads and scheduling, messages
+between isolated parts, capabilities, interrupt and fault delivery) and leaves
+policy to unprivileged software. The WPU has or plans most of them:
+
+| Microkernel mechanism (seL4 terms) | WPU |
+|---|---|
+| Address spaces | descriptors and bounds checks (R1, formally proven) |
+| Threads and scheduling | hardware contexts, one-cycle switches, round-robin (R1) |
+| Time budgets | fuel in hardware (R1) |
+| Notifications, interrupts | wait/notify (R2); an interrupt could be a notify |
+| IPC (call and reply) | cross-context calls allowed by a capability (R4 plan, roadmap §5.3) |
+| Bulk data between address spaces | the copy engine checked by both descriptors (R4 plan) |
+| Fault handling | a trap stops the context and tells the host (R1); could tell a fault-handler context |
+| Policy (root task) | the host: wpu-mgrd on Linux |
+
+So it names where R2–R4 already lead. Still to add: faults and interrupts delivered
+to contexts instead of Linux, a priority scheduler, and a privileged root context
+(itself Wasm) holding the policy. The only trusted software would then be that root
+task.
+
+**Why Wasm suits it:** every boundary crossing is a call to an import (no system-call
+instruction, nothing to guess); funcref, externref and the component model's resource
+handles are unforgeable and live in tables outside linear memory (capability
+semantics, which the hardware only has to keep on chip, as it does); stacks are
+hardware-managed, so switches stay cheap and frames cannot be tampered with.
+
+**History:** Intel iAPX 432 (objects, capabilities, messages, scheduling in hardware
+and microcode) was slow and complex and failed: put mechanisms in hardware, never
+policy. The Inmos Transputer scheduled processes and passed messages in hardware
+(about a microsecond per switch), limited by its ecosystem (occam). Renesas HW-RTOS
+ships RTOS calls in hardware to cut jitter. XPC (ISCA 2019) adds hardware calls
+between processes to ordinary CPUs. IBM System/38 (now IBM i) shows a capability
+machine interface can last decades if the abstraction is stable.
+
+**Risks:** freezing the wrong call semantics (L4's changed several times; adopt the
+component model's rather than invent); fixed numbers of contexts and table sizes
+(spill to software, as parking already does); allocation, parking choices and
+loading stay in software; proofs must cover lost wakeups and budgets, not only
+isolation.
+
+**Where it matters most:** with the WPU as a microcontroller's only CPU (below) it
+removes most of the supervisor gap; under Linux, wpu-mgrd would shrink to policy.
+
 ## WPU without its float unit (15 Dec 2026)
 
 **Question:** how many LUTs does the WPU need without the float unit?
