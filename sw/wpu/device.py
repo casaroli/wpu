@@ -695,19 +695,32 @@ class Device:
         else:
             self.set("CMD", cmd | self.gen << 16)
 
-    def run(self, cmd: int, budget: int, step_through: bool = False) -> int:
+    def run(self, cmd: int, budget: int, step_through: bool = False,
+            max_retired: int | None = None) -> int:
         """Send INVOKE or RESUME; serve host calls until DONE, TRAPPED, HALTED or
-        PREEMPTED. `budget` is in cycles of this context. Returns the state;
+        PREEMPTED. `budget` is in cycles of this context. With `max_retired` (a
+        replay: the model's count and a margin) a context that retires more is
+        stopped at once: it has already gone its own way. Returns the state;
         raises HostAbort/ReplayEnd."""
-        # other contexts share the core: allow for them in the timeout
+        # other contexts share the core: allow for them in the timeout. (A context's
+        # own cycles are no bound: it may stall behind another context's fill.)
         timeout = max(2.0, 20 * self.wpu.nctx * budget / self.clock_hz)
+        part = timeout if max_retired is None else \
+            min(timeout, max(1e-5, self.wpu.nctx * budget / self.clock_hz))
+        r0 = self.retired
         self.command(cmd)
         while True:
-            if not self.t.wait_stop(self.index, timeout):
-                self.set("CMD", CMD_HALT)
-                self.t.wait_stop(self.index, 1.0)
-                raise Mismatch(f"context {self.index} still running after {budget} cycles "
-                               f"(pc {self.reg('PC'):#x}, retired {self.retired})")
+            waited = 0.0
+            while not self.t.wait_stop(self.index, part):
+                waited += part
+                past = max_retired is not None and self.retired - r0 > max_retired
+                if past or waited >= timeout:
+                    self.set("CMD", CMD_HALT)
+                    self.t.wait_stop(self.index, 1.0)
+                    why = (f"retired more than the model's {max_retired}" if past
+                           else f"still running after {budget} cycles")
+                    raise Mismatch(f"context {self.index} {why} (pc {self.reg('PC'):#x}, "
+                                   f"retired {self.retired})")
             st = self.state
             if st == S_HOSTCALL:
                 if self._hostcall():
@@ -734,10 +747,11 @@ class Device:
         raise Mismatch(f"unexpected device state {st}")
 
     def call(self, entry: int, args, ptypes, rtypes, fuel: int | None = None,
-             budget: int = 1 << 32, step: bool = False, ctrl: int = 0) -> Outcome:
+             budget: int = 1 << 32, step: bool = False, ctrl: int = 0,
+             max_retired: int | None = None) -> Outcome:
         self.prepare(entry, args, ptypes, fuel, ctrl | (CTRL_STEP if step else 0))
         try:
-            st = self.run(CMD_INVOKE, budget, step_through=step)
+            st = self.run(CMD_INVOKE, budget, step_through=step, max_retired=max_retired)
         except (ReplayEnd, HostAbort):
             return Outcome("aborted")
         return self.outcome(st, rtypes)
@@ -1064,7 +1078,8 @@ def replay(dev: Device, rec, stats: ReplayStats, check_memory: bool = True,
         mo = model_outcome(ctx, lambda: ctx.call_index(c.wasm_index, c.args))
         budget = 400 * (ctx.retired - before + 10) + 4 * stack_slots
         cyc0 = dev.cycles
-        ro = dev.call(entry, c.args, ft.params, ft.results, c.fuel, budget, step=step)
+        ro = dev.call(entry, c.args, ft.params, ft.results, c.fuel, budget, step=step,
+                      max_retired=ctx.retired - before + 64)
         stats.cycles += dev.cycles - cyc0
         if trace:
             compare_traces(lines, trace(), what)

@@ -413,7 +413,8 @@ switching, sharing the pools and the host port under load:
    `WPU_LANES`, `WPU_CORPUS_FILTER`, `WPU_CORPUS_LIMIT` narrow a run.
 2. **Random hostile images** (`tests/common/randimg.py`), eight contexts at once:
    fields that stray past every limit, and raw garbage words. The fence must never
-   fire.
+   fire. Most instructions fit the operand height (one in ten is hostile); atomics
+   are one in twenty. 1000 images run about 3000 calls and 23,000 instructions.
 3. **Single step** and 4. **halt and inspect**, as in M2, on several contexts.
 5. **Isolation** (`wpu.tenants`): three well-behaved and five hostile tenants at
    once; each hostile one is stopped by its own check (OOB_MEMORY, fuel → yield →

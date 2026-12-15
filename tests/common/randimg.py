@@ -21,6 +21,12 @@ from .record import Call, Record
 OPS = sorted((o for o in isa.OPS.values()
               if o.name not in ("MEMORY_ATOMIC_WAIT32", "MEMORY_ATOMIC_WAIT64")),
              key=lambda o: o.code)
+# Atomics are a quarter of the opcodes but would be a quarter of every image: most
+# trap at once (random addresses), so few images would reach anything deeper. They
+# make up about 1 in 20 instructions instead.
+ATOMICS = [o for o in OPS if o.cls in (isa.Cls.ATOM, isa.Cls.RMW)]
+PLAIN = [o for o in OPS if o.cls not in (isa.Cls.ATOM, isa.Cls.RMW)]
+FLT_UNARY = ("ABS", "NEG", "CEIL", "FLOOR", "TRUNC", "NEAREST", "SQRT")
 
 
 def _small(rng: random.Random, hi: int) -> int:
@@ -69,8 +75,10 @@ def generate(seed: int) -> tuple[Image, Record]:
             return (1, 1) if (o.op & 31) < 3 else (2, 1)
         if c == isa.Cls.CMP:
             return (1, 1) if (o.op & 31) == 0 else (2, 1)
-        if c in (isa.Cls.CONV, isa.Cls.LOAD):
+        if c in (isa.Cls.CONV, isa.Cls.LOAD, isa.Cls.FCV):
             return 1, 1
+        if c == isa.Cls.FLT:
+            return (1, 1) if n.split("_", 1)[1] in FLT_UNARY else (2, 1)
         if c == isa.Cls.STORE:
             return 2, 0
         if c == isa.Cls.RMW:
@@ -105,13 +113,15 @@ def generate(seed: int) -> tuple[Image, Record]:
                 continue
             hostile = rng.random() < 0.1
             for _ in range(20):                           # prefer ops that fit the height
-                o = rng.choice(OPS)
+                o = rng.choice(ATOMICS if rng.random() < 0.05 else PLAIN)
                 k, a, b, imm = rng.randrange(0, 4), 0, 0, 0
                 if o.name == "HOSTCALL":
                     a, k = rng.randrange(0, 3), rng.randrange(0, 2)
                 pops, _ = effect(o, k, a, b)
                 if hostile or pops <= h:
                     break
+            else:                                         # nothing fits: push instead
+                o, k = isa.OPS["I32_CONST"], 0
             n = o.name
             if n in ("ENTER", "UNREACHABLE", "BRK") and not hostile and rng.random() < 0.8:
                 o, n = isa.OPS["NOP"], "NOP"

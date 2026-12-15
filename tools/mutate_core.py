@@ -12,6 +12,7 @@ Do not edit the core or run other simulations while it runs (about 45 minutes).
 import os
 import pathlib
 import re
+import signal
 import subprocess
 import sys
 
@@ -93,20 +94,46 @@ M = {
 }
 
 
+class Timeout(Exception):
+    pass
+
+
+def sh(cmd, cwd, env=None, timeout=3600) -> tuple[int, str]:
+    """Run cmd in its own process group; on timeout kill the whole group (the
+    simulator too, not only pytest) and raise Timeout."""
+    p = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT, text=True, start_new_session=True)
+    try:
+        out, _ = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGKILL)
+        p.communicate()
+        raise Timeout from None
+    except BaseException:
+        os.killpg(p.pid, signal.SIGKILL)
+        p.communicate()
+        raise
+    return p.returncode, out
+
+
 def run(how) -> str:
+    try:
+        return check(how)
+    except Timeout:
+        return "FAILED otherwise: timed out (a hang the catcher does not report)"
+
+
+def check(how) -> str:
     if how[0] == "formal":
-        r = subprocess.run(["sby", "-f", "wpu_core.sby", "prove"], cwd=ROOT / "formal",
-                           capture_output=True, text=True, timeout=3600)
-        out = r.stdout + r.stderr
+        _, out = sh(["sby", "-f", "wpu_core.sby", "prove"], ROOT / "formal")
         if "DONE (PASS" in out:
             return "SURVIVED"
         m = re.search(r"Assert failed in wpu_core: (\S+)", out)
         return f"caught: formal {m.group(1)}" if m else "FAILED otherwise: " + out[-300:]
     env = dict(os.environ, WPU_TESTCASE=how[1], WPU_RAND_SEEDS="0:1000")
-    r = subprocess.run([str(ROOT / ".venv/bin/pytest"), "-q", "-s", "tests/rtl/test_core.py"],
-                       cwd=ROOT, env=env, capture_output=True, text=True, timeout=3600)
-    out = r.stdout + r.stderr
-    if r.returncode == 0:
+    rc, out = sh([str(ROOT / ".venv/bin/pytest"), "-q", "-s", "tests/rtl/test_core.py"],
+                 ROOT, env)
+    if rc == 0:
         return "SURVIVED"
     if "ESCAPE" in out:
         return "caught: " + re.search(r"ESCAPE[^\n]*", out).group(0)[:100]
