@@ -43,7 +43,7 @@ WPU_RTL    := rtl/core/wpu_isa_pkg.sv rtl/core/wpu_ram2.sv rtl/core/wpu_mcache.s
 
 FUZZ_COUNT ?= 2000
 
-.PHONY: test-rtl test-sw spec fuzz corpus mutate formal isa-doc hello hello-board wpu board-files board-test board-notebook board-bench board-wasi clean board-mgrd riscv-compare riscv-area
+.PHONY: test-rtl test-sw spec fuzz corpus mutate formal isa-doc hello hello-board wpu board-files board-test board-notebook board-bench board-wasi board-threads clean board-mgrd riscv-compare riscv-area
 
 test-rtl:
 	.venv/bin/pytest -q tests/rtl
@@ -255,6 +255,19 @@ board-wasi: $(WPU_OUT)/wpu.bit $(WASI_PROGS)
 	      $(BOARD_DIR)/wasi $(BOARD):wpu/r1/
 	ssh $(BOARD) "cd wpu/r1 && sudo bash -c 'source /etc/profile.d/pynq_venv.sh && source /etc/profile.d/xrt_setup.sh && python3 wasi_demo.py'" \
 	  | tee $(WPU_OUT)/board-wasi.log
+
+# R2: threaded programs on the board under the Python manager (tools/board/threads_demo.py).
+R2_SMALL := $(BOARD_DIR)/wasi/r2/r2_wake.wasm
+$(R2_SMALL): tools/board/threads_demo.py tests/sw/test_threads.py
+	.venv/bin/python tools/board/threads_demo.py --build $(BOARD_DIR)/wasi/r2
+board-threads: $(WPU_OUT)/wpu.bit $(THREAD_PROGS) $(R2_SMALL)
+	ssh $(BOARD) 'sudo systemctl stop wpu-mgrd 2>/dev/null; true'   # the daemon owns the WPU (D-069)
+	ssh $(BOARD) 'mkdir -p wpu/r2/wasi'
+	rsync -a --exclude __pycache__ sw/wpu/ $(BOARD):wpu/r2/wpu/
+	rsync -a $(WPU_OUT)/wpu.bit $(WPU_OUT)/wpu.hwh tools/board/threads_demo.py $(BOARD):wpu/r2/
+	rsync -a $(THREAD_PROGS) $(BOARD_DIR)/wasi/r2/ $(BOARD):wpu/r2/wasi/
+	ssh $(BOARD) "cd wpu/r2 && sudo bash -c 'source /etc/profile.d/pynq_venv.sh && source /etc/profile.d/xrt_setup.sh && python3 threads_demo.py $(BOARD_ARGS)'" \
+	  | tee $(WPU_OUT)/board-threads.log
 
 # Install the demo notebook in the board's Jupyter (http://192.168.3.1:9090) and execute it.
 # The notebook is generated: edit tools/gen_m4_notebook.py, not the .ipynb.

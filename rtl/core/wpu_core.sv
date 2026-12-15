@@ -960,7 +960,8 @@ module wpu_core
     // Notify (U_NTF): the untimed waiters on n_pa (n_m) and the timed ones (n_tm).
     // While the host writes one of n_m, notify waits a cycle (n_hold): the host and the
     // core never change one context's state in the same cycle, and the oldest waiter
-    // is never passed over (nor the only one missed).
+    // is never passed over (nor the only one missed). It also waits while a fill runs:
+    // a woken waiter, like INVOKE, RESUME and WAKE, starts only after every fill.
     logic [NCTX-1:0] n_m, n_tm;
     logic [CW-1:0]   n_oi;                  // the oldest of n_m
     logic            n_hold;
@@ -973,6 +974,7 @@ module wpu_core
             n_tm[c] = here && wt_tm[c];
             if (n_m[c] && h_new && h_we && h_isctx && h_ctx_ok && hctx == CW'(c)) n_hold = 1;
         end
+        if (f_len != 0 && n_m != '0) n_hold = 1;
         n_oi = '0;
         for (int c = NCTX - 1; c >= 0; c--) begin
             logic older;
@@ -1561,8 +1563,7 @@ module wpu_core
                 a_res  <= 64'd0;
                 wt_go  <= 1;
                 wt_tmn <= !p0[63];                           // > 0: timed (the manager's)
-                n_pa   <= d.mem_base + MEM_AW'(ea);
-            end
+            end                                              // (n_pa: set in U_AA)
             us <= U_APUSH;
         end
     endtask
@@ -2118,6 +2119,9 @@ module wpu_core
                     mbuf    <= '0;
                     wp_pend <= wm[4];
                     wp_idx  <= wm[3:0];
+                    // the physical address, for wait and notify; used only once the
+                    // checks below have passed
+                    n_pa    <= d.mem_base + MEM_AW'(e);
                     if ((e[2:0] & 3'(sz - 4'd1)) != 3'd0)
                         trap(TRAP_UNALIGNED_ATOMIC);
                     else if (34'(e) + 34'(sz) > 34'(d.mem_bytes))
@@ -2129,7 +2133,6 @@ module wpu_core
                         at_push <= 0;
                         us      <= U_MW;
                     end else if (icls == CLS_ATOM && akind == AK_NOTIFY) begin
-                        n_pa    <= d.mem_base + MEM_AW'(e);
                         n_left  <= p0[31:0];
                         n_woken <= '0;
                         us      <= U_NTF;

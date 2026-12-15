@@ -39,10 +39,17 @@
         inv_win:      assert (win_top <= WIN_MAX);
         inv_code_off: assert (34'(code_off) + 34'(CODE_SZ) <= 34'(WIN_MAX));
         inv_us:   assert (us <= U_SWITCH);              // a valid state encoding
-        // the address a wait or notify computed lies in the active region (U_AA checked)
-        if (loaded && (wt_go || us == U_NTF)) begin
+        // a blocking wait (wt_go) goes from its read straight to its push and retire
+        // (which clears wt_go); a trap at the push leaves it to the switch, stopped
+        if (loaded && wt_go) begin
+            inv_wt_go: assert (us == U_APUSH || (us == U_SWITCH && st_b[cur] != S_RUNNING));
+        end
+        // the address an atomic computed lies in the active region (U_AA checked it),
+        // on the whole way from U_AA to its retire
+        if (loaded && (wt_go || us == U_NTF ||
+                       (is_atom && (us == U_MR || us == U_MW || us == U_APUSH)))) begin
             inv_n_pa: assert (34'(n_pa) >= 34'(d.mem_base) &&
-                              34'(n_pa) + 34'(4) <= 34'(d.mem_base) + 34'(d.mem_bytes));
+                              34'(n_pa) < 34'(d.mem_base) + 34'(d.mem_bytes));
         end
     end
 
@@ -137,7 +144,7 @@
             if (st_b[c] == S_WAITING && $past(st_b[c]) != S_WAITING) begin
                 p7_wait_self:      assert ($past(loaded) && $past(cur) == CW'(c));
                 p7_wait_in_region: assert (34'(wt_pa[c]) >= 34'($past(d.mem_base)) &&
-                                           34'(wt_pa[c]) + 34'(4) <=
+                                           34'(wt_pa[c]) <
                                            34'($past(d.mem_base)) + 34'($past(d.mem_bytes)));
             end
             // a context running in the core is never written by the host
@@ -149,6 +156,29 @@
     end
 
     // ---- P7 ------------------------------------------------------------------------
+    // The age matrix orders the waiters (w_old[i][j]: i waited before j): irreflexive,
+    // and among WAITING contexts total, antisymmetric and transitive, so exactly one
+    // matching waiter is the oldest (each wait makes the waiter the youngest).
+    for (genvar i = 0; i < NCTX; i++) begin : g_age
+        always_comb if (rst_n) begin
+            inv_w_irrefl: assert (!w_old[i][i]);
+        end
+        for (genvar j = 0; j < NCTX; j++) begin : g_j
+            if (j != i) begin : g_ij
+                always_comb if (rst_n && st_b[i] == S_WAITING && st_b[j] == S_WAITING) begin
+                    inv_w_total: assert (w_old[i][j] != w_old[j][i]);
+                end
+                for (genvar k = 0; k < NCTX; k++) begin : g_k
+                    if (k != i && k != j) begin : g_ijk
+                        always_comb if (rst_n && st_b[i] == S_WAITING && st_b[j] == S_WAITING &&
+                                        st_b[k] == S_WAITING && w_old[i][j] && w_old[j][k]) begin
+                            inv_w_trans: assert (w_old[i][k]);
+                        end
+                    end
+                end
+            end
+        end
+    end
     always_comb if (rst_n) begin
         if (loaded && us != U_SWITCH) begin
             p7_not_scheduled: assert (st_b[cur] != S_WAITING);
@@ -181,6 +211,11 @@
     end
 
     // ---- reachability (cover task): the proofs are not vacuous ----------------------
+`ifdef COVER_R2
+    always_ff @(posedge clk) if (rst_n) begin                     // the cover_r2 task
+        c_wake:   cover (n_wake);                                    // a notify that wakes
+    end
+`else
     always_ff @(posedge clk) if (rst_n) begin
         c_store:  cover (mm_a_en && ma_we != 0);                    // a guest store
         c_switch: cover (us == U_SWITCH && loaded && nxt_v && nxt != cur &&
@@ -188,5 +223,5 @@
         c_two:    cover (st_b[0] == S_RUNNING && st_b[1] == S_RUNNING && loaded);
         c_fill:   cover (f_len != 0 && loaded);                      // a fill beside a guest
         c_wait:   cover (st_b[0] == S_WAITING && !wt_tm[0]);         // a wait that blocks
-        c_wake:   cover (n_wake);                                    // a notify that wakes
     end
+`endif

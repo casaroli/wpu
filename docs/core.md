@@ -356,7 +356,7 @@ programs that do not share memory never match). Without a timeout (timeout < 0) 
 context stays live (o_run high, no interrupt) and only a `notify` wakes it; with a
 timeout, o_run falls and the manager keeps the deadline (WAKE). `notify` wakes up
 to count WAITING contexts without a timeout whose WAIT_PA matches, oldest first, one
-per cycle (`U_NTF`). If count is left and the notifier's SWAIT bit is set or a
+per cycle (`U_NTF`); like INVOKE, RESUME and WAKE, a wake waits for fills to finish. If count is left and the notifier's SWAIT bit is set or a
 waiter with a timeout matches, the notifier stops in HOSTCALL with HC_KIND = 2
 (HC_NARGS 2, HC_NRES 1): address and count at stack[SP], stack[SP+1], WAIT_PA the
 address, WAIT_INFO[12:8] the number the core woke. The manager wakes what it
@@ -422,9 +422,15 @@ switching, sharing the pools and the host port under load:
 6. **Debug units**: breakpoints and watchpoints are per context and need the
    debug capability; BRK traps without it; a RESUME with a stale GEN is ignored.
 7. **Scheduling**: quantum, switch counts, PREEMPTED and HALT on running contexts.
+   **Threads** (R2, D-078): wasi-threads programs on several contexts under the
+   manager's loop (`wpu.threads.DeviceThreads`), then replayed on the model in the
+   order the core ran them, from the commit log with its WAKE lines
+   (`wpu.threads.Replay`): wait/notify with wakes oldest first, timeouts, a notify
+   that wakes a timed and an untimed waiter (HC_NOTIFY), the thread limit,
+   `memory.grow` while threads run, C pthreads and Rust `std::thread`.
    **Perf** (not in the default run's pass criteria): cycles per instruction of the
    demo programs, written to `build/sim/core/perf.json`.
-8. **Mutation check** (`make mutate`, `tools/mutate_core.py`): each of 46 safety
+8. **Mutation check** (`make mutate`, `tools/mutate_core.py`): each of 52 safety
    checks is removed in turn and must be caught by the check named for it: the
    random-image test (instruction checks, the fast-path overflow, and the fast-path
    guards: fetch-ahead and operand-read bounds, tos reload), the formal proof (the
@@ -437,7 +443,10 @@ switching, sharing the pools and the host port under load:
    memory path and the fast calls and returns add 12 (forwarding, the next instruction's checks, the one globals
    port, the second stack read's fence, the store's tos reload and byte enables,
    the return's result write and tos reload, the frame push only on success, the
-   operand read of the instruction after a load);
+   operand read of the instruction after a load); R2 adds 6 (atomic alignment and
+   bounds, caught by random images; notify's address match, its leaving timed
+   waiters alone and a wait leaving the core, caught by the proof; oldest first,
+   caught by the threads test);
    **hazards**, a directed test, runs the pairs random images rarely produce
    against the model.
 9. **Formal** (`make formal`, D-049). SymbiYosys with yosys-slang; RAMs replaced by
@@ -447,8 +456,14 @@ switching, sharing the pools and the host port under load:
    context's descriptor and number are constant while it runs; a descriptor in the
    bank changes only by a host write to that context while it is neither RUNNING
    nor in the core; a context's state changes only by the host or while that
-   context is in the core. A cover task shows stores, preemption and two
-   RUNNING contexts are reachable (the proof is not vacuous).
+   context is in the core, except that a notify makes a WAITING context RUNNING
+   (P5); a WAITING context is never in the core, a wait's address lies in the
+   waiter's region, and a notify wakes only a WAITING context without a timeout on
+   its own address, in its own region (P7, R2). A cover task shows stores,
+   preemption, two RUNNING contexts, a fill beside a guest and a wait that blocks
+   are reachable (the proof is not vacuous); `cover_r2` (two contexts) reaches a
+   notify that wakes a waiter, 24 cycles from reset. The covers use Bitwuzla, the
+   proof Yices.
 
 Results: see `prototype-plan.md` §5.
 
