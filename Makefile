@@ -219,13 +219,15 @@ $(WASMTIME_TAR):
 	curl -sSL -o $@.part https://github.com/bytecodealliance/wasmtime/releases/download/$(WASMTIME_VER)/$(@F)
 	echo "$(WASMTIME_SHA)  $@.part" | sha256sum -c --quiet
 	mv $@.part $@
-board-demo: board-mgrd $(BOARD_DIR)/wasi/primecount.wasm $(WASMTIME_TAR) build/third_party/wamr
+board-demo: board-mgrd $(BOARD_DIR)/wasi/primecount.wasm $(THREAD_PROGS) $(WASMTIME_TAR) build/third_party/wamr
 	ssh $(BOARD) 'mkdir -p wpu/demo/bin wpu/bench/src/wamr'
 	tar -xJf $(WASMTIME_TAR) -O wasmtime-$(WASMTIME_VER)-aarch64-linux/wasmtime > build/wasmtime-aarch64
 	rsync -a --chmod=F755 build/wasmtime-aarch64 $(BOARD):wpu/demo/bin/wasmtime
 	rsync -a build/third_party/wamr/product-mini build/third_party/wamr/core build/third_party/wamr/build-scripts $(BOARD):wpu/bench/src/wamr/
 	ssh $(BOARD) 'test -x wpu/demo/bin/iwasm || (cd wpu/bench/src/wamr/product-mini/platforms/linux && mkdir -p build && cd build && cmake .. -DCMAKE_BUILD_TYPE=Release -DWAMR_BUILD_FAST_INTERP=1 -DWAMR_BUILD_AOT=0 -DWAMR_BUILD_JIT=0 > /dev/null && make -s -j4 iwasm && cp iwasm ~/wpu/demo/bin/)'
-	rsync -a --chmod=F755 $(BOARD_DIR)/wasi/primecount.wasm tools/demo/compare.sh $(BOARD):wpu/demo/
+	# the threads demo (R2): WAMR with wasi-threads, a build of its own
+	ssh $(BOARD) 'test -x wpu/demo/bin/iwasm-threads || (cd wpu/bench/src/wamr/product-mini/platforms/linux && mkdir -p build-threads && cd build-threads && cmake .. -DCMAKE_BUILD_TYPE=Release -DWAMR_BUILD_FAST_INTERP=1 -DWAMR_BUILD_AOT=0 -DWAMR_BUILD_JIT=0 -DWAMR_BUILD_SHARED_MEMORY=1 -DWAMR_BUILD_LIB_WASI_THREADS=1 > /dev/null && make -s -j4 iwasm && cp iwasm ~/wpu/demo/bin/iwasm-threads)'
+	rsync -a --chmod=F755 $(BOARD_DIR)/wasi/primecount.wasm $(THREAD_PROGS) tools/demo/compare.sh tools/demo/threads.sh $(BOARD):wpu/demo/
 	ssh $(BOARD) 'cd wpu/demo && ./primecount.wasm 1000 && bin/wasmtime --version && bin/iwasm --version | head -1'
 .PHONY: board-demo
 

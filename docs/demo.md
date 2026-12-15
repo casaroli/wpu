@@ -35,15 +35,15 @@ ROUNDS repeats the sieve, so a run lasts long enough to watch in `htop`.
    ```
    date                              # the right date (the board has no RTC battery)
    systemctl is-active wpu-mgrd      # active
-   cd ~/wpu/demo && ls               # bin/  compare.sh  primecount.wasm
+   cd ~/wpu/demo && ls               # bin/  compare.sh  primecount.wasm  pthreads.wasm  threads.sh  threads.wasm
    ./primecount.wasm 1000            # 168 primes below 1000; the largest is 997
    ```
    The first `./primecount.wasm` converts the module and caches it
    (`~/.cache/wpu/`), which takes about a second. Run it once before the audience
    arrives.
 4. **If anything is missing,** from the repository on the development machine:
-   `make board-demo`. It installs the daemon, Wasmtime and `iwasm`, and copies the
-   program and the script.
+   `make board-demo`. It installs the daemon, Wasmtime and `iwasm` (and a second
+   `iwasm` with wasi-threads for §5), and copies the programs and the scripts.
 5. **Open two terminals** on the board: one for commands, one for `htop`.
 
 ## The demo
@@ -119,6 +119,35 @@ It ends with `trap OOB_MEMORY`. The core's bounds check stopped it, not software
 Every program gets its own memory, table and stacks, enforced in hardware
 ([r1.md](r1.md)).
 
+### 5. Threads (optional, 3 min)
+
+```
+./threads.sh            # about 10 seconds
+```
+
+Two threaded programs (R2): pthreads in C, where 4 workers take one mutex per item
+(they contend all the time), and Rust `std::thread`, where 8 threads use an atomic
+counter, a channel, a `Mutex<HashMap>` and a barrier. Wasmtime is not in the table:
+it dropped wasi-threads (v51). WAMR's interpreter runs them with its wasi-threads
+build.
+
+| Runner | Wall | CPU of the process | Board CPU busy (4 cores) |
+|---|---|---|---|
+| WAMR, pthreads 4 x 200,000 | 0.63 s | 2.14 s | 88 % |
+| **WPU**, pthreads 4 x 200,000 | 1.13 s | **0.02 s** | **2 %** |
+| WAMR, Rust 8 x 100,000 | 0.57 s | 0.97 s | 43 % |
+| **WPU**, Rust 8 x 100,000 | 1.27 s | **0.03 s** | **7 %** |
+
+*Say:*
+- **Each thread is a hardware context.** The WPU switches between them itself;
+  `memory.atomic.wait` and `notify` are instructions of the core. The ARM cores
+  only start the threads and print.
+- **WAMR uses all four ARM cores** for the C program (2.1 s of CPU in 0.6 s): each
+  thread is an OS thread, and the contended lock costs it system calls. The WPU
+  runs the same program in 1.1 s on one core at 100 MHz, using 20 ms of ARM time.
+- **The Rust program asks for 32 MiB** (`wpu-run --pages 512`): each thread's stack
+  comes from the program's memory, and std gives each 2 MiB.
+
 ## Questions people ask
 
 - **Why is the WPU slower?** The WPU is one core at 100 MHz. Each ARM core runs at
@@ -148,3 +177,4 @@ Every program gets its own memory, table and stacks, enforced in hardware
 | the first run is slow | that is the conversion; it is cached after the first run |
 | the date is wrong | `sudo date -s "YYYY-MM-DD HH:MM"` (TLS and logs need it) |
 | `compare.sh` takes too long | `./compare.sh 3000000 3 4` (fewer rounds) or `./compare.sh 3000000 10 1` (skip the copies) |
+| `threads.sh` says `bin/iwasm-threads: No such file` | `make board-demo` builds it on the board (about 2 minutes) |
