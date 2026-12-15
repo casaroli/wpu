@@ -228,7 +228,8 @@ board-demo: board-mgrd $(BOARD_DIR)/wasi/primecount.wasm $(THREAD_PROGS) $(WASMT
 	ssh $(BOARD) 'test -x wpu/demo/bin/iwasm || (cd wpu/bench/src/wamr/product-mini/platforms/linux && mkdir -p build && cd build && cmake .. -DCMAKE_BUILD_TYPE=Release -DWAMR_BUILD_FAST_INTERP=1 -DWAMR_BUILD_AOT=0 -DWAMR_BUILD_JIT=0 > /dev/null && make -s -j4 iwasm && cp iwasm ~/wpu/demo/bin/)'
 	# the threads demo (R2): WAMR with wasi-threads, a build of its own
 	ssh $(BOARD) 'test -x wpu/demo/bin/iwasm-threads || (cd wpu/bench/src/wamr/product-mini/platforms/linux && mkdir -p build-threads && cd build-threads && cmake .. -DCMAKE_BUILD_TYPE=Release -DWAMR_BUILD_FAST_INTERP=1 -DWAMR_BUILD_AOT=0 -DWAMR_BUILD_JIT=0 -DWAMR_BUILD_SHARED_MEMORY=1 -DWAMR_BUILD_LIB_WASI_THREADS=1 > /dev/null && make -s -j4 iwasm && cp iwasm ~/wpu/demo/bin/iwasm-threads)'
-	rsync -a --chmod=F755 $(BOARD_DIR)/wasi/primecount.wasm $(THREAD_PROGS) tools/demo/compare.sh tools/demo/threads.sh $(BOARD):wpu/demo/
+	rsync -a --chmod=F755 $(BOARD_DIR)/wasi/primecount.wasm $(THREAD_PROGS) tools/demo/compare.sh tools/demo/threads.sh \
+	      tools/board/lockbench.sh tools/board/lockbench_more.sh $(BOARD):wpu/demo/
 	ssh $(BOARD) 'cd wpu/demo && ./primecount.wasm 1000 && bin/wasmtime --version && bin/iwasm --version | head -1'
 .PHONY: board-demo
 

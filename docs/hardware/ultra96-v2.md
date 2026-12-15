@@ -44,7 +44,20 @@ First connected 2026-12-11.
   memory access that never completes (a stalled bus or DDR path, not a kernel crash),
   and `rrd pc` then still gives a sampled PC (look it up in `/proc/kallsyms` after the
   reboot; the kernel is not randomized). The journal is persistent (`journalctl -b -1`),
-  but its last ~30 s before a hang may be missing. Seen once, 15 Dec 2026 (`r2.md` §4).
+  but its last ~30 s before a hang may be missing. Seen twice, 15 Dec 2026 (`r2.md` §4).
+  More evidence before the reset, all reads:
+  - `rrd pc` on a core that will not halt gives a sampled PC. Take it before halting
+    any other core: halting one makes the others wait for it (the second hang's later
+    samples were `smp_call_function_single`, waiting for the halted #0).
+  - Memory and the PL through the JTAG AXI port, which bypasses the cores:
+    `targets -set -filter {name =~ "PSU"}; mrd -force -arm-ap 0 <addr>`. Plain
+    `mrd -force` tries to flush the caches through a halted core and fails. The WPU's
+    registers sit at 0xA000_0000 (`core.md`): STATE of context c at
+    0xA000_1008 + 0x100·c.
+  - The PS's error registers: PMU_GLOBAL.ERROR_STATUS_1/2 (0xFFD80530, 0xFFD80540),
+    the CCI-400's imprecise error (0xFD6E0010), HP0's AFI status (0xFD380E00).
+  - Long runs: stream the console (`/dev/ttyUSB1`, after `dmesg -n 8` on the
+    board), `dmesg -w` and `tools/board/sensors.sh` to the host over ssh.
 
 ### USB gadget troubleshooting (2026-12-11), resolved
 - Host: the Genesys hub (USB 2 side `1-1`, USB 3 side `4-1`) shows only the JTAG
