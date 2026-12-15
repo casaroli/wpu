@@ -101,7 +101,8 @@ def main() -> None:
     b0 = next(b for b in benches if b.startswith("sha256") and b.endswith("-O2"))
     for rt, name in RUNTIMES:
         r = rows[b0]["small"][rt]
-        print(f"| {name} | {r['elf']['text']:,} | {r['heap_inst']:,} |")
+        heap = "—" if rt == "native" else f"{r['heap_inst']:,}"
+        print(f"| {name} | {r['elf']['text']:,} | {heap} |")
     print()
 
     if not area:
@@ -121,28 +122,55 @@ def main() -> None:
                   f"{a['fmax_mhz']:.0f} MHz | {a['dynamic_w']:.3f} W |")
     print()
 
-    # ---- per area
-    print("**Work per second per LUT: the WPU against Ibex + an interpreter** (geometric mean "
-          "over the benchmarks; each core at its own maximum clock; above 1: the WPU does more "
-          "per LUT)\n")
-    wds = [d for d in ("wpu8", "wpu1") if d in area]
-    print("| Ibex | Wasm | " + " | ".join(f"vs {rt} ({w})" for w in wds for rt in INTERP) + " |")
-    print("|---|---|" + "---|" * (len(wds) * len(INTERP)))
-    for cfg in cfgs:
-        ia = area.get(f"ibex-{cfg}")
-        if not ia:
-            continue
+    # ---- time and per area
+    wds = [(d, n) for d, n in (("wpu8", "8 contexts"), ("wpu1", "1 context")) if d in area]
+    ibexes = [(c, f"Ibex `{c}`") for c in cfgs if f"ibex-{c}" in area]
+
+    def ratio(cfg, rt, opt, w, ia, per_lut):
+        """Geometric mean over the benchmarks of (Ibex time / WPU time), times
+        (Ibex LUTs / WPU LUTs) if per_lut: above 1, the WPU does more."""
+        if rt == "native" and opt != "-O2":
+            return None  # native C has no -O0 counterpart of the WPU's runs
+        bs = [b for b in benches if b.endswith(opt) and cfg in rows[b]]
+        wa = area[w]
+        speed = geomean([(cyc(b, cfg, rt) / ia["fmax_mhz"]) / (wcyc(b) / wa["fmax_mhz"])
+                         for b in bs])
+        return speed * ia["luts"] / wa["luts"] if per_lut else speed
+
+    def cell(x):
+        return "—" if x is None else f"{x:.2f}"
+
+    w0, w0n = wds[0]
+    print(f"**Time per call, each core at its own maximum clock** (geometric mean over the "
+          f"benchmarks; how many times longer than the WPU core with {w0n}, "
+          f"{area[w0]['fmax_mhz']:.0f} MHz)\n")
+    print("| RISC-V core | Wasm | " + " | ".join(n for _, n in RUNTIMES) + " |")
+    print("|---|---|" + "---|" * len(RUNTIMES))
+    for cfg, cn in ibexes:
+        ia = area[f"ibex-{cfg}"]
         for opt in ("-O2", "-O0"):
-            bs = [b for b in benches if b.endswith(opt) and cfg in rows[b]]
-            cells = []
-            for w in wds:
-                wa = area[w]
-                for rt in INTERP:
-                    speed = geomean([(cyc(b, cfg, rt) / ia["fmax_mhz"]) / (wcyc(b) / wa["fmax_mhz"]) for b in bs])
-                    cells.append(f"{speed * ia['luts'] / wa['luts']:.2f}")
-            print(f"| `{cfg}` | {opt} | " + " | ".join(cells) + " |")
+            print(f"| {cn} ({ia['fmax_mhz']:.0f} MHz) | {opt} | " +
+                  " | ".join(cell(ratio(cfg, rt, opt, w0, ia, False)) for rt, _ in RUNTIMES) + " |")
     print()
 
+    print("**Work per second per LUT: the WPU core against a RISC-V core** (geometric mean over "
+          "the benchmarks; each core at its own maximum clock; above 1: the WPU does more per "
+          "LUT)\n")
+    print("| WPU core | RISC-V core | Wasm | " + " | ".join(n for _, n in RUNTIMES) + " |")
+    print("|---|---|---|" + "---|" * len(RUNTIMES))
+    cher = area.get("ibex-cheriot")
+    for w, wn in wds:
+        for cfg, cn in ibexes:
+            ia = area[f"ibex-{cfg}"]
+            for opt in ("-O2", "-O0"):
+                print(f"| {wn} | {cn} | {opt} | " +
+                      " | ".join(cell(ratio(cfg, rt, opt, w, ia, True)) for rt, _ in RUNTIMES) + " |")
+        if cher and "maxperf" in cfgs:
+            # CHERIoT's own cycles need its toolchain: estimated with `maxperf`'s
+            # rv32imc cycles, at the CHERIoT core's area and clock.
+            print(f"| {wn} | Ibex CHERIoT (estimate) | -O2 | "
+                  f"{cell(ratio('maxperf', 'native', '-O2', w, cher, True))} | — | — | — |")
+    print()
 
 if __name__ == "__main__":
     main()
