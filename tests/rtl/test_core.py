@@ -387,12 +387,15 @@ async def debug_units(dut):
         b.dev.command(CMD_RESUME)
         assert b.wait().kind == "ok"
         wpu.set_watchpoint(1, None)
-        # no debug capability: breakpoints and step are ignored
-        wpu.set_breakpoint(2, 4, pc_bp)
-        nodbg.start("run", 6, ctrl=CTRL_STEP)
-        o = nodbg.wait()
-        assert o.kind == "ok", o
-        wpu.set_breakpoint(2, None)
+        # no debug capability: breakpoints and step are ignored, both where the decode
+        # stage checks them (pc_bp, fetched ahead) and where the fetch stage does (the
+        # body's first instruction: INVOKE runs ENTER, then fetches it in U_F)
+        for pc in (pc_bp, nodbg._func("run")[0] + 8):
+            wpu.set_breakpoint(2, 4, pc)
+            nodbg.start("run", 6, ctrl=CTRL_STEP)
+            o = nodbg.wait()
+            assert o.kind == "ok", (hex(pc), o)
+            wpu.set_breakpoint(2, None)
         # BRK: halts with the capability, traps ILLEGAL_OP without it
         for p, want in ((a, S_HALTED), (nodbg, S_TRAPPED)):
             w0 = p.dev.rd(p.dev.CODE + pc_bp)
