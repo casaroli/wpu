@@ -7,6 +7,7 @@ them) and counts switches, waits and instructions.
   lock_holder.py candidate    today, rule 1 (agreed) and rule 1 + the candidate on every
                               threaded program; each the mean and standard deviation over
                               quanta 240..272, since one schedule can be off by 10 %
+  lock_holder.py quantum      rule 1 alone with a quantum of 1024 and 4096 on the lock programs
 
   defer: an atomic that writes nonzero over 0 (a lock taken) opens a section, one
          that writes 0 over nonzero (released) closes it; while a section is open
@@ -164,6 +165,26 @@ if sys.argv[1:] == ["candidate"]:       # D-081's candidate rule on every thread
     CONFIGS = [("today", dict(q=256)), ("rule 1", dict(q=256, **{"yield": True})),
                ("rule 1+cand", dict(q=256, cas=True, cap=256, **{"yield": True})),
                ("+cand+debt", dict(q=256, cas=True, cap=256, debt=True, **{"yield": True}))]
+
+if sys.argv[1:] == ["quantum"]:       # the alternative to the window: rule 1 with a longer quantum
+    import statistics
+    RB = Path(ROOT / "build/board/wasi/rayonbench.wasm").read_bytes()
+    PT = Path(ROOT / "build/board/wasi/pthreads.wasm").read_bytes()
+    CASES = [("heavy 8x2000", LB, ["heavy", "8", "2000"]), ("pthreads 8x2000", PT, ["8", "2000"]),
+             ("std rw 8x2000", RB, ["rw", "8", "2000"]), ("spinlock 8x2000", RB, ["spin", "8", "2000"])]
+    print(f"{'case':18} {'quantum':>8} {'ok':3} {'switches':>9} {'instr':>10} {'sd':>7}   (rule 1 only; "
+          "means over the quantum -6 %, -3 %, 0, +3 %, +6 %)")
+    for name, wasm, args in CASES:
+        for q0 in (1024, 4096):
+            rs = []
+            for q in (round(q0 * f) for f in (0.94, 0.97, 1.0, 1.03, 1.06)):
+                MODE.update({"defer": False, "yield": True, "cap": 4096, "cas": False, "debt": False, "q": q})
+                rs.append(run(wasm, args))
+            ok = all(r[0] for r in rs)
+            sw, ins = (statistics.mean(r[k] for r in rs) for k in (1, 3))
+            sd = statistics.stdev(r[3] for r in rs)
+            print(f"{name:18} {q0:8d} {'ok' if ok else 'BAD':3} {sw:9.0f} {ins:10.0f} {sd:7.0f}", flush=True)
+    sys.exit(0)
 
 if sys.argv[1:] == ["fair"]:          # the candidate against a thread that games it
     import re
