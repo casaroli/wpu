@@ -1,0 +1,93 @@
+#!/bin/bash
+# r2.md §10: QUANTUM 256 against 1,024 (and 4,096) on the board, with D-081's rule 1
+# in hardware (VERSION 10). Run in a directory that holds the programs (executable:
+# binfmt_misc runs them through wpu-run) and pm (tools/board/stall/pm.c), with
+# wpu-mgrd running. QUANTUM is written straight to the register, as the daemon sets
+# it only when it starts; the script puts the daemon's value back at the end.
+#
+#   bash quantum_study.sh [ROUNDS] [QUANTUM ...]      default: 3 rounds, 256 1024 4096
+#
+# Per program and quantum: the best wall time of ROUNDS runs and the core's switches
+# in that run. Then the host-call latency: writes.wasm (2,000 fd_write calls) alone
+# and beside seven spin.wasm (busy contexts), per call.
+set -u
+R=${1:-3}
+shift || true
+QS=${*:-256 1024 4096}
+cd "$(dirname "$0")"
+WPU=$((0xA0000000))
+reg() { local v; v=$(sudo ./pm $((WPU + $1)) ${2:-} | awk '{print $2}'); echo $((v)); }
+Q0=$(reg 0x030)
+trap 'reg 0x030 $Q0 > /dev/null; kill ${SPIN[@]:-} 2> /dev/null' EXIT
+
+PROGS=(
+    "lockbench.wasm heavy 8 200000"
+    "lockbench.wasm light 8 200000"
+    "lockbench.wasm pingpong 2 100000"
+    "pthreads.wasm 8 200000"
+    "threads.wasm 8 100000"
+    "rayonbench.wasm sum 8 200000"
+    "rayonbench.wasm sort 8 100000"
+    "rayonbench.wasm rw 8 2000"
+    "rayonbench.wasm spin 8 2000"
+    "rayonbench.wasm cas 8 5000"
+)
+
+now() { date +%s.%N; }
+sub() { awk -v a="$1" -v b="$2" 'BEGIN{printf "%.3f", a - b}'; }
+
+# one PROG ARGS... -> "best_s switches"
+one() {
+    local best= bsw= i t0 t1 s0 s1 dt
+    for ((i = 0; i < R; i++)); do
+        s0=$(reg 0x044); t0=$(now)
+        ./"$@" > /tmp/qs.out 2> /tmp/qs.err
+        t1=$(now); s1=$(reg 0x044)
+        grep -q correct /tmp/qs.out || { echo "WRONG: $*: $(cat /tmp/qs.out /tmp/qs.err)" >&2; return 1; }
+        dt=$(sub "$t1" "$t0")
+        if [ -z "$best" ] || awk -v a="$dt" -v b="$best" 'BEGIN{exit !(a < b)}'; then
+            best=$dt bsw=$(( (s1 - s0) & 0xFFFFFFFF ))
+        fi
+    done
+    echo "$best $bsw"
+}
+
+printf '%-34s' program
+for q in $QS; do printf ' %16s' "Q=$q s/switches"; done
+echo
+for p in "${PROGS[@]}"; do
+    printf '%-34s' "$p"
+    for q in $QS; do
+        reg 0x030 "$q" > /dev/null
+        r=$(one $p) || r="FAIL -"
+        printf ' %16s' "${r% *}/${r#* }"
+    done
+    echo
+done
+
+echo
+echo "host-call latency: writes.wasm, 2,000 fd_write calls (us per call)"
+printf '%-10s %10s %14s\n' quantum alone "7 busy beside"
+SPIN=()
+for q in $QS; do
+    reg 0x030 "$q" > /dev/null
+    best=
+    for ((i = 0; i < R; i++)); do
+        t0=$(now); ./writes.wasm > /dev/null; t1=$(now)
+        dt=$(sub "$t1" "$t0")
+        [ -z "$best" ] || awk -v a="$dt" -v b="$best" 'BEGIN{exit !(a < b)}' && best=$dt
+    done
+    alone=$best
+    SPIN=()
+    for ((k = 0; k < 7; k++)); do ./spin.wasm & SPIN+=($!); done
+    sleep 2
+    best=
+    for ((i = 0; i < R; i++)); do
+        t0=$(now); ./writes.wasm > /dev/null; t1=$(now)
+        dt=$(sub "$t1" "$t0")
+        [ -z "$best" ] || awk -v a="$dt" -v b="$best" 'BEGIN{exit !(a < b)}' && best=$dt
+    done
+    kill "${SPIN[@]}" 2> /dev/null; wait "${SPIN[@]}" 2> /dev/null; SPIN=()
+    awk -v q="$q" -v a="$alone" -v b="$best" 'BEGIN{printf "%-10s %10.1f %14.1f\n", q, a / 2000 * 1e6, b / 2000 * 1e6}'
+    sleep 1
+done

@@ -46,14 +46,16 @@ fn image_bytes(path: &str) -> Result<Vec<u8>, String> {
     if !b.starts_with(b"\0asm") {
         return Err(format!("{path}: neither a Wasm module nor a WPU image"));
     }
-    let key = sha256_hex(&b);
+    let conv = std::env::var("WPU_CONVERTER").unwrap_or_else(|_| CONVERTER.into());
+    let mut id = crate::sha256::digest(&b).to_vec();
+    id.extend_from_slice(&converter_id(Path::new(&conv)));
+    let key = sha256_hex(&id);
     let dir = cache_dir();
     let out = dir.join(format!("{key}.wpu"));
     if let Ok(img) = std::fs::read(&out) && Image::parse(&img).is_ok() {
         return Ok(img);
     }
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let conv = std::env::var("WPU_CONVERTER").unwrap_or_else(|_| CONVERTER.into());
     let tmp = dir.join(format!("{key}.{}.tmp.wpu", std::process::id()));
     let st = std::process::Command::new("python3").arg(&conv).arg(path).arg("-o").arg(&tmp)
         .stdout(std::process::Stdio::null()).status().map_err(|e| format!("run the converter {conv}: {e}"))?;
@@ -63,6 +65,27 @@ fn image_bytes(path: &str) -> Result<Vec<u8>, String> {
     }
     std::fs::rename(&tmp, &out).map_err(|e| e.to_string())?;
     std::fs::read(&out).map_err(|e| e.to_string())
+}
+
+/// What a converted image depends on besides the module: the converter and the
+/// package it imports (`sw/wpu/*.py` beside its `tools/`, as `wpu_convert.py` finds
+/// it), so images an older converter made are not used once it changes. A digest of
+/// their contents: a few hundred KiB, read on each run (under a millisecond).
+fn converter_id(conv: &Path) -> [u8; 32] {
+    let mut all = std::fs::read(conv).unwrap_or_default();
+    if let Some(root) = conv.parent().and_then(Path::parent)
+        && let Ok(rd) = std::fs::read_dir(root.join("sw/wpu"))
+    {
+        let mut files: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|x| x == "py")).collect();
+        files.sort();
+        for f in files {
+            all.extend_from_slice(f.file_name().map(|n| n.as_encoded_bytes()).unwrap_or_default());
+            all.push(0);
+            all.extend_from_slice(&std::fs::read(&f).unwrap_or_default());
+        }
+    }
+    crate::sha256::digest(&all)
 }
 
 fn cache_dir() -> PathBuf {
@@ -323,4 +346,30 @@ fn sandbox(cwd: &Path) -> Result<i32, String> {
 fn sha256_hex(b: &[u8]) -> String {
     let d = crate::sha256::digest(b);
     d.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::converter_id;
+
+    #[test]
+    fn converter_id_follows_the_converter_and_its_package() {
+        let root = std::env::temp_dir().join(format!("wpu-conv-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("tools")).unwrap();
+        std::fs::create_dir_all(root.join("sw/wpu")).unwrap();
+        let conv = root.join("tools/wpu_convert.py");
+        std::fs::write(&conv, "convert").unwrap();
+        std::fs::write(root.join("sw/wpu/convert.py"), "a").unwrap();
+        std::fs::write(root.join("sw/wpu/notes.txt"), "x").unwrap();
+        let a = converter_id(&conv);
+        assert_eq!(a, converter_id(&conv));
+        std::fs::write(root.join("sw/wpu/notes.txt"), "y").unwrap(); // not Python: ignored
+        assert_eq!(a, converter_id(&conv));
+        std::fs::write(root.join("sw/wpu/convert.py"), "b").unwrap();
+        let b = converter_id(&conv);
+        assert_ne!(a, b);
+        std::fs::write(&conv, "convert2").unwrap();
+        assert_ne!(b, converter_id(&conv));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }
