@@ -44,8 +44,13 @@ First connected 2026-12-11.
   memory access that never completes (a stalled bus or DDR path, not a kernel crash),
   and `rrd pc` then still gives a sampled PC (look it up in `/proc/kallsyms` after the
   reboot; the kernel is not randomized). The journal is persistent (`journalctl -b -1`),
-  but its last ~30 s before a hang may be missing. Seen twice, 15 Dec 2026 (`r2.md` §4).
-  More evidence before the reset, all reads:
+  but its last ~30 s before a hang may be missing. Seen three times, 15 and 16 Dec 2026
+  (`r2.md` §4). The third was a six-minute stall that ended by itself, within a second of
+  the first JTAG reads through the AXI port. So look through the debug port first and
+  wait before touching memory: `tools/board/stall_probe.py` does that, then touches one
+  thing at a time, pinging after each, and reads the kernel log out of DDR. Soaks run
+  under `tools/board/soak_watch.sh`, which starts the probe as soon as the board stops
+  answering. More evidence before the reset, all reads:
   - `rrd pc` on a core that will not halt gives a sampled PC. Take it before halting
     any other core: halting one makes the others wait for it (the second hang's later
     samples were `smp_call_function_single`, waiting for the halted #0).
@@ -58,6 +63,20 @@ First connected 2026-12-11.
     the CCI-400's imprecise error (0xFD6E0010), HP0's AFI status (0xFD380E00).
   - Long runs: stream the console (`/dev/ttyUSB1`, after `dmesg -n 8` on the
     board), `dmesg -w` and `tools/board/sensors.sh` to the host over ssh.
+  - The kernel log lives in DDR even when nothing reaches the console:
+    `stall_probe.py` reads it at this kernel's fixed addresses (5.15.19-xilinx-v2022.1:
+    `printk_info[2048]` at 0x015E7E40, descriptors at 0x01613E40, the 64 KiB text ring
+    at 0x016D32E0) and decodes it. `--parse DIR` decodes a saved dump.
+  - A53 debug registers through the APB-AP (`mrd -force -arm-ap 1`), core n at
+    0x80410000 + 0x100000·n: EDPRSR (+0x314), EDSCR (+0x088; bit 25 is PipeAdv, set
+    again after clearing it through EDRCR +0x090 if the core runs), EDPCSR (+0x0A0 low,
+    +0x0AC high, a 64-bit sampled PC). `rrd pc` gives only the low 32 bits. The daemon
+    is static and not position-independent (code at 0x234000), so a user PC can be
+    looked up in its binary with `llvm-objdump -d`.
+- **The USB 2.0 link to the onboard hub drops once a boot** ("usb usb1-port1: disabled
+  by hub (EMI?), re-enabling..."), between 14 s and 7 h after boot, and stays down until
+  the next boot; the SuperSpeed side stays up. Nothing uses the host ports, so it is
+  harmless; the third hang came 92 s after one, but every boot since 13 Dec has one.
 
 ### USB gadget troubleshooting (2026-12-11), resolved
 - Host: the Genesys hub (USB 2 side `1-1`, USB 3 side `4-1`) shows only the JTAG
