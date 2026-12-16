@@ -44,13 +44,15 @@ First connected 2026-12-11.
   memory access that never completes (a stalled bus or DDR path, not a kernel crash),
   and `rrd pc` then still gives a sampled PC (look it up in `/proc/kallsyms` after the
   reboot; the kernel is not randomized). The journal is persistent (`journalctl -b -1`),
-  but its last ~30 s before a hang may be missing. Seen three times, 15 and 16 Dec 2026
-  (`r2.md` §4). The third was a six-minute stall that ended by itself, within a second of
-  the first JTAG reads through the AXI port. So look through the debug port first and
-  wait before touching memory: `tools/board/stall_probe.py` does that, then touches one
-  thing at a time, pinging after each, and reads the kernel log out of DDR. Soaks run
-  under `tools/board/soak_watch.sh`, which starts the probe as soon as the board stops
-  answering. More evidence before the reset, all reads:
+  but its last ~30 s before a hang may be missing. Every hang so far (15 and 16 Dec
+  2026, `r2.md` §4) was a DDR stall in the PS: writes from the CCI stuck at DDR
+  controller ports 1 and 2, ended by any read that reaches the controller. So look
+  through the debug port first and wait before touching memory:
+  `tools/board/stall_probe.py` does that, reads the DDR controller's port state and
+  the WPU's, then touches one thing at a time (`--stages`), pinging after each, and
+  reads the kernel log out of DDR. Soaks run under `tools/board/soak_watch.sh`, which
+  starts the probe as soon as the board stops answering; `tools/board/stall/` has the
+  stall meter and the load cases. More evidence before the reset, all reads:
   - `rrd pc` on a core that will not halt gives a sampled PC. Take it before halting
     any other core: halting one makes the others wait for it (the second hang's later
     samples were `smp_call_function_single`, waiting for the halted #0).
@@ -75,13 +77,12 @@ First connected 2026-12-11.
     looked up in its binary with `llvm-objdump -d`.
 - **The USB 2.0 link to the onboard hub drops once a boot** ("usb usb1-port1: disabled
   by hub (EMI?), re-enabling..."), between 14 s and 7 h after boot, and stays down until
-  the next boot; the SuperSpeed side stays up. **After it, load stalls the A53s' DDR
-  accesses** (`r2.md` §4): every stall seen came after a drop, none before one. A
-  stall ends when another master reads DDR (a JTAG `mrd -force -arm-ap 0` of any DDR
-  address). Workaround under test: switch the USB host controller off at boot, before
-  any drop (`echo ff9e0000.usb1 > /sys/bus/platform/drivers/dwc3-xilinx/unbind`).
-  Nothing uses the host ports, and the gadget (`fe200000.usb`, under `ff9d0000.usb0`)
-  is untouched.
+  the next boot; the SuperSpeed side stays up. It matters because the USB host's poll
+  of that hub (every 256 ms) is what ends the PS's DDR stalls (`r2.md` §4): after the
+  drop a stall freezes the board until another master reads DDR (a JTAG
+  `mrd -force -arm-ap 0` of any DDR address, or of the WPU's memory window at
+  0xA8000000 + n). Do not unbind the USB host controller (`ff9e0000.usb1`): that
+  removes the poll too, and every soak then froze within minutes.
 
 ### USB gadget troubleshooting (2026-12-11), resolved
 - Host: the Genesys hub (USB 2 side `1-1`, USB 3 side `4-1`) shows only the JTAG

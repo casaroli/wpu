@@ -42,6 +42,8 @@ STAGES = [("OCM", 0xFFFC0000), ("CRL_APB", 0xFF5E0000), ("CRF_APB", 0xFD1A0044),
 # Full-power-domain registers read while still stalled, before the DDR read: a register read in that
 # domain did not end a stall. DDRC PSTAT has a busy bit per port for reads (0..5) and writes (16..21);
 # DBGCAM gives the controller's queue depths and whether its queues are empty.
+WPU_STALLED = [("CUR", 0x034), ("SWITCHES", 0x044), ("FILL_BUSY", 0x048), ("CYC_LO", 0x028),
+               ("CYC_LO", 0x028), ("SWAIT", 0x078), ("IRQ_PEND", 0x06C)]
 STALLED = [("DDRC_STAT", 0xFD070004), ("DDRC_PSTAT", 0xFD0703FC), ("DDRC_DBGCAM", 0xFD070308),
            ("DDRC_DBGSTAT", 0xFD07030C), ("DDRC_PWRCTL", 0xFD070030), ("CCI_STATUS", 0xFD6E000C),
            ("CCI_IMPRECISE", 0xFD6E0010), ("AFI_HP0_ISTS", 0xFD380E00)]
@@ -165,6 +167,9 @@ def main():
     ap.add_argument("--wait", type=int, default=20, help="seconds of pings after each access")
     ap.add_argument("--settle", type=int, default=60, help="seconds of pings after stage 0")
     ap.add_argument("--parse", help="only decode a directory's saved log dump")
+    ap.add_argument("--stages", help="NAME=ADDR,... single AXI reads to try in order instead of "
+                    "the default (OCM, CRL_APB, CRF_APB, DDR, WPU ID); a WPU memory address, "
+                    "0xA8000000 + n, makes the WPU read DDR over HP0")
     a = ap.parse_args()
     if a.parse:
         print(parse_log(Path(a.parse)))
@@ -180,13 +185,26 @@ def main():
     t = watch(a.board, a.settle)
     log(f"  after {a.settle} s of pings: {'answered at %.0f s' % t if t is not None else 'no answer'}")
     released = t is not None
-    for k, (name, addr) in enumerate(STAGES, 1):
-        if name == "DDR" and not released:
-            tcl = TCL_RD + "".join(f'puts "{n}=[rd 0 {a:#x}]"\n' for n, a in STALLED * 2)
-            log("  still stalled; full-power-domain state, read twice: "
-                + " ".join(xsdb(tcl, out).split()))
+    if not released:
+        tcl = TCL_RD + "".join(f'puts "{n}=[rd 0 {a:#x}]"\n' for n, a in STALLED * 2)
+        log("  still stalled; full-power-domain state, read twice: " + " ".join(xsdb(tcl, out).split()))
+        # the WPU's registers answer without DDR; if its slave is holding a transaction
+        # for the A53, these reads wait behind it (and time out)
+        tcl = TCL_RD + "".join(f'puts "{n}=[rd 0 {0xA0000000 + o:#x}]"\n' for n, o in WPU_STALLED)
+        tcl += "".join(f'puts "ctx{c}=[rd 0 {0xA0001008 + 0x100 * c:#x}]"\n' for c in range(8))
+        try:
+            log("  the WPU, still stalled: " + " ".join(xsdb(tcl, out, timeout=60).split()))
+        except subprocess.TimeoutExpired:
+            log("  the WPU, still stalled: no answer in 60 s (its slave is busy)")
+    stages = STAGES
+    if a.stages:
+        stages = [(n, int(v, 0)) for n, v in (x.split("=") for x in a.stages.split(","))]
+    for k, (name, addr) in enumerate(stages, 1):
         t0 = time.time()
-        v = xsdb(TCL_RD + f"puts [rd 0 {addr:#x}]", out).strip().splitlines()
+        try:
+            v = xsdb(TCL_RD + f"puts [rd 0 {addr:#x}]", out, timeout=60).strip().splitlines()
+        except subprocess.TimeoutExpired:
+            v = ["no answer in 60 s"]
         log(f"stage {k}: read {name} at {addr:#010x} = {v[-1] if v else '?'} ({time.time() - t0:.1f} s with xsdb)")
         if released:
             continue

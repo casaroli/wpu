@@ -7,6 +7,7 @@
 # runs tools/board/soak.sh on the board, and pings the board every 5 s. When three pings
 # in a row fail it runs tools/board/stall_probe.py once, into DIR/probe, before anything
 # resets the board, and stops. DIR/events.log has one line per event.
+# PROBE_ARGS (environment) is passed on to the probe, e.g. PROBE_ARGS="--stages DDR=0x100000".
 set -u
 DIR=$1; HOURS=${2:-8}; BOARD=${BOARD:-xilinx@192.168.3.1}; IP=${BOARD#*@}
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
@@ -25,7 +26,7 @@ while kill -0 $P4 2>/dev/null; do
     if ping -c 1 -W 2 "$IP" > /dev/null 2>&1; then miss=0; else miss=$((miss + 1)); fi
     if [ $miss -ge 3 ]; then
         ev "BOARD LOST: three pings failed; running the stall probe"
-        "$ROOT/.venv/bin/python" "$ROOT/tools/board/stall_probe.py" --board "$IP" --out probe >> events.log 2>&1
+        "$ROOT/.venv/bin/python" "$ROOT/tools/board/stall_probe.py" --board "$IP" --out probe $PROBE_ARGS >> events.log 2>&1
         ev "PROBE DONE"
         break
     fi
