@@ -39,6 +39,12 @@ DESCS, DESC_SZ = 0x01613E40, 24                             # struct prb_desc[20
 TEXT, TEXT_SZ = 0x016D32E0, 0x10000                         # __log_buf, 64 KiB
 STAGES = [("OCM", 0xFFFC0000), ("CRL_APB", 0xFF5E0000), ("CRF_APB", 0xFD1A0044),
           ("DDR", 0x00100000), ("WPU ID", 0xA0000000)]
+# Full-power-domain registers read while still stalled, before the DDR read: a register read in that
+# domain did not end a stall. DDRC PSTAT has a busy bit per port for reads (0..5) and writes (16..21);
+# DBGCAM gives the controller's queue depths and whether its queues are empty.
+STALLED = [("DDRC_STAT", 0xFD070004), ("DDRC_PSTAT", 0xFD0703FC), ("DDRC_DBGCAM", 0xFD070308),
+           ("DDRC_DBGSTAT", 0xFD07030C), ("DDRC_PWRCTL", 0xFD070030), ("CCI_STATUS", 0xFD6E000C),
+           ("CCI_IMPRECISE", 0xFD6E0010), ("AFI_HP0_ISTS", 0xFD380E00)]
 
 log_f = None
 
@@ -175,6 +181,10 @@ def main():
     log(f"  after {a.settle} s of pings: {'answered at %.0f s' % t if t is not None else 'no answer'}")
     released = t is not None
     for k, (name, addr) in enumerate(STAGES, 1):
+        if name == "DDR" and not released:
+            tcl = TCL_RD + "".join(f'puts "{n}=[rd 0 {a:#x}]"\n' for n, a in STALLED * 2)
+            log("  still stalled; full-power-domain state, read twice: "
+                + " ".join(xsdb(tcl, out).split()))
         t0 = time.time()
         v = xsdb(TCL_RD + f"puts [rd 0 {addr:#x}]", out).strip().splitlines()
         log(f"stage {k}: read {name} at {addr:#010x} = {v[-1] if v else '?'} ({time.time() - t0:.1f} s with xsdb)")
