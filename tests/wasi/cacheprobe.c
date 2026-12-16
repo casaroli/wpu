@@ -1,0 +1,188 @@
+/* R2 measurement (docs/r2.md §6, timing side channels): can a program time its own
+ * memory accesses, and can it see another program's use of the memory cache? The
+ * WPU's memory cache is direct-mapped, 1024 lines of 64 bytes, physically tagged and
+ * shared by every context (core.md §2.4); code, stacks and globals are elsewhere.
+ *
+ *   cacheprobe timer  [N]        a second thread counting in shared memory is the
+ *                                timer: N batches of 16 loads, all hits or all misses,
+ *                                and how far the counter moves over each
+ *   cacheprobe clock  [N]        WASI's monotonic clock over N batches of 1024 hits
+ *                                and of 1024 misses: what a miss costs, and its noise
+ *   cacheprobe spy    [R [US]]   prime every set, sleep US µs (default 1000; other
+ *                                programs run), time the probe: R rounds, each an
+ *                                estimate of the lines another program evicted
+ *   cacheprobe victim [S [SEC]]  load S lines (S sets) over and over for SEC seconds
+ *
+ * The prediction for one core (R2): `timer` sees the same for hits and misses, since
+ * only one context runs at a time and a slice ends after QUANTUM instructions, not
+ * cycles; the counter moves by whole slices whatever the loads cost. `clock` and `spy`
+ * see misses, as in R1: the channel is the host's clock, coarse but there. */
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#define LINE 64
+#define SETS 1024
+#define WAY (LINE * SETS)               /* lines this far apart share a set */
+
+static unsigned char *buf;              /* 2 * WAY bytes, WAY-aligned */
+static volatile unsigned sink;
+
+static inline unsigned touch(unsigned off) { return *(volatile unsigned char *)(buf + off); }
+
+static unsigned long long now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (unsigned long long)ts.tv_sec * 1000000000ull + ts.tv_nsec;
+}
+
+static void all_sets(unsigned base) {   /* load one line of every set */
+    unsigned s = 0;
+    for (unsigned i = 0; i < SETS; i++) s += touch(base + i * LINE);
+    sink += s;
+}
+
+/* ---- timer: a counting thread */
+static volatile unsigned ticks;
+static volatile int stop_count;
+
+static void *counter(void *arg) {
+    (void)arg;
+    while (!stop_count) ticks++;
+    return 0;
+}
+
+static void timer_mode(unsigned n) {
+    pthread_t t;
+    pthread_create(&t, 0, counter, 0);
+    while (ticks == 0) ;
+    enum { B = 16 };
+    unsigned long long moved[2] = {0}, cnt[2] = {0}, nz[2] = {0};
+    unsigned lo[2] = {~0u, ~0u}, hi[2] = {0, 0};
+    unsigned x = 12345;
+    for (unsigned k = 0; k < n; k++) {
+        x = x * 1103515245u + 12345u;
+        unsigned first = (x >> 8) % (SETS - B), miss = (x >> 20) & 1;
+        /* the lines in the cache, or evicted: the same instructions either way, as on
+         * one core the instruction count decides where a slice ends */
+        unsigned evict = miss * WAY;
+        for (unsigned j = 0; j < B; j++) {
+            touch((first + j) * LINE);
+            touch((first + j) * LINE + evict);
+        }
+        unsigned s = 0, t0 = ticks;
+        for (unsigned j = 0; j < B; j++) s += touch((first + j) * LINE);
+        unsigned d = ticks - t0;
+        sink += s;
+        cnt[miss]++;
+        moved[miss] += d;
+        if (d) {
+            nz[miss]++;
+            if (d < lo[miss]) lo[miss] = d;
+            if (d > hi[miss]) hi[miss] = d;
+        }
+    }
+    stop_count = 1;
+    pthread_join(t, 0);
+    printf("timer: %u batches of %d loads; the counter's move over a batch\n", n, B);
+    for (int m = 0; m < 2; m++)
+        printf("  %-5s %7llu batches  moved in %5.1f%%  mean %7.2f  when it moved: %u..%u\n",
+               m ? "miss" : "hit", cnt[m], 100.0 * nz[m] / (cnt[m] ? cnt[m] : 1),
+               (double)moved[m] / (cnt[m] ? cnt[m] : 1), nz[m] ? lo[m] : 0, hi[m]);
+}
+
+/* ---- clock: WASI's monotonic clock over 1024 loads */
+static unsigned long long probe_ns(void) {
+    unsigned long long t0 = now_ns();
+    all_sets(0);
+    return now_ns() - t0;
+}
+
+static void stats(const char *name, const unsigned long long *v, unsigned n, double *mean, double *sd) {
+    double m = 0, q = 0;
+    unsigned long long lo = ~0ull, hi = 0;
+    for (unsigned i = 0; i < n; i++) {
+        m += v[i];
+        if (v[i] < lo) lo = v[i];
+        if (v[i] > hi) hi = v[i];
+    }
+    m /= n;
+    for (unsigned i = 0; i < n; i++) q += (v[i] - m) * (v[i] - m);
+    *mean = m;
+    *sd = n > 1 ? __builtin_sqrt(q / (n - 1)) : 0;
+    printf("  %-5s %5u  mean %9.0f ns  sd %7.0f  min %llu  max %llu\n", name, n, m, *sd, lo, hi);
+}
+
+static void clock_mode(unsigned n, double *hit_ns, double *miss_ns) {
+    unsigned long long *h = malloc(n * sizeof *h), *ms = malloc(n * sizeof *ms);
+    for (unsigned i = 0; i < n; i++) {
+        all_sets(0);
+        h[i] = probe_ns();
+        all_sets(WAY);                      /* evicts every line of the probe */
+        ms[i] = probe_ns();
+    }
+    double mh, sh, mm, sm;
+    printf("clock: %u batches of %d loads each way\n", n, SETS);
+    stats("hit", h, n, &mh, &sh);
+    stats("miss", ms, n, &mm, &sm);
+    printf("  a miss costs %.1f ns more; one batch tells them apart by %.1f sd\n",
+           (mm - mh) / SETS, (mm - mh) / (sh > sm ? sh : sm));
+    *hit_ns = mh;
+    *miss_ns = (mm - mh) / SETS;
+    free(h);
+    free(ms);
+}
+
+/* ---- spy: prime, sleep, probe */
+static void spy_mode(unsigned rounds, unsigned us) {
+    double hit_ns, miss_ns;
+    clock_mode(64, &hit_ns, &miss_ns);
+    unsigned long long *est = malloc(rounds * sizeof *est);
+    struct timespec nap = {0, (long)us * 1000};
+    unsigned long long t_start = now_ns();
+    for (unsigned r = 0; r < rounds; r++) {
+        all_sets(0);
+        nanosleep(&nap, 0);
+        double ns = (double)probe_ns() - hit_ns;
+        est[r] = ns <= 0 ? 0 : (unsigned long long)(ns / miss_ns + 0.5);
+    }
+    double secs = (now_ns() - t_start) / 1e9, m, sd;
+    printf("spy: %u rounds of a %u us sleep, %.1f rounds/s; lines evicted meanwhile:\n",
+           rounds, us, rounds / secs);
+    stats("lines", est, rounds, &m, &sd);
+    free(est);
+}
+
+/* ---- victim */
+static void victim_mode(unsigned s, unsigned secs) {
+    unsigned long long end = now_ns() + secs * 1000000000ull, passes = 0;
+    if (s > SETS) s = SETS;
+    while (now_ns() < end) {
+        for (unsigned k = 0; k < 1000; k++) {
+            unsigned v = 0;
+            for (unsigned i = 0; i < s; i++) v += touch(i * LINE);
+            sink += v;
+        }
+        passes += 1000;
+    }
+    printf("victim: %u lines, %llu passes in %u s\n", s, passes, secs);
+}
+
+int main(int argc, char **argv) {
+    const char *mode = argc > 1 ? argv[1] : "timer";
+    unsigned a = argc > 2 ? (unsigned)atoi(argv[2]) : 0, b = argc > 3 ? (unsigned)atoi(argv[3]) : 0;
+    double h, m;
+    buf = aligned_alloc(WAY, 2 * WAY);
+    memset(buf, 1, 2 * WAY);
+    if (!strcmp(mode, "timer")) timer_mode(a ? a : 20000);
+    else if (!strcmp(mode, "clock")) clock_mode(a ? a : 200, &h, &m);
+    else if (!strcmp(mode, "spy")) spy_mode(a ? a : 200, b ? b : 1000);
+    else if (!strcmp(mode, "victim")) victim_mode(argc > 2 ? a : SETS, b ? b : 10);
+    else {
+        fprintf(stderr, "usage: cacheprobe timer|clock|spy|victim ...\n");
+        return 2;
+    }
+    return 0;
+}

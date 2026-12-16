@@ -141,7 +141,9 @@ $(BOARD_DIR)/wasi/primes.wasm: tests/wasi/primes/Cargo.toml tests/wasi/primes/sr
 # WPU runs threads, so the R1 board targets leave them out
 THREAD_PROGS := $(BOARD_DIR)/wasi/pthreads.wasm $(BOARD_DIR)/wasi/threads.wasm \
                 $(BOARD_DIR)/wasi/lockbench.wasm $(BOARD_DIR)/wasi/rayonbench.wasm
-$(BOARD_DIR)/wasi/pthreads.wasm $(BOARD_DIR)/wasi/lockbench.wasm: $(BOARD_DIR)/wasi/%.wasm: tests/wasi/%.c
+# cacheprobe: the timing side-channel measurement (r2.md §6), run by hand
+$(BOARD_DIR)/wasi/pthreads.wasm $(BOARD_DIR)/wasi/lockbench.wasm \
+      $(BOARD_DIR)/wasi/cacheprobe.wasm: $(BOARD_DIR)/wasi/%.wasm: tests/wasi/%.c
 	@mkdir -p $(@D)
 	$(WASI_SDK)/bin/clang --target=wasm32-wasip1-threads -pthread -O2 \
 	      -Wl,--max-memory=67108864 -o $@ $<
