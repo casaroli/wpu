@@ -140,16 +140,17 @@ $(BOARD_DIR)/wasi/primes.wasm: tests/wasi/primes/Cargo.toml tests/wasi/primes/sr
 # R2: threaded programs (wasm32-wasip1-threads, D-074); not in WASI_PROGS until the
 # WPU runs threads, so the R1 board targets leave them out
 THREAD_PROGS := $(BOARD_DIR)/wasi/pthreads.wasm $(BOARD_DIR)/wasi/threads.wasm \
-                $(BOARD_DIR)/wasi/lockbench.wasm
+                $(BOARD_DIR)/wasi/lockbench.wasm $(BOARD_DIR)/wasi/rayonbench.wasm
 $(BOARD_DIR)/wasi/pthreads.wasm $(BOARD_DIR)/wasi/lockbench.wasm: $(BOARD_DIR)/wasi/%.wasm: tests/wasi/%.c
 	@mkdir -p $(@D)
 	$(WASI_SDK)/bin/clang --target=wasm32-wasip1-threads -pthread -O2 \
 	      -Wl,--max-memory=67108864 -o $@ $<
-$(BOARD_DIR)/wasi/threads.wasm: tests/wasi/threads/Cargo.toml tests/wasi/threads/src/main.rs
+$(BOARD_DIR)/wasi/threads.wasm $(BOARD_DIR)/wasi/rayonbench.wasm: $(BOARD_DIR)/wasi/%.wasm: \
+      tests/wasi/%/Cargo.toml tests/wasi/%/Cargo.lock tests/wasi/%/src/main.rs
 	@mkdir -p $(@D)
-	$(CARGO) build -q --release --target wasm32-wasip1-threads --manifest-path $< \
+	$(CARGO) build -q --release --locked --target wasm32-wasip1-threads --manifest-path $< \
 	      --target-dir build/wasi-cargo
-	cp build/wasi-cargo/wasm32-wasip1-threads/release/threads.wasm $@
+	cp build/wasi-cargo/wasm32-wasip1-threads/release/$*.wasm $@
 
 wasi-progs: $(WASI_PROGS) $(THREAD_PROGS)
 .PHONY: wasi-progs
