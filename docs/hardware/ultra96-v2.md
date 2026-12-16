@@ -49,8 +49,9 @@ First connected 2026-12-11.
   controller ports 1 and 2, ended by any read that reaches the controller. Their cause
   is the PS's DDR QoS controller: its write throttle, which the Ultra96-v2 preset (and
   PYNQ's boot image) switches on, holds the CCI's writes once the write queue is
-  nearly full and lets go only on a read (QOS_CTRL at 0xFD090004 is 0x003fffff after
-  every boot; 0 switches it off, D-084). If the board stops anyway, look
+  nearly full and lets go only on a read. The boot leaves QOS_CTRL (0xFD090004) at
+  0x003fffff; `load_bit.py`, which wpu-mgrd runs at every start, writes 0 (D-084), so
+  check it if the daemon did not start. If the board stops anyway, look
   through the debug port first and wait before touching memory:
   `tools/board/stall_probe.py` does that, reads the DDR controller's port state and
   the WPU's, then touches one thing at a time (`--stages`), pinging after each, and

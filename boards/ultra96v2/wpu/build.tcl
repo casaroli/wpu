@@ -38,7 +38,11 @@ set ps [create_bd_cell -type ip -vlnv xilinx.com:ip:zynq_ultra_ps_e zynq_ps]
 apply_bd_automation -rule xilinx.com:bd_rule:zynq_ultra_ps_e \
     -config {apply_board_preset 1} $ps
 # HPM0_FPD at 0xA000_0000 (128-bit by default; SmartConnect converts to AXI-Lite).
+# D-084: no DDR QoS throttle. The board preset switches it on, and it held the A53s'
+# writes until a read reached the DDR controller (docs/r2.md section 4); load_bit.py sets the
+# same on the board, whose boot image carries the preset.
 set_property -dict [list \
+    CONFIG.PSU__DDR_QOS_ENABLE 0 \
     CONFIG.PSU__USE__M_AXI_GP0 1 \
     CONFIG.PSU__USE__M_AXI_GP1 0 \
     CONFIG.PSU__USE__M_AXI_GP2 0 \
