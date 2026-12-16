@@ -1,7 +1,7 @@
 #!/bin/bash
 # Host side of a board soak (docs/hardware/ultra96-v2.md, "If the board hangs").
 #
-#   tools/board/soak_watch.sh DIR [HOURS]      (default 8 hours)
+#   tools/board/soak_watch.sh DIR [HOURS]      (default 8 hours; fractions allowed)
 #
 # Streams the console (/dev/ttyUSB1), `dmesg -w` and tools/board/sensors.sh into DIR,
 # runs tools/board/soak.sh on the board, and pings the board every 5 s. When three pings
@@ -18,7 +18,7 @@ stty -F /dev/ttyUSB1 115200 raw -echo 2>/dev/null
 cat /dev/ttyUSB1 > console.log 2>&1 & P1=$!
 ssh -o ServerAliveInterval=5 -o ServerAliveCountMax=4 "$BOARD" 'sudo dmesg -w' > dmesg.log 2>&1 & P2=$!
 ssh -o ServerAliveInterval=5 -o ServerAliveCountMax=4 "$BOARD" 'bash -s' < "$ROOT/tools/board/sensors.sh" > sensors.log 2>&1 & P3=$!
-timeout $((HOURS * 3600)) ssh -o ServerAliveInterval=5 -o ServerAliveCountMax=4 "$BOARD" 'bash wpu/demo/soak.sh' > soak.log 2>&1 & P4=$!
+timeout "$(awk -v h="$HOURS" 'BEGIN { printf "%d", h * 3600 }')" ssh -o ServerAliveInterval=5 -o ServerAliveCountMax=4 "$BOARD" 'bash wpu/demo/soak.sh' > soak.log 2>&1 & P4=$!
 ev "soak started for $HOURS h (loggers $P1 $P2 $P3, soak $P4)"
 miss=0
 while kill -0 $P4 2>/dev/null; do
