@@ -47,6 +47,10 @@ WPU_STALLED = [("CUR", 0x034), ("SWITCHES", 0x044), ("FILL_BUSY", 0x048), ("CYC_
 STALLED = [("DDRC_STAT", 0xFD070004), ("DDRC_PSTAT", 0xFD0703FC), ("DDRC_DBGCAM", 0xFD070308),
            ("DDRC_DBGSTAT", 0xFD07030C), ("DDRC_PWRCTL", 0xFD070030), ("CCI_STATUS", 0xFD6E000C),
            ("CCI_IMPRECISE", 0xFD6E0010), ("AFI_HP0_ISTS", 0xFD380E00)]
+# The DDR AXI performance monitor's ten counters (tools/board/stall/apm.c sets them up;
+# `apm start 1:0 1:10 1:9 1:1 1:11 2:0 2:10 2:9 2:1 2:11` counts, for ports 1 and 2, write
+# transactions, WLASTs, BVALIDs, read transactions and RLASTs).
+STALLED += [(f"APM{i}", 0xFD0B0100 + 16 * i) for i in range(10)]
 
 log_f = None
 
@@ -169,7 +173,10 @@ def main():
     ap.add_argument("--parse", help="only decode a directory's saved log dump")
     ap.add_argument("--stages", help="NAME=ADDR,... single AXI reads to try in order instead of "
                     "the default (OCM, CRL_APB, CRF_APB, DDR, WPU ID); a WPU memory address, "
-                    "0xA8000000 + n, makes the WPU read DDR over HP0")
+                    "0xA8000000 + n, makes the WPU read DDR over HP0. NAME=ADDR:VALUE writes "
+                    "VALUE instead (only to a word known to hold VALUE; a write the stall holds leaves "
+                    "the JTAG AXI port in error, so the stages after it fail, and the reset must go "
+                    "through the DAP target)")
     a = ap.parse_args()
     if a.parse:
         print(parse_log(Path(a.parse)))
@@ -198,14 +205,22 @@ def main():
             log("  the WPU, still stalled: no answer in 60 s (its slave is busy)")
     stages = STAGES
     if a.stages:
-        stages = [(n, int(v, 0)) for n, v in (x.split("=") for x in a.stages.split(","))]
-    for k, (name, addr) in enumerate(stages, 1):
+        stages = [(n, v) for n, v in (x.split("=") for x in a.stages.split(","))]
+    for k, (name, spec) in enumerate(stages, 1):
+        if isinstance(spec, int):
+            addr, val = spec, None
+        else:
+            addr, _, val = spec.partition(":")
+            addr, val = int(addr, 0), (int(val, 0) if val else None)
         t0 = time.time()
+        tcl = TCL_RD + (f"puts [rd 0 {addr:#x}]" if val is None else
+                        f"if {{[catch {{mwr -force -arm-ap 0 {addr:#x} {val:#x}}} e]}} {{puts ERR}} else {{puts {val:#010x}}}")
         try:
-            v = xsdb(TCL_RD + f"puts [rd 0 {addr:#x}]", out, timeout=60).strip().splitlines()
+            v = xsdb(tcl, out, timeout=60).strip().splitlines()
         except subprocess.TimeoutExpired:
             v = ["no answer in 60 s"]
-        log(f"stage {k}: read {name} at {addr:#010x} = {v[-1] if v else '?'} ({time.time() - t0:.1f} s with xsdb)")
+        what = "read" if val is None else "write"
+        log(f"stage {k}: {what} {name} at {addr:#010x} = {v[-1] if v else '?'} ({time.time() - t0:.1f} s with xsdb)")
         if released:
             continue
         t = watch(a.board, a.wait)
