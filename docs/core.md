@@ -58,8 +58,13 @@ datapath.
 
 **Scheduler.** Round-robin over RUNNING contexts. A context leaves the core when it
 stops (DONE, TRAPPED, HOSTCALL, HALTED, PREEMPTED), when a wait blocks (WAITING, R2)
-or after `QUANTUM` instructions (default 64) if another context is RUNNING. With one
-RUNNING context there is no switch. A WAITING context is never scheduled.
+or after `QUANTUM` instructions (default 64; the managers set 256) if another context
+is RUNNING. Since VERSION 10 (D-081) a slice also ends, if another context is RUNNING
+and QUANTUM is not 0, after an atomic read-modify-write or compare-exchange that
+leaves memory unchanged (a failed compare-exchange; musl's spin hint, a
+compare-exchange of 0 with 0): the thread waits for another, which cannot run while
+it keeps the core. With one RUNNING context there is no switch. A WAITING context is
+never scheduled.
 
 **Fence.** The datapath computes *offsets* inside the region. Every port-A access
 is enabled only if `offset < limit` and goes to `base + offset`. The instruction
@@ -254,7 +259,7 @@ one-word loads and stores**, from 1.10 (fib_iter -O2) to 2.52 (fib_iter -O0). M4
 needed about 10.8. Fast calls and returns: **1.41**, fib_rec -O2 1.23 (from 1.66). Loads and stores
 continuing in the pipeline: **1.26**, sha256 -O2 1.06, sha256 -O0 1.22.
 
-## 3. Host port and register map (VERSION 9)
+## 3. Host port and register map (VERSION 10)
 
 A 32-bit request/acknowledge bus. The host holds `h_valid` until `h_ready`; on the
 board the AXI-Lite shell wraps it (M3). Address bits [27:24] select the region:
@@ -280,7 +285,7 @@ accesses wait while a FILL is in progress.
 | Offset | Register | | Offset | Register |
 |---|---|---|---|---|
 | 0x000 | ID `0x57505531` ("WPU1") | | 0x030 | QUANTUM (instructions per slice, rw) |
-| 0x004 | VERSION (9 = R2: atomics, WAITING, wait/notify, D-075, D-076; 8 = R1) | | 0x034 | CUR (context in the core) |
+| 0x004 | VERSION (10 = R2 complete: PARK, grow by region, the notify filter, D-081; 9 = atomics, WAITING, wait/notify, D-075, D-076; 8 = R1) | | 0x034 | CUR (context in the core) |
 | 0x008 | NCTX | | 0x038/03C | STATES0/1: 4 bits per context |
 | 0x00C | BUILD (git hash of the bitstream) | | 0x040 | FENCE (accesses the fence blocked; must stay 0) |
 | 0x010–0x024 | CODE/STACK/CSTACK/GLOBALS/TABLE/MEM_MAX (pool sizes; MEM_MAX: DDR window below the code area) | | 0x044 | SWITCHES |
@@ -291,7 +296,8 @@ accesses wait while a FILL is in progress.
 | 0x060 | ICACHE: read [0] idle, [31:16] AXI errors | | 0x064 | IC_FILLS (lines read from DDR) |
 | 0x068 | IRQ_EN: bit c enables context c's stop interrupt (rw) | | 0x06C | IRQ_PEND: bit c set when context c stops for the host (o_run falls: it leaves RUNNING, except into a wait without a timeout); write 1s to clear |
 | 0x070 | CODE_OFF: the code area's offset in the window (rw, 64-byte aligned; set to the window's top by a DDR_SIZE write) | | 0x074 | PORT_BASE: where the host port's linear-memory region starts in the window (rw, 64-byte aligned, reset 0) |
-| 0x078 | SWAIT: bit c = context c's notifies also stop to the host when waiters may be left (the manager parks waiters, D-076; rw, reset 0) | | | |
+| 0x078 | SWAIT: bit c = context c's notifies also stop to the host when waiters may be left, on any address (the manager's fallback when the filter is full, D-076; rw, reset 0) | | 0x07C | NKW: kept-wait addresses in the notify filter (8) |
+| 0x080 + 4·i | KW i (i < NKW): the notify filter (VERSION 10): bit 0 valid, [MEM_AW-1:2] a physical address in the window (as WAIT_PA) where the manager keeps waits; rw, reset 0 | | | |
 | | DDR_BASE, DDR_SIZE, CODE_OFF ignore writes while a context is RUNNING or in the core, or a fill runs | | | |
 | 0x100 + 16·i | breakpoint i: CTRL (bit 0 enable, [11:8] context), +4 PC | | 0x180 + 16·i | watchpoint i: CTRL (bit 0 loads, bit 1 stores, [11:8] context), +4 LO, +8 HI (inclusive bytes) |
 
@@ -311,13 +317,16 @@ accesses wait while a FILL is in progress.
 | 0x03C/040 | FUEL lo/hi | | 0x0B0 | WAIT_PA: the wait's (or the notify's) physical address in the window |
 | | | | 0x0B4 | WAIT_INFO: [0] the wait has a timeout, [12:8] waiters the core woke (HC_NOTIFY) |
 | | | | 0x0B8 | HC: a host call in one read (R2): [1:0] HC_KIND, [7:2] HC_IDX, [11:8] HC_NRES, [15:12] HC_NARGS (15: read HC_NARGS), [31:16] SP (0xFFFF: read SP) |
+| | | | 0x0BC | GROW (write, VERSION 10): a size in bytes for every context whose MEM_BASE is this context's, the one in the core too, where it is larger than its MEM; clamped as MEM is; in any state |
 | | | | 0x0C0–0x0D4 | CODE/STACK/CSTACK/GLOBALS/TABLE/MEM_BASE |
 | 0x044 | CODE_LEN | | 0x0D8 | DEBUG (the debug capability) |
 | 0x048 / 0x04C | STACK_LIM / CSTACK_LIM | | 0x0DC | DBG: why it halted (low nibble 1 BRK, 2 STEP, 3 STOP, 4 HALT, 5 breakpoint, 6 watchpoint, 7 entry; high nibble the unit) |
 | | | | 0x0E0 | GEN (generation) |
 
 Writes to a context's registers (and commands other than HALT) are ignored while
-it is RUNNING or in the core;
+it is RUNNING or in the core, but GROW, which the core takes in any state (it waits
+out a cycle in which the core may load a context); while a context is WAITING, its
+INVOKE and STATE writes are ignored too (only a notify, WAKE or PARK ends a wait);
 reads always work (a running context's values are from its last switch). Every
 limit is **clamped to its pool from the region's base** when written, and writing
 a base clears that region's limit. STATE can only be written to READY, to HALTED
@@ -337,6 +346,7 @@ WAITING 7 (R2).
 | 3 HALT | Stop after the current instruction (→ HALTED); works without the debug capability |
 | 4 FILL | Zero FILL_LEN bytes of the context's linear memory from FILL_ADDR (must lie within MEM), one word per cycle in the background; acknowledged at once. The manager uses it at instantiation, for `memory.grow` and when a context is released |
 | 5 WAKE | Only with the current GEN in [31:16], from WAITING: the context runs on after its wait (a timeout: the manager first writes 2 over the result at stack[SP−1]; a notify the manager finishes: the result stays 0). Waits for fills like RESUME |
+| 6 PARK | VERSION 10. Only with the current GEN in [31:16], from WAITING, and only if a notify on the wait's address reaches the host from then on (the address in the filter, KW, or the context's SWAIT bit set): HALTED, with WAIT_PA and WAIT_INFO kept; RESUME continues after the wait, in this context or, restored, another. Decided against a notify in the same cycle (the notify waits it out), so STATE read after it says which came first: HALTED, parked; WAITING, the address is not covered; anything else, woken |
 
 **Fuel.** With CTRL.fuel the context traps FUEL when FUEL reaches 0; with CTRL.yield
 as well it stops PREEMPTED instead, and the manager may add fuel and RESUME.
@@ -356,8 +366,9 @@ programs that do not share memory never match). Without a timeout (timeout < 0) 
 context stays live (o_run high, no interrupt) and only a `notify` wakes it; with a
 timeout, o_run falls and the manager keeps the deadline (WAKE). `notify` wakes up
 to count WAITING contexts without a timeout whose WAIT_PA matches, oldest first, one
-per cycle (`U_NTF`); like INVOKE, RESUME and WAKE, a wake waits for fills to finish. If count is left and the notifier's SWAIT bit is set or a
-waiter with a timeout matches, the notifier stops in HOSTCALL with HC_KIND = 2
+per cycle (`U_NTF`); like INVOKE, RESUME and WAKE, a wake waits for fills to finish. If count is left and a waiter with a timeout matches, the
+address is in the notify filter (KW, VERSION 10: the waits the manager keeps) or the
+notifier's SWAIT bit is set, the notifier stops in HOSTCALL with HC_KIND = 2
 (HC_NARGS 2, HC_NRES 1): address and count at stack[SP], stack[SP+1], WAIT_PA the
 address, WAIT_INFO[12:8] the number the core woke. The manager wakes what it
 chooses, writes the total at stack[SP] and RESUMEs; the notify retires with it.
@@ -390,7 +401,10 @@ front:
 
 Wakeups have lines of their own, in the order they happen: `@<woken> WAKE
 <notifier>` when a notify wakes a context, `@<woken> WAKE host` for the manager's
-WAKE. The log is flushed whenever a context stops; `TraceDemux` hands each job its
+WAKE. So do the manager's GROW (`@<ctx> GROW <bytes>`: the size the region has from
+there on, at least; the replay grows the model's memory there, and that context's
+memory.grow, when it retires, returns the size before) and PARK (`@<ctx> PARK`).
+The log is flushed whenever a context stops; `TraceDemux` hands each job its
 own context's lines, and the threads replay (`wpu.threads.Replay`, D-078) reads it
 whole, in order.
 
@@ -429,9 +443,15 @@ switching, sharing the pools and the host port under load:
    (`wpu.threads.Replay`): wait/notify with wakes oldest first, timeouts, a notify
    that wakes a timed and an untimed waiter (HC_NOTIFY), the thread limit,
    `memory.grow` while threads run, C pthreads and Rust `std::thread`.
+   **VERSION 10** (`version10`): PARK only for a wait the filter or SWAIT covers,
+   with GEN, and a WAITING context ignoring INVOKE and STATE; notifies on a kept
+   address going to the host and on others not; a grow by region reaching a running
+   context and no other region, never shrinking; a failed compare-exchange and an
+   `rmw.or` of 0 ending the slice beside a spinner (QUANTUM 64: about 200 switches
+   for 100 of them), a compare-exchange that writes not (about 50).
    **Perf** (not in the default run's pass criteria): cycles per instruction of the
    demo programs, written to `build/sim/core/perf.json`.
-8. **Mutation check** (`make mutate`, `tools/mutate_core.py`): each of 52 safety
+8. **Mutation check** (`make mutate`, `tools/mutate_core.py`): each of 61 safety
    checks is removed in turn and must be caught by the check named for it: the
    random-image test (instruction checks, the fast-path overflow, and the fast-path
    guards: fetch-ahead and operand-read bounds, tos reload), the formal proof (the
@@ -447,7 +467,10 @@ switching, sharing the pools and the host port under load:
    operand read of the instruction after a load); R2 adds 6 (atomic alignment and
    bounds, caught by random images; notify's address match, its leaving timed
    waiters alone and a wait leaving the core, caught by the proof; oldest first,
-   caught by the threads test);
+   caught by the threads test); VERSION 10 adds 9 (PARK only for covered waits, a
+   waiter ignoring STATE and INVOKE, a grow's own region, only up, clamped, and the
+   loaded copy's region, caught by the proof; the notify filter and D-081's rule,
+   caught by `version10`);
    **hazards**, a directed test, runs the pairs random images rarely produce
    against the model.
 9. **Formal** (`make formal`, D-049). SymbiYosys with yosys-slang; RAMs replaced by
@@ -460,7 +483,11 @@ switching, sharing the pools and the host port under load:
    context is in the core, except that a notify makes a WAITING context RUNNING
    (P5); a WAITING context is never in the core, a wait's address lies in the
    waiter's region, and a notify wakes only a WAITING context without a timeout on
-   its own address, in its own region (P7, R2). A cover task shows stores,
+   its own address, in its own region (P7, R2); a context leaves WAITING only by a
+   notify, WAKE or PARK, and PARK only while the filter or its SWAIT bit covers its
+   address (P7, VERSION 10); a context's memory size changes only by a write to it
+   while it is stopped or by a grow of its own region, which only raises it, the
+   active copy included (P3, P8). A cover task shows stores,
    preemption, two RUNNING contexts, a fill beside a guest and a wait that blocks
    are reachable (the proof is not vacuous); `cover_r2` (two contexts) reaches a
    notify that wakes a waiter, 24 cycles from reset. The covers use Bitwuzla, the

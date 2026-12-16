@@ -43,6 +43,8 @@ pub mod g {
     pub const CODE_OFF: u32 = 0x070;
     pub const PORT_BASE: u32 = 0x074;
     pub const SWAIT: u32 = 0x078;
+    pub const NKW: u32 = 0x07c;
+    pub const KW: u32 = 0x080;
 }
 
 pub const CTX_REGS: u32 = 0x1000;
@@ -96,6 +98,7 @@ pub mod r {
     pub const WAIT_PA: u32 = 0xb0;
     pub const WAIT_INFO: u32 = 0xb4;
     pub const HC: u32 = 0xb8;
+    pub const GROW: u32 = 0xbc;
 }
 
 pub const CMD_INVOKE: u32 = 1;
@@ -103,6 +106,7 @@ pub const CMD_RESUME: u32 = 2;
 pub const CMD_HALT: u32 = 3;
 pub const CMD_FILL: u32 = 4;
 pub const CMD_WAKE: u32 = 5;
+pub const CMD_PARK: u32 = 6;
 pub const S_READY: u32 = 0;
 pub const S_RUNNING: u32 = 1;
 pub const S_DONE: u32 = 2;
@@ -119,7 +123,7 @@ pub const CTRL_FUEL: u32 = 2;
 pub const CTRL_STOP: u32 = 4;
 pub const CTRL_YIELD: u32 = 8;
 pub const CORE_ID: u32 = 0x57505531;
-pub const VERSION: u32 = 9;
+pub const VERSION: u32 = 10;
 
 /// trap codes (sw/wpu/isa.py Trap)
 pub mod trap {

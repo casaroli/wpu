@@ -121,6 +121,7 @@ def exec_(self, insn, pc):
 def resume(self):
     if self not in CTXS:
         CTXS.append(self)
+    self.yield_unchanged = False            # the model's own rule 1: MODE["yield"] decides
     return orig_resume(self)
 
 

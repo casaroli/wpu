@@ -51,6 +51,7 @@ module wpu_core
     parameter int IC_AW      = 10,   // instruction cache lines (64 bytes each)
     parameter int NBP        = 4,    // hardware breakpoints
     parameter int NWP        = 2,    // hardware watchpoints
+    parameter int NKW        = 8,    // kept-wait addresses of the notify filter (R2, 1..16)
     parameter logic [31:0] BUILD_ID = 32'h0  // git hash of the build (BUILD register)
 ) (
     input  wire              clk,
@@ -94,7 +95,8 @@ module wpu_core
 
     // every pool must fit its window of the host address map
     if (CODE_AW > 24 || STACK_AW + 3 > 24 || CSTACK_AW + 3 > 24 || GLOBALS_AW + 3 > 24 ||
-        TABLE_AW + 3 > 24 || MEM_AW > 28 || NCTX < 1 || NCTX > 16) begin : g_bad_params
+        TABLE_AW + 3 > 24 || MEM_AW > 28 || NCTX < 1 || NCTX > 16 || NKW < 1 ||
+        NKW > 16) begin : g_bad_params
         $error("wpu_core: a pool does not fit its host address window, or bad NCTX");
     end
 
@@ -128,7 +130,10 @@ module wpu_core
         G_SWITCHES = 12'h044, G_FILL_BUSY = 12'h048, G_NDBG = 12'h04C,
         G_DDR_BASE = 12'h050, G_DDR_SIZE = 12'h054, G_MCACHE = 12'h058, G_MEM_WIN = 12'h05C,
         G_ICACHE = 12'h060, G_IC_FILLS = 12'h064, G_IRQ_EN = 12'h068, G_IRQ_PEND = 12'h06C,
-        G_CODE_OFF = 12'h070, G_PORT_BASE = 12'h074, G_SWAIT = 12'h078;
+        G_CODE_OFF = 12'h070, G_PORT_BASE = 12'h074, G_SWAIT = 12'h078, G_NKW = 12'h07C;
+    // the notify filter (VERSION 10): kept-wait address i at 0x080 + 4*i (bit 0 valid,
+    // [MEM_AW-1:2] a physical address in the window, as WAIT_PA)
+    localparam logic [11:0] G_KW = 12'h080;
     // The DDR window is the buffer the manager gives (DDR_SIZE, at most 2**MEM_AW):
     // win_top. The code area is 2**CODE_AW bytes at code_off: by default the top of the
     // window, set with DDR_SIZE; CODE_OFF moves it (D-069). Linear memory is anywhere
@@ -160,15 +165,21 @@ module wpu_core
         R_CODE_BASE = 8'hC0, R_STACK_BASE = 8'hC4, R_CSTACK_BASE = 8'hC8,
         R_GLOBALS_BASE = 8'hCC, R_TABLE_BASE = 8'hD0, R_MEM_BASE = 8'hD4,
         R_DEBUG = 8'hD8, R_DBG = 8'hDC, R_GEN = 8'hE0,
-        R_WAIT_PA = 8'hB0, R_WAIT_INFO = 8'hB4, R_HC = 8'hB8;
+        R_WAIT_PA = 8'hB0, R_WAIT_INFO = 8'hB4, R_HC = 8'hB8, R_GROW = 8'hBC;
     // Commands (CMD register of a context; bits [31:16] = GEN for RESUME and WAKE):
     //   INVOKE: call ENTRY with the arguments the host placed on the stack.
     //   RESUME: continue after HALTED / PREEMPTED, or complete a host call.
     //   HALT:   stop after the current instruction.
     //   FILL:   zero FILL_LEN bytes of the context's linear memory from FILL_ADDR.
     //   WAKE:   a WAITING context runs again (the manager's wakeups and timeouts)
+    //   PARK:   a WAITING context goes to HALTED, its wait kept in WAIT_PA and WAIT_INFO
+    //           (VERSION 10, D-080: the manager takes a waiter out to give its context
+    //           away; decided against a notify in the same cycle, as WAKE is), only if
+    //           its notifies reach the host: its address in the filter, or its SWAIT bit
+    // A WAITING context leaves WAITING only by a notify, WAKE or PARK: INVOKE and STATE
+    // writes are ignored while it waits.
     localparam logic [7:0] CMD_INVOKE = 8'd1, CMD_RESUME = 8'd2, CMD_HALT = 8'd3,
-                           CMD_FILL = 8'd4, CMD_WAKE = 8'd5;
+                           CMD_FILL = 8'd4, CMD_WAKE = 8'd5, CMD_PARK = 8'd6;
 
     // ------------------------------------------------------------ context state
     // Architectural state: the core updates it while the context runs.
@@ -215,7 +226,12 @@ module wpu_core
     } desc_t;
 
     arch_t       abank [NCTX];      // architectural state of contexts not in the core
-    desc_t       dbank [NCTX];      // descriptors (host writes only)
+    desc_t       dbank [NCTX];      // descriptors (host writes only), but for linear memory:
+    // the linear-memory region of each context (desc_t's mem_base and mem_bytes) is kept
+    // in registers, so that a grow by region (R_GROW, VERSION 10) raises every
+    // matching context's size in one cycle; `bank(c)` is the descriptor with them
+    logic [MEM_AW-1:0] mb_base  [NCTX];
+    logic [32:0]       mb_bytes [NCTX];
     logic [2:0]  st_b   [NCTX];     // context states
     logic [1:0]  rs_b   [NCTX];     // how to continue
     logic        halt_b [NCTX];     // HALT requested
@@ -230,6 +246,11 @@ module wpu_core
     logic        wt_tm  [NCTX];
     logic [NCTX-1:0] w_old [NCTX];
     logic [NCTX-1:0] swait;
+    // the notify filter (VERSION 10): the addresses of the waits the manager keeps
+    // (parked waiters); a notify on one of them with a count left stops to the host,
+    // as one with the notifier's SWAIT bit set does for any address
+    logic [MEM_AW-1:0] kw_pa [NKW];
+    logic              kw_v  [NKW];
 
     arch_t          a;              // the active context
     desc_t          d;
@@ -330,6 +351,7 @@ module wpu_core
     // atomics (R2, D-075, D-076): U_AA checks the address, then U_MR reads, U_MW
     // writes, U_APUSH pushes a_res; a notify wakes waiters in U_NTF, one per cycle
     logic          at_push;             // U_MW: an atomic store, then push a_res
+    logic          a_yld;               // D-081: the atomic left memory unchanged
     logic [63:0]   a_res;               // the atomic's result
     logic          wt_go;               // retire enters WAITING (a wait that blocks)
     logic          wt_tmn;              // ... a timed one
@@ -533,6 +555,15 @@ module wpu_core
         y.mem_base     = {x.mem_base[MEM_AW-1:2], 2'b00};
         y.mem_bytes    = (x.mem_bytes > mem_lim(32'hFFFF_FFFF, 32'(y.mem_base)))
                          ? mem_lim(32'hFFFF_FFFF, 32'(y.mem_base)) : x.mem_bytes;
+        return y;
+    endfunction
+
+    // context c's descriptor: the bank's, with its linear-memory region from mb_*
+    function automatic desc_t bank(input logic [CW-1:0] c);
+        desc_t y;
+        y = dbank[c];
+        y.mem_base  = mb_base[c];
+        y.mem_bytes = mb_bytes[c];
         return y;
     endfunction
 
@@ -748,7 +779,7 @@ module wpu_core
     arch_t ha;
     desc_t hd;
     assign ha = (loaded && cur == hctx) ? a_sv : abank[hctx];
-    assign hd = dbank[hctx];
+    assign hd = bank(hctx);
     // the same, sanitized. A named signal: Vivado 2025.1 mis-synthesized a member select
     // on the function's result (`sanitize(hd).mem_bytes`): FILL never started on the
     // board while every simulation passed.
@@ -901,7 +932,8 @@ module wpu_core
         for (int c = 0; c < NCTX; c++) states[4*c +: 4] = {1'b0, st_b[c]};
         case (o)
             G_ID:          return 32'h5750_5531;          // "WPU1"
-            G_VERSION:     return 32'd9;                  // R2: atomics, wait/notify (D-075, D-076)
+            G_VERSION:     return 32'd10;  // R2: PARK, grow by region, the notify filter, D-081
+            G_NKW:         return 32'(NKW);
             G_SWAIT:       return 32'(swait);
             G_NCTX:        return 32'(NCTX);
             G_BUILD:       return BUILD_ID;
@@ -941,6 +973,8 @@ module wpu_core
                     if (o == 12'h184 + 12'(16 * i)) return wp_lo[i];
                     if (o == 12'h188 + 12'(16 * i)) return wp_hi[i];
                 end
+                for (int i = 0; i < NKW; i++)
+                    if (o == G_KW + 12'(4 * i)) return 32'(kw_pa[i]) | 32'(kw_v[i]);
                 return 32'd0;
             end
         endcase
@@ -957,6 +991,31 @@ module wpu_core
     wire h_wake = h_new && h_we && h_isctx && h_ctx_ok && us != U_SWITCH &&
                   h_off == R_CMD && h_wdata[7:0] == CMD_WAKE && f_len == 0 &&
                   !h_ctx_busy && h_wdata[31:16] == gen_b[hctx] && st_b[hctx] == S_WAITING;
+    // The host's CMD_PARK (VERSION 10, D-080): a WAITING context goes to HALTED, with
+    // its wait (WAIT_PA, WAIT_INFO) as it was, if a notify on its address will reach
+    // the host from then on: the address is in the filter, or the context's SWAIT bit
+    // is set (the manager sets it for all of a program's contexts). A notify waits out
+    // the cycle (n_hold), so the manager reads STATE after it: HALTED, parked; WAITING,
+    // its address is not kept (it may have waited again elsewhere); else woken first.
+    logic pk_kept;
+    always_comb begin
+        pk_kept = swait[hctx];
+        for (int i = 0; i < NKW; i++) if (kw_v[i] && kw_pa[i] == wt_pa[hctx]) pk_kept = 1;
+    end
+    wire h_park = h_new && h_we && h_isctx && h_ctx_ok && us != U_SWITCH &&
+                  h_off == R_CMD && h_wdata[7:0] == CMD_PARK && !h_ctx_busy &&
+                  h_wdata[31:16] == gen_b[hctx] && st_b[hctx] == S_WAITING && pk_kept;
+    // Grow by region (R_GROW, VERSION 10, D-080): a write of a size to context c's GROW
+    // gives it to every context whose linear memory starts where c's does (the threads
+    // of one program, wherever they are), the loaded one too, if it is larger than its
+    // MEM; clamped as a MEM write is. It waits while the core may load a context (a
+    // switch, or idle with one to run), so a context loaded with the old size is
+    // never missed; it is taken in any state of c.
+    wire h_grow_req = h_new && h_we && h_isctx && h_ctx_ok && h_off == R_GROW;
+    wire h_grow_wait = us == U_SWITCH || (us == U_IDLE && nxt_v);
+    wire h_grow = h_grow_req && !h_grow_wait;
+    wire [MEM_AW-1:0] g_base  = mb_base[hctx];
+    wire [32:0]       g_bytes = mem_lim(h_wdata, 32'(g_base));
     // Notify (U_NTF): the untimed waiters on n_pa (n_m) and the timed ones (n_tm).
     // While the host writes one of n_m, notify waits a cycle (n_hold): the host and the
     // core never change one context's state in the same cycle, and the oldest waiter
@@ -984,6 +1043,12 @@ module wpu_core
         end
     end
     wire n_wake = loaded && us == U_NTF && !stall && !n_hold && n_left != 0 && n_m != '0;
+    // the notify's address is one the manager keeps waits on (the filter, VERSION 10)
+    logic n_kw;
+    always_comb begin
+        n_kw = 0;
+        for (int i = 0; i < NKW; i++) if (kw_v[i] && kw_pa[i] == n_pa) n_kw = 1;
+    end
 
     // the bank write ports: one each
     logic          abank_we;
@@ -998,11 +1063,26 @@ module wpu_core
         end
     end
     always_ff @(posedge clk) if (abank_we) abank[abank_wa] <= abank_wd;
-    always_ff @(posedge clk) if (h_desc_wr) dbank[hctx] <= desc_write(hd, h_off, h_wdata);
+    // the linear-memory region: a host write to the context (MEM_BASE, MEM), as the
+    // rest of the descriptor, or a grow of its region, which only raises the size
+    desc_t h_dw;
+    assign h_dw = desc_write(hd, h_off, h_wdata);
+    always_ff @(posedge clk) if (h_desc_wr) dbank[hctx] <= h_dw;
+    always_ff @(posedge clk) begin
+        if (h_desc_wr) begin
+            mb_base[hctx]  <= h_dw.mem_base;
+            mb_bytes[hctx] <= h_dw.mem_bytes;
+        end
+        if (h_grow)
+            for (int c = 0; c < NCTX; c++)
+                if (mb_base[c] == g_base && g_bytes > mb_bytes[c]) mb_bytes[c] <= g_bytes;
+    end
 
 `ifndef SYNTHESIS
 `ifndef FORMAL
-    initial for (int c = 0; c < NCTX; c++) begin abank[c] = '0; dbank[c] = '0; end
+    initial for (int c = 0; c < NCTX; c++) begin
+        abank[c] = '0; dbank[c] = '0; mb_base[c] = '0; mb_bytes[c] = '0;
+    end
 `endif
 `endif
 
@@ -1454,6 +1534,7 @@ module wpu_core
         wp_pend   <= 0;
         r_done    <= 0;
         wt_go     <= 0;
+        a_yld     <= 0;
         from_pf   <= 0;
         if (r_done) begin
             st_b[cur] <= S_DONE;
@@ -1478,8 +1559,11 @@ module wpu_core
             stop(S_HALTED, {4'd0, DBG_STEP});
         end else if (stop_on && a.retired + 1 == d.stop_at) begin
             stop(S_HALTED, {4'd0, DBG_STOP});
-        end else if (quantum != 0 && q_cnt + 1 >= quantum && others_running) begin
-            rs_b[cur] <= RS_F0;               // preempted by the scheduler
+        end else if (quantum != 0 && (q_cnt + 1 >= quantum || a_yld) && others_running) begin
+            // preempted by the scheduler: the quantum is used up, or (D-081) an atomic
+            // read-modify-write or compare-exchange left memory unchanged: the thread
+            // waits for another, which cannot run while it keeps the core
+            rs_b[cur] <= RS_F0;
             us <= U_SWITCH;
         end else begin
             q_cnt <= q_cnt + 1;
@@ -1553,9 +1637,13 @@ module wpu_core
                 default: nw = p0;                  // xchg
             endcase
             a_store(nw & sm, old);
+            a_yld <= (nw & sm) == old;
         end else if (akind == AK_CMPXCHG) begin    // p1 expected, p0 replacement
             if (old == (p1 & sm)) a_store(p0 & sm, old);
             else begin a_res <= old; us <= U_APUSH; end
+            // a failed compare-exchange, or one that writes what was there (musl's
+            // spin hint, 0 with 0): another thread has what this one wants
+            a_yld <= old != (p1 & sm) || (p0 & sm) == old;
         end else begin                              // wait: p1 expected, p0 timeout (ns)
             if (old != (p1 & sm)) a_res <= 64'd1;           // not-equal
             else if (p0 == 64'd0) a_res <= 64'd2;           // timed out
@@ -1610,7 +1698,7 @@ module wpu_core
     // load context n into the core and continue it as rs_b[n] says
     task automatic load(input logic [CW-1:0] n);
         a        <= abank[n];
-        d        <= sanitize(dbank[n]);
+        d        <= sanitize(bank(n));
         cur      <= n;
         loaded   <= 1;
         q_cnt    <= '0;
@@ -1619,6 +1707,7 @@ module wpu_core
         st_valid <= 0;
         r_done   <= 0;
         wt_go    <= 0;
+        a_yld    <= 0;
         wp_pend  <= 0;
         switches <= switches + 1;
         case (rs_b[n])
@@ -1658,7 +1747,8 @@ module wpu_core
             us <= U_IDLE; hs <= '0; h_ready <= 0; h_rdata <= '0;
             st_valid <= 0; r_done <= 0; wp_pend <= 0; c_tail <= 0;
             run_q <= '0; irq_en <= '0; irq_pend <= '0; o_irq <= 0;
-            wt_go <= 0; at_push <= 0; swait <= '0;
+            wt_go <= 0; at_push <= 0; a_yld <= 0; swait <= '0;
+            for (int i = 0; i < NKW; i++) begin kw_v[i] <= 0; kw_pa[i] <= '0; end
             for (int c = 0; c < NCTX; c++) begin wt_pa[c] <= '0; wt_tm[c] <= 0; w_old[c] <= '0; end
         end else begin
             cycles  <= cycles + 1;
@@ -1700,6 +1790,11 @@ module wpu_core
                         if (h_addr[11:0] == G_MCACHE && h_wdata[0]) mc_inv <= 1;
                         if (h_addr[11:0] == G_PORT_BASE) port_base <= {h_wdata[MEM_AW-1:6], 6'd0};
                         if (h_addr[11:0] == G_SWAIT) swait <= NCTX'(h_wdata);
+                        for (int i = 0; i < NKW; i++)
+                            if (h_addr[11:0] == G_KW + 12'(4 * i)) begin
+                                kw_v[i]  <= h_wdata[0];
+                                kw_pa[i] <= {h_wdata[MEM_AW-1:2], 2'b00};
+                            end
                         for (int i = 0; i < NBP; i++) begin
                             if (h_addr[11:0] == 12'h100 + 12'(16 * i)) begin
                                 bp_en[i] <= h_wdata[0]; bp_ctx[i] <= h_wdata[11:8];
@@ -1721,6 +1816,12 @@ module wpu_core
                     end else if (!h_we) begin
                         h_rdata <= ctx_read(h_off, hctx, ha, hd);
                         h_ready <= 1;
+                    end else if (h_grow_req) begin
+                        // grow by region: waits while the core may load a context
+                        h_rdata <= 32'd0;
+                        h_ready <= !h_grow_wait;
+                        if (h_grow && loaded && d.mem_base == g_base && g_bytes > d.mem_bytes)
+                            d.mem_bytes <= g_bytes;         // the loaded copy, at once
                     end else if (us != U_SWITCH) begin       // writes wait out a switch
                         h_rdata <= 32'd0;
                         h_ready <= 1;
@@ -1730,8 +1831,10 @@ module wpu_core
                                 // a context starts only after every fill has finished:
                                 // its own fill (load, memory.grow) must not overwrite
                                 // what it stores
+                                // (not while WAITING: only a notify, WAKE or
+                                // PARK ends a wait)
                                 CMD_INVOKE: if (f_len != 0) h_ready <= 0;
-                                else if (!h_ctx_busy) begin
+                                else if (!h_ctx_busy && st_b[hctx] != S_WAITING) begin
                                     st_b[hctx]   <= S_RUNNING;
                                     rs_b[hctx]   <= RS_INVOKE;
                                     halt_b[hctx] <= 0;
@@ -1753,6 +1856,12 @@ module wpu_core
                                 else if (h_wake) begin
                                     st_b[hctx] <= S_RUNNING; rs_b[hctx] <= RS_F0;
                                 end
+                                // a WAITING context out of the core's waits (h_park: GEN
+                                // and state checked); it continues after its wait with
+                                // RESUME, wherever the manager puts it
+                                CMD_PARK: if (h_park) begin
+                                    st_b[hctx] <= S_HALTED; rs_b[hctx] <= RS_F0;
+                                end
                                 CMD_FILL: if (!h_ctx_busy) begin
                                     if (f_len != 0) h_ready <= 0;           // engine busy: wait
                                     // whole words only, even if the bank holds garbage
@@ -1767,9 +1876,10 @@ module wpu_core
                                 end
                                 default: ;
                             endcase
-                        end else if (h_off == R_STATE && !h_ctx_busy) begin
+                        end else if (h_off == R_STATE && !h_ctx_busy && st_b[hctx] != S_WAITING) begin
                             // READY, or HALTED to continue at PC with RESUME (checkpoints),
-                            // or TRAPPED (a host call the manager answers with a trap)
+                            // or TRAPPED (a host call the manager answers with a trap);
+                            // not while WAITING (PARK takes a waiter out)
                             if (h_wdata[2:0] == S_READY || h_wdata[2:0] == S_HALTED ||
                                 h_wdata[2:0] == S_TRAPPED) begin
                                 st_b[hctx] <= h_wdata[2:0];
@@ -2141,7 +2251,8 @@ module wpu_core
                 end
                 // U_NTF: wake the oldest untimed waiter on n_pa, one per cycle, up to
                 // the count. The rest goes to the manager (a host call, HC_NOTIFY) if
-                // it may have waiters there: the notifier's SWAIT bit, or a timed waiter.
+                // it may have waiters there: a timed waiter, a kept wait's address in
+                // the filter, or the notifier's SWAIT bit (any address).
                 U_NTF: begin
                     if (n_hold) begin
                     end else if (n_wake) begin
@@ -2149,7 +2260,7 @@ module wpu_core
                         rs_b[n_oi] <= RS_F0;
                         n_left     <= n_left - 1;
                         n_woken    <= n_woken + 1'b1;
-                    end else if (n_left != 0 && (swait[cur] || n_tm != '0)) begin
+                    end else if (n_left != 0 && (swait[cur] || n_tm != '0 || n_kw)) begin
                         // the address and count stay at stack[sp], stack[sp + 1]
                         a.hc_kind  <= HC_NOTIFY;
                         a.hc_idx   <= '0;
@@ -2322,6 +2433,10 @@ module wpu_core
         // replay on the model can switch threads at the same points
         if (n_wake) $fwrite(trace_fd, "@%0d WAKE %0d\n", n_oi, cur);
         if (h_wake) $fwrite(trace_fd, "@%0d WAKE host\n", hctx);
+        // a grow by region (VERSION 10): "@<ctx> GROW <bytes>", the size every thread of
+        // the program has from here on (the replay grows the model's memory here)
+        if (h_grow) $fwrite(trace_fd, "@%0d GROW %0d\n", hctx, g_bytes);
+        if (h_park) $fwrite(trace_fd, "@%0d PARK\n", hctx);
         if (us == U_SWITCH && st_b[cur] != S_RUNNING) $fflush(trace_fd);
     end
 `endif

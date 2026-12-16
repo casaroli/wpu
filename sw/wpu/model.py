@@ -148,6 +148,13 @@ class Context:
     sign: bool = False                 # keep `signature` (commit_sig over every commit)
     debug: bool = True                 # debug capability: without it BRK traps ILLEGAL_OP
     fuel_yield: bool = False           # fuel exhausted: stop resumably instead of trapping
+    # D-081: an atomic read-modify-write or compare-exchange that leaves memory
+    # unchanged ends the slice (the core's rule; a scheduler sets it, never the replay)
+    yield_unchanged: bool = False
+    # R2 replay: the manager grew the shared memory before this context's memory.grow
+    # retired (a GROW line, VERSION 10): the grow returns this page count and grows
+    # nothing more
+    grown_from: int | None = None
     memory: bytearray | None = None    # a shared memory to use (a thread of a program, R2)
 
     def __post_init__(self):
@@ -487,6 +494,8 @@ class Context:
             new = (old + v, old - v, old & v, old | v, old ^ v, v)[kind] & smask
             self._store(ea, size, new)
             self._push(old)
+            if new == old:
+                self._unchanged()
         elif kind == isa.ATOM_LOAD:
             ea = self._atomic_ea(self._pop(), i.b, size)
             self._push(int.from_bytes(self.mem[ea:ea + size], "little"))
@@ -502,6 +511,8 @@ class Context:
             if old == exp & smask:
                 self._store(ea, size, rep & smask)
             self._push(old)
+            if old != exp & smask or rep & smask == old:
+                self._unchanged()
         elif kind == isa.ATOM_WAIT:
             timeout = _sx(self._pop() & M64, 64)
             exp = self._pop() & smask
@@ -524,6 +535,12 @@ class Context:
             self._trap(Trap.ILLEGAL_OP)
         self.pc = nxt
         return False
+
+    def _unchanged(self):
+        """D-081: the atomic left memory as it was (a failed compare-exchange, musl's
+        spin hint): with `yield_unchanged` the slice ends after it (fuel 0 next)."""
+        if self.yield_unchanged and self.fuel is not None:
+            self.fuel = 1                   # _run takes one for this instruction
 
     def _store(self, ea: int, size: int, v: int):
         self.mem[ea:ea + size] = v.to_bytes(size, "little")
@@ -667,7 +684,9 @@ class Context:
         elif n == "MEMORY_GROW":
             delta = self._pop() & M32
             old = len(self.mem) // PAGE
-            if old + delta <= self.mem_max_pages:
+            if self.grown_from is not None:
+                r, self.grown_from = self.grown_from, None
+            elif old + delta <= self.mem_max_pages:
                 self.mem.extend(bytes(delta * PAGE))
                 r = old
             else:

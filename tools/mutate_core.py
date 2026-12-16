@@ -14,6 +14,7 @@ import pathlib
 import re
 import signal
 import subprocess
+import threading
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -76,8 +77,8 @@ M = {
                                     "                         ? mem_lim(32'hFFFF_FFFF, 32'(y.mem_base)) : x.mem_bytes;\n", "")),
  "busy context write": (("formal",), ("wire h_ctx_wr  = h_new && h_we && h_isctx && h_ctx_ok && us != U_SWITCH && !h_ctx_busy;",
                                       "wire h_ctx_wr  = h_new && h_we && h_isctx && h_ctx_ok && us != U_SWITCH;")),
- "invoke waits for fills": (("formal",), ("CMD_INVOKE: if (f_len != 0) h_ready <= 0;\n                                else if (!h_ctx_busy) begin",
-                                          "CMD_INVOKE: if (!h_ctx_busy) begin")),
+ "invoke waits for fills": (("formal",), ("CMD_INVOKE: if (f_len != 0) h_ready <= 0;\n                                else if (!h_ctx_busy && st_b[hctx] != S_WAITING) begin",
+                                          "CMD_INVOKE: if (!h_ctx_busy && st_b[hctx] != S_WAITING) begin")),
  "fill alignment":   (("formal",), ("f_len  <= {hd.fill_len[31:2], 2'b00};", "f_len  <= hd.fill_len;")),
  "generation check": (("cocotb", "debug_units"), ("else if (!h_ctx_busy && h_wdata[31:16] == gen_b[hctx]) begin", "else if (!h_ctx_busy) begin")),
  "BRK capability":   (("cocotb", "debug_units"), ("OPC_BRK: if (d.debug_en) stop(", "OPC_BRK: if (1'b1) stop(")),
@@ -91,6 +92,27 @@ M = {
  "notify: oldest first": (("cocotb", "threads"), ("if (j != c && n_m[j] && w_old[j][c]) older = 1;", "")),
  "a wait leaves the core": (("formal",), ("                if (CW'(j) != cur) w_old[j][cur] <= 1'b1;\n            end\n            us <= U_SWITCH;",
                                           "                if (CW'(j) != cur) w_old[j][cur] <= 1'b1;\n            end")),
+ # ---- R2, VERSION 10: PARK, grow by region, the notify filter, D-081
+ "park: only waits the host hears of": (("formal",), ("h_wdata[31:16] == gen_b[hctx] && st_b[hctx] == S_WAITING && pk_kept;",
+                                                     "h_wdata[31:16] == gen_b[hctx] && st_b[hctx] == S_WAITING;")),
+ "a waiter ignores STATE": (("formal",), ("end else if (h_off == R_STATE && !h_ctx_busy && st_b[hctx] != S_WAITING) begin",
+                                          "end else if (h_off == R_STATE && !h_ctx_busy) begin")),
+ "a waiter ignores INVOKE": (("formal",), ("else if (!h_ctx_busy && st_b[hctx] != S_WAITING) begin\n                                    st_b[hctx]   <= S_RUNNING;",
+                                           "else if (!h_ctx_busy) begin\n                                    st_b[hctx]   <= S_RUNNING;")),
+ "grow: its own region": (("formal",), ("if (mb_base[c] == g_base && g_bytes > mb_bytes[c]) mb_bytes[c] <= g_bytes;",
+                                        "if (g_bytes > mb_bytes[c]) mb_bytes[c] <= g_bytes;")),
+ "grow: only up": (("formal",), ("if (mb_base[c] == g_base && g_bytes > mb_bytes[c]) mb_bytes[c] <= g_bytes;",
+                                 "if (mb_base[c] == g_base) mb_bytes[c] <= g_bytes;"),
+                                ("if (h_grow && loaded && d.mem_base == g_base && g_bytes > d.mem_bytes)",
+                                 "if (h_grow && loaded && d.mem_base == g_base)")),
+ "grow: clamped": (("formal",), ("wire [32:0]       g_bytes = mem_lim(h_wdata, 32'(g_base));",
+                                 "wire [32:0]       g_bytes = 33'(h_wdata);")),
+ "grow: the loaded context's region": (("formal",), ("if (h_grow && loaded && d.mem_base == g_base && g_bytes > d.mem_bytes)",
+                                                     "if (h_grow && loaded && g_bytes > d.mem_bytes)")),
+ "notify filter": (("cocotb", "version10"), ("(swait[cur] || n_tm != '0 || n_kw)", "(swait[cur] || n_tm != '0)")),
+ "D-081: an unchanged atomic ends the slice": (("cocotb", "version10"),
+     ("end else if (quantum != 0 && (q_cnt + 1 >= quantum || a_yld) && others_running) begin",
+      "end else if (quantum != 0 && q_cnt + 1 >= quantum && others_running) begin")),
 }
 
 
@@ -98,22 +120,51 @@ class Timeout(Exception):
     pass
 
 
-def sh(cmd, cwd, env=None, timeout=3600) -> tuple[int, str]:
-    """Run cmd in its own process group; on timeout kill the whole group (the
-    simulator too, not only pytest) and raise Timeout."""
+def kill_session(sid: int) -> None:
+    """SIGKILL every process of session sid: the command and all it started. Not
+    only its process group: sby starts each engine (smtbmc, the solver) in a group
+    of its own, and killing the group alone left them running."""
+    for d in pathlib.Path("/proc").iterdir():
+        if d.name.isdigit():
+            try:
+                if os.getsid(int(d.name)) == sid:
+                    os.kill(int(d.name), signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+
+
+def sh(cmd, cwd, env=None, timeout=3600, stop=None) -> tuple[int | None, str]:
+    """Run cmd in a session of its own. If a line of its output matches stop, kill
+    the session there (returncode None). On timeout kill it (the simulator and
+    solvers too, not only pytest or sby) and raise Timeout."""
     p = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE,
                          stderr=subprocess.STDOUT, text=True, start_new_session=True)
+    lines: list[str] = []
+    done = threading.Event()
+    hit = threading.Event()
+
+    def read():
+        for line in p.stdout:
+            lines.append(line)
+            if stop and re.search(stop, line):
+                hit.set()
+                break
+        done.set()
+
+    t = threading.Thread(target=read, daemon=True)
+    t.start()
     try:
-        out, _ = p.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        os.killpg(p.pid, signal.SIGKILL)
-        p.communicate()
-        raise Timeout from None
+        if not done.wait(timeout):
+            raise Timeout
     except BaseException:
-        os.killpg(p.pid, signal.SIGKILL)
-        p.communicate()
+        kill_session(p.pid)
+        p.wait()
         raise
-    return p.returncode, out
+    if hit.is_set():
+        kill_session(p.pid)
+        p.wait()
+        return None, "".join(lines)
+    return p.wait(), "".join(lines)
 
 
 def run(how) -> str:
@@ -125,7 +176,11 @@ def run(how) -> str:
 
 def check(how) -> str:
     if how[0] == "formal":
-        _, out = sh(["sby", "-f", "wpu_core.sby", "prove"], ROOT / "formal")
+        # the first failed assertion (base case: a trace; induction: not inductive)
+        # means the proof cannot pass: stop there, as the solver may take long to
+        # finish the other half
+        _, out = sh(["sby", "-f", "wpu_core.sby", "prove"], ROOT / "formal",
+                    stop=r"Assert failed in wpu_core:")
         if "DONE (PASS" in out:
             return "SURVIVED"
         m = re.search(r"Assert failed in wpu_core: (\S+)", out)

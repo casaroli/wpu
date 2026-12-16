@@ -10,16 +10,19 @@
 //! - **Waits** without a timeout stay in the core (WAITING, woken by a notify). The
 //!   manager *keeps* a wait when it has a timeout (the core stops such a wait to the
 //!   host) and when it parks a waiter to give its context away (D-072). A waiter is
-//!   parked by writing HALTED to its STATE: the core ignores that write once a notify
-//!   has woken the context (it is RUNNING then), so the manager knows which happened.
-//!   While any kept wait is parked, SWAIT is set for every context of the program, so
-//!   a notify with count left stops to the host (HC_NOTIFY) and the manager wakes the
-//!   kept waits on its address, oldest first. SWAIT is set before a waiter is frozen
-//!   and the group's lock is held until the wait is kept, so no notify falls between.
-//! - **memory.grow** halts the program's other running threads (`world`, written:
-//!   every start, RESUME and WAKE of a context holds it for reading), raises MEM in
-//!   every context and in `mem`, and lets them go on. A host write to a RUNNING
-//!   context's registers is dropped by the core, hence the halt.
+//!   parked by PARK (VERSION 10, D-080), which the core decides against a notify: the
+//!   context is HALTED after it if it was parked, else a notify woke it first. A kept
+//!   wait out of its context has its address in the core's notify filter (KW, shared
+//!   by every program; physical addresses never match another program's), or, when
+//!   the filter is full, SWAIT set for every context of the program (any address);
+//!   then a notify on it with count left stops to the host (HC_NOTIFY) and the
+//!   manager wakes the kept waits on its address, oldest first. The core parks a wait
+//!   only while one of the two holds, and the group's lock is held from before the
+//!   PARK until the wait is kept, so no notify falls between.
+//! - **memory.grow** zeroes the new pages, then one GROW (VERSION 10) gives the new
+//!   size to every context on the program's memory, running or not, and `mem` gets
+//!   it, all under `world` written: every start, RESUME and WAKE of a context holds it
+//!   for reading and raises that context's MEM to `mem` first.
 //! - **The end:** `proc_exit` or a trap in any thread, `_start` returning, or an error
 //!   ends the program (`finish`): the other threads halt and give their contexts back.
 
@@ -48,6 +51,8 @@ struct Kept {
     deadline: Option<Instant>,
     /// out of its context; else still WAITING in it (a wait with a timeout)
     parked: bool,
+    /// parked with its address in the notify filter (else counted in `overflow`)
+    kw: bool,
     /// once woken: 0 (a notify), 2 (timed out)
     result: Option<u32>,
 }
@@ -69,8 +74,9 @@ pub struct State {
     pub end: Option<End>,
     kept: Vec<Kept>,
     seq: u64,
-    /// kept waits that are parked: SWAIT is set for the program's contexts while > 0
-    parked: usize,
+    /// parked kept waits the notify filter had no room for: SWAIT is set for the
+    /// program's contexts while > 0
+    overflow: usize,
     /// threads spawned and contexts swapped, for the log
     pub spawned: u64,
     pub kept_total: u64,
@@ -90,7 +96,8 @@ pub struct State {
 pub struct Group {
     pub st: Mutex<State>,
     pub cv: Condvar,
-    /// read: a context of the program starts or goes on; written: memory.grow
+    /// read: a context of the program starts or goes on (its MEM raised to `mem`
+    /// first); written: memory.grow
     pub world: RwLock<()>,
     /// MEM, the memory's size in bytes, for every thread (changed under `world`)
     pub mem: AtomicU32,
@@ -122,7 +129,7 @@ impl Group {
     /// Thread `slot` holds context `ctx` now (Some), or none (parked, ended).
     pub fn hold(&self, slot: usize, ctx: Option<u32>) {
         let mut st = self.lock();
-        let parked = st.parked > 0;
+        let parked = st.overflow > 0;
         let Some(Some(t)) = st.threads.get_mut(slot) else { return };
         let old = std::mem::replace(&mut t.1, ctx);
         if let Some(c) = old {
@@ -133,42 +140,64 @@ impl Group {
         }
     }
 
-    /// One more (or one fewer) kept wait out of its context: SWAIT for every context
-    /// the program holds while there is any.
-    fn parked_add(&self, st: &mut State, up: bool) {
-        let before = st.parked > 0;
-        if up {
-            st.parked += 1;
-        } else {
-            st.parked -= 1;
+    /// A wait on `pa` goes out of its context: its address in the notify filter, or,
+    /// with no room there, SWAIT for every context the program holds while any such
+    /// wait is kept. True: in the filter.
+    fn filter_on(&self, st: &mut State, pa: u32) -> bool {
+        if self.wpu.kw_add(pa) {
+            return true;
         }
-        if before != (st.parked > 0) {
+        st.overflow += 1;
+        if st.overflow == 1 {
             for c in st.threads.iter().flatten().filter_map(|t| t.1) {
-                self.swait(c, st.parked > 0);
+                self.swait(c, true);
+            }
+        }
+        false
+    }
+
+    /// `filter_on` undone (the wait is over, or it was not parked after all).
+    fn filter_off(&self, st: &mut State, pa: u32, kw: bool) {
+        if kw {
+            self.wpu.kw_remove(pa);
+            return;
+        }
+        st.overflow -= 1;
+        if st.overflow == 0 {
+            for c in st.threads.iter().flatten().filter_map(|t| t.1) {
+                self.swait(c, false);
             }
         }
     }
 
-    /// Freeze `slot`'s wait without a timeout to park it (under `world` written, so
-    /// the host starts none of the program's contexts): the program's other contexts
-    /// halted first, since only they can wake the wait (a notify on its address); a
-    /// wait found then stays one until the freeze. SWAIT, then `freeze` (STATE still
-    /// WAITING: HALTED written to it; the wait's address, if the core took it), and
-    /// the wait kept, all under the lock a notify's host side takes. False: a notify
-    /// woke the thread first (it runs on, or stopped again: a write of HALTED would
-    /// have replaced that stop).
-    pub fn park_wait(&self, slot: usize, freeze: &mut dyn FnMut() -> Option<u32>) -> bool {
+    /// Park `slot`'s wait without a timeout (D-080), under the lock a notify's host
+    /// side takes: `waiting` reads its address if the context still waits; the address
+    /// goes in the filter (`filter_on`); `park` writes PARK and, if the context is
+    /// HALTED after it, reads its address again (the thread may have been woken and
+    /// have waited again before the PARK, on an address the filter or SWAIT also
+    /// covers: the core parks no other); then the wait is kept. False: not parked (a
+    /// notify woke the thread first, or it waits on an address not covered: it stays
+    /// in the core).
+    pub fn park_wait(&self, slot: usize, waiting: &mut dyn FnMut() -> Option<u32>,
+                     park: &mut dyn FnMut() -> Option<u32>) -> bool {
         let mut st = self.lock();
-        self.halt_others(&st, slot);
-        self.parked_add(&mut st, true);
-        let Some(pa) = freeze() else {
-            self.parked_add(&mut st, false);
+        let Some(pa) = waiting() else { return false };
+        let kw = self.filter_on(&mut st, pa);
+        let Some(at) = park() else {
+            self.filter_off(&mut st, pa, kw);
             return false;
+        };
+        let (pa, kw) = if at == pa {
+            (pa, kw)
+        } else {
+            let kw2 = self.filter_on(&mut st, at);
+            self.filter_off(&mut st, pa, kw);
+            (at, kw2)
         };
         let seq = st.seq;
         st.seq += 1;
         st.kept_total += 1;
-        st.kept.push(Kept { slot, pa, seq, deadline: None, parked: true, result: None });
+        st.kept.push(Kept { slot, pa, seq, deadline: None, parked: true, kw, result: None });
         true
     }
 
@@ -183,17 +212,25 @@ impl Group {
         let seq = st.seq;
         st.seq += 1;
         st.kept_total += 1;
-        st.kept.push(Kept { slot, pa, seq, deadline: Some(deadline), parked: false, result: None });
+        st.kept.push(Kept { slot, pa, seq, deadline: Some(deadline), parked: false, kw: false,
+                            result: None });
     }
 
-    /// Park `slot`'s kept wait with a timeout (out of its context): SWAIT first, since
-    /// the core no longer sees it. `freeze` then writes HALTED to its STATE.
-    pub fn park_timed(&self, slot: usize, freeze: &mut dyn FnMut()) {
+    /// Park `slot`'s kept wait with a timeout (out of its context): its address in the
+    /// filter first, since the core no longer sees it; `park` then writes PARK (true:
+    /// HALTED after it). True: parked.
+    pub fn park_timed(&self, slot: usize, park: &mut dyn FnMut() -> bool) -> bool {
         let mut st = self.lock();
-        let Some(i) = st.kept.iter().position(|k| k.slot == slot && !k.parked) else { return };
+        let Some(i) = st.kept.iter().position(|k| k.slot == slot && !k.parked) else { return false };
+        let pa = st.kept[i].pa;
+        let kw = self.filter_on(&mut st, pa);
+        if !park() {
+            self.filter_off(&mut st, pa, kw);
+            return false;
+        }
         st.kept[i].parked = true;
-        self.parked_add(&mut st, true);
-        freeze();
+        st.kept[i].kw = kw;
+        true
     }
 
     /// Wait until `slot`'s kept wait has a result (its deadline passed: 2), the program
@@ -242,7 +279,7 @@ impl Group {
         if let Some(i) = st.kept.iter().position(|k| k.slot == slot) {
             let k = st.kept.swap_remove(i);
             if k.parked {
-                self.parked_add(st, false);
+                self.filter_off(st, k.pa, k.kw);
             }
         }
     }
@@ -264,7 +301,7 @@ impl Group {
             let seq = st.seq;
             st.seq += 1;
             st.kept_total += 1;
-            st.kept.push(Kept { slot, pa, seq, deadline: None, parked: false, result: None });
+            st.kept.push(Kept { slot, pa, seq, deadline: None, parked: false, kw: false, result: None });
         }
         let mut on: Vec<(u64, usize)> = st.kept.iter().enumerate()
             .filter(|(_, k)| k.pa == pa && k.result.is_none()).map(|(i, k)| (k.seq, i)).collect();
@@ -321,59 +358,17 @@ impl Group {
         self.cv.notify_all();
     }
 
-    /// Halt the program's running contexts but `slot`'s until none runs (under `world`
-    /// written and the group's lock, held by the caller: none starts again, and no
-    /// thread takes or gives back a context meanwhile, since `hold` takes the lock).
-    /// One not halted yet may notify a waiter we passed: it runs then, and is halted
-    /// in its turn if it is not `slot`'s. Returns the contexts the others hold.
-    fn halt_others(&self, st: &State, slot: usize) -> Vec<u32> {
-        use crate::regs::{CMD_HALT, S_RUNNING};
-        let t = &self.wpu.t;
-        let at = |c: u32, o: u32| REG | CTX_REGS | c << 8 | o;
-        let others: Vec<u32> = st.threads.iter().enumerate()
-            .filter_map(|(i, t)| if i == slot { None } else { t.and_then(|t| t.1) })
-            .collect();
-        loop {
-            let run: Vec<u32> = others.iter().copied().filter(|&c| t.read(at(c, r::STATE)) == S_RUNNING).collect();
-            if run.is_empty() {
-                break;
-            }
-            for &c in &run {
-                if crate::wpu::trace() {
-                    eprintln!("[halt s{slot}] c{c} pc {:#x}", t.read(at(c, r::PC)));
-                }
-                t.write(at(c, r::CMD), CMD_HALT);
-            }
-            for &c in &run {
-                while t.read(at(c, r::STATE)) == S_RUNNING {
-                    std::hint::spin_loop();
-                }
-            }
-        }
-        others
-    }
-
-    /// memory.grow by `slot` (under `world` written): the others halted, then every
-    /// one of them gets the new size `mem` (a waiter too: a notify runs it on). All
-    /// under the group's lock: no context of the list goes to another program before
-    /// its write.
-    pub fn grow(&self, slot: usize, mem: u32) {
-        let t = &self.wpu.t;
-        let at = |c: u32, o: u32| REG | CTX_REGS | c << 8 | o;
+    /// memory.grow by the thread on context `ctx` (under `world` written; the new pages
+    /// zeroed): one GROW gives `mem` to every context whose memory starts where this
+    /// one's does (VERSION 10), the running ones too; a context of another program has
+    /// another base, so it never gets this size. Threads out of a context get it from
+    /// `mem` when they start again.
+    pub fn grow(&self, ctx: u32, mem: u32) {
         let mut st = self.lock();
-        let others = self.halt_others(&st, slot);
         if crate::wpu::trace() {
-            eprintln!("[grow s{slot}] mem {mem:#x} to {others:?}");
+            eprintln!("[grow c{ctx}] mem {mem:#x}");
         }
-        for &c in &others {
-            // a context the core has not switched out yet drops the write: again
-            for _ in 0..1000 {
-                t.write(at(c, r::MEM), mem);
-                if t.read(at(c, r::MEM)) == mem {
-                    break;
-                }
-            }
-        }
+        self.wpu.t.write(REG | CTX_REGS | ctx << 8 | r::GROW, mem);
         self.set_mem(mem);
         st.grows += 1;
     }

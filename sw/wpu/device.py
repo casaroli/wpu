@@ -47,8 +47,10 @@ G = dict(ID=0x000, VERSION=0x004, NCTX=0x008, BUILD=0x00C, CODE_MAX=0x010, STACK
          FENCE=0x040, SWITCHES=0x044, FILL_BUSY=0x048, NDBG=0x04C, DDR_BASE=0x050,
          DDR_SIZE=0x054, MCACHE=0x058, MEM_WIN=0x05C,
          ICACHE=0x060, IC_FILLS=0x064, IRQ_EN=0x068, IRQ_PEND=0x06C, CODE_OFF=0x070,
-         PORT_BASE=0x074, SWAIT=0x078)
+         PORT_BASE=0x074, SWAIT=0x078, NKW=0x07C, KW=0x080)
 BP, WP = 0x100, 0x180           # + 16*i: breakpoint / watchpoint registers
+# KW + 4*i: the notify filter's kept-wait address i < NKW (VERSION 10): bit 0 valid, the
+# rest a physical address in the window (as WAIT_PA)
 # per-context registers: 0x1000 + 0x100*c + offset
 CTX_REGS = 0x1000
 R = dict(CTX=0x00, STATE=0x08, TRAP=0x0C, TRAP_PC=0x10, CMD=0x14, CTRL=0x18, ENTRY=0x1C,
@@ -59,8 +61,8 @@ R = dict(CTX=0x00, STATE=0x08, TRAP=0x0C, TRAP_PC=0x10, CMD=0x14, CTRL=0x18, ENT
          FILL_ADDR=0x98, FILL_LEN=0x9C, SIG_LO=0xA0, SIG_HI=0xA4, STOP_LO=0xA8,
          STOP_HI=0xAC, CODE_BASE=0xC0, STACK_BASE=0xC4, CSTACK_BASE=0xC8,
          GLOBALS_BASE=0xCC, TABLE_BASE=0xD0, MEM_BASE=0xD4, DEBUG=0xD8, DBG=0xDC, GEN=0xE0,
-         WAIT_PA=0xB0, WAIT_INFO=0xB4, HC=0xB8)
-CMD_INVOKE, CMD_RESUME, CMD_HALT, CMD_FILL, CMD_WAKE = 1, 2, 3, 4, 5
+         WAIT_PA=0xB0, WAIT_INFO=0xB4, HC=0xB8, GROW=0xBC)
+CMD_INVOKE, CMD_RESUME, CMD_HALT, CMD_FILL, CMD_WAKE, CMD_PARK = 1, 2, 3, 4, 5, 6
 S_READY, S_RUNNING, S_DONE, S_TRAPPED, S_HOSTCALL, S_HALTED, S_PREEMPTED, S_WAITING = range(8)
 STATE_NAMES = ("READY", "RUNNING", "DONE", "TRAPPED", "HOSTCALL", "HALTED", "PREEMPTED",
                "WAITING")
@@ -69,7 +71,7 @@ CTRL_STEP, CTRL_FUEL, CTRL_STOP, CTRL_YIELD = 1, 2, 4, 8
 DBG_NAMES = {1: "BRK", 2: "STEP", 3: "STOP", 4: "HALT", 5: "BREAKPOINT", 6: "WATCHPOINT",
              7: "ENTRY"}
 CORE_ID = 0x57505531
-VERSION = 9
+VERSION = 10
 IC_SPREAD = 64 << 10      # carve(): spread code bases over an instruction cache this size
 
 CAPS = ("CODE_MAX", "STACK_MAX", "CSTACK_MAX", "GLOBALS_MAX", "TABLE_MAX", "MEM_MAX")
@@ -287,6 +289,16 @@ class Wpu:
         # written]
         self.shared_code: dict[bytes, list] = {}
         self.contexts = [Device(self, c) for c in range(self.nctx)]
+        self._swait = threading.Lock()
+
+    def park(self, dev: "Device") -> None:
+        """PARK a waiting context whose program ends. The core parks only a wait whose
+        notifies reach the host (VERSION 10), so its SWAIT bit is set meanwhile."""
+        with self._swait:
+            sw = self.g("SWAIT")
+            self.gset("SWAIT", sw | 1 << dev.index)
+            dev.command(CMD_PARK)
+            self.gset("SWAIT", sw)
 
     def g(self, name: str) -> int:
         return self.t.read(REG | G[name])
@@ -503,24 +515,33 @@ class Device:
         self.mem_users[0] += 1
         self.code_key = code_key
         self.bases, self.caps, self.allocated = got, {k: sizes.get(k, 0) for k in CAPS}, True
-        if self.state == S_RUNNING:
-            self.set("CMD", CMD_HALT)
-            self.t.wait_stop(self.index, 1.0)
-        self.set("STATE", S_READY)
+        self.make_ready()
         for k, (addr, unit, breg, _) in POOLS.items():
             self.set(breg, got[k])              # also clears the region's limit
             setattr(self, {CODE: "CODE", STACK: "STACK", CSTACK: "CSTACK", GLOBALS: "GLOBALS",
                            TABLE: "TABLE", MEM: "MEM"}[addr], addr + unit * got[k])
+
+    def make_ready(self) -> None:
+        """Stop the context and make it READY: HALT if it runs; PARK if it waits
+        (since VERSION 10 only PARK, WAKE or a notify end a wait; a notify may come
+        first, and then it runs again)."""
+        while (st := self.state) in (S_RUNNING, S_WAITING):
+            if st == S_RUNNING:
+                self.set("CMD", CMD_HALT)
+                end = time.monotonic() + 1.0
+                while self.state == S_RUNNING:
+                    if time.monotonic() > end:
+                        raise RuntimeError(f"context {self.index}: HALT did not stop it")
+            else:
+                self.wpu.park(self)
+        self.set("STATE", S_READY)
 
     def release(self) -> None:
         """Clear the context and return its regions (memory zeroed first, unless
         another context, a thread of the same program, still uses it)."""
         if not self.allocated:
             return
-        if self.state == S_RUNNING:
-            self.set("CMD", CMD_HALT)
-            self.t.wait_stop(self.index, 1.0)
-        self.set("STATE", S_READY)
+        self.make_ready()
         self.mem_users[0] -= 1
         last = self.mem_users[0] == 0
         self.mem_users = [0]
@@ -624,10 +645,7 @@ class Device:
         for k, n in need.items():
             if n > self.caps[k]:
                 raise MemoryError(f"context {self.index}: {k} needs {n}, region {self.caps[k]}")
-        if self.state == S_RUNNING:
-            self.set("CMD", CMD_HALT)
-            self.t.wait_stop(self.index, 1.0)
-        self.set("STATE", S_READY)
+        self.make_ready()
         sh = self.wpu.shared_code.get(self.code_key) if self.code_key is not None else None
         if sh is None or not sh[2]:             # shared code is written once
             self.t.write_block(self.CODE, [int.from_bytes(code[i:i + 4], "little")

@@ -6,7 +6,9 @@ one linear memory, the way the WPU runs it as several hardware contexts:
 - `wasi.thread-spawn(start_arg)` instantiates the module again on the same memory
   and calls `wasi_thread_start(tid, start_arg)` in the new context;
 - a scheduler runs the threads round-robin, QUANTUM instructions each (the core's
-  scheduler does the same; the managers set QUANTUM 256);
+  scheduler does the same; the managers set QUANTUM 256), and, as the core does
+  (D-081), a slice ends early after an atomic read-modify-write or compare-exchange
+  that leaves memory unchanged (a failed compare-exchange, musl's spin hint);
 - `memory.atomic.wait` blocks a thread (model.Waiting); `memory.atomic.notify` wakes
   waiters on the same address, oldest first;
 - `proc_exit` or a trap in any thread ends the program; a thread ends when
@@ -76,6 +78,7 @@ class Threads:
                     **self.ctx_kw)
         c.notifier = self._notify
         c.fuel_yield = True
+        c.yield_unchanged = True
         return c
 
     # -------------------------------------------------------------- host functions
@@ -194,8 +197,8 @@ class DeviceThreads:
     its host call meanwhile, the others run on. One loop then serves every thread
     that stops (the core's o_run falls):
     - host calls (WASI, thread-spawn), as `Device._hostcall`;
-    - memory.grow: the other threads halt, the memory grows, every thread's MEM
-      rises, they resume;
+    - memory.grow: the new pages are zeroed, then one GROW gives every thread the
+      new size at once (VERSION 10, D-080) while the others run on;
     - the rest of a notify (HC_NOTIFY: timed waiters on the address, or SWAIT):
       timed waiters on the address wake, oldest first, up to the count left; the
       result is the total woken;
@@ -402,36 +405,29 @@ class DeviceThreads:
         return st == S_HALTED
 
     def _grow(self, d) -> None:
-        """memory.grow in one thread: the others halt, every MEM rises, all resume.
-        The grow retires before any other thread runs (HALT right after RESUME stops
-        the grower at its next retire), so no thread sees the new size before the
-        grow: the commit log's order is the order of effects."""
-        from .device import CMD_HALT, CMD_RESUME, S_HALTED, S_RUNNING
-        others = [p.dev for p in self.threads.values() if p.dev is not d]
-        halted = [o for o in others if self._halt(o)]
+        """memory.grow in one thread (VERSION 10, D-080): `_hostcall` raises the
+        grower's MEM and zeroes the new pages; then one GROW gives the size to every
+        context on the program's memory, the running ones too, and the grow retires.
+        Other threads may use the new pages before it retires: the commit log has a
+        GROW line where the core took the write, and the replay grows the model's
+        memory there."""
+        from .device import CMD_RESUME
+        mem = d.reg("MEM")
         if d._hostcall():
-            mem = d.reg("MEM")
-            for o in others:
-                o.set("MEM", mem)
-            self.grows += 1
+            new = d.reg("MEM")
+            if new != mem:
+                d.set("GROW", new)
+                self.grows += 1
         d.command(CMD_RESUME)
-        d.set("CMD", CMD_HALT)
-        while d.state == S_RUNNING:
-            pass
-        for o in halted:
-            o.command(CMD_RESUME)
-        if d.state == S_HALTED:
-            d.command(CMD_RESUME)
 
     def _end(self) -> None:
         """Stop every thread; free all but the main one (`close` frees it)."""
-        from .device import S_READY
         for c, p in list(self.threads.items()):
             self._halt(p.dev)
             if p is not self.main:
                 p.close()
                 del self.threads[c]
-        self.main.dev.set("STATE", S_READY)
+        self.main.dev.make_ready()
 
     def close(self) -> None:
         self.main.close()
@@ -461,7 +457,9 @@ class Replay:
     """The model runs the interleaving the core ran, and every instruction must match.
 
     `feed` takes the core's commit log of a `DeviceThreads` run, in the order the core
-    wrote it: `@<ctx> <retired> <pc> ...` lines and `@<ctx> WAKE <notifier>|host`.
+    wrote it: `@<ctx> <retired> <pc> ...` lines, `@<ctx> WAKE <notifier>|host`, and
+    `@<ctx> GROW <bytes>` (a grow by region: the shared memory grows there, and that
+    context's memory.grow, when it retires, returns the size before it).
     Each run of one context's lines runs that thread on the model for as many
     instructions (its calls in turn: the start function, then `_start` or
     `wasi_thread_start`). The model's threads share one memory and their own WASI
@@ -555,21 +553,37 @@ class Replay:
         return len(got)
 
     # ---------------------------------------------------------------------- replay
+    EVENTS = ("WAKE", "GROW", "PARK")
+
     def feed(self, lines: list[str]) -> None:
         i, n = 0, len(lines)
         while i < n:
             head, _, rest = lines[i].partition(" ")
             c = int(head[1:])
-            if rest.startswith("WAKE"):
-                self._wake(c, rest.split()[1])
+            ev = rest.split(" ", 1)[0]
+            if ev in self.EVENTS:
+                if ev == "WAKE":
+                    self._wake(c, rest.split()[1])
+                elif ev == "GROW":
+                    self._grow(c, int(rest.split()[1]))
                 i += 1
                 continue
             j = i + 1
             while j < n and lines[j].startswith(head + " ") and \
-                    not lines[j].startswith(head + " WAKE"):
+                    lines[j].split(" ", 2)[1] not in self.EVENTS:
                 j += 1
             self._run(c, lines[i:j])
             i = j
+
+    def _grow(self, c: int, size: int) -> None:
+        from .device import Mismatch
+        from .model import PAGE
+        t = self.models.get(c)
+        if t is None or size % PAGE:
+            raise Mismatch(f"GROW of context {c} to {size} bytes, memory {len(self.memory)}")
+        if size > len(self.memory):                 # (a GROW never shrinks)
+            t.ctx.grown_from = len(self.memory) // PAGE
+            self.memory.extend(bytes(size - len(self.memory)))
 
     def finish(self) -> None:
         from .device import Mismatch

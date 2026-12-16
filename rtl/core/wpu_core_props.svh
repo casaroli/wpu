@@ -11,10 +11,11 @@
 //     (The caches' AXI masters stay inside the DDR window, the instruction cache inside
 //     its code area: p_axi_ar, p_axi_w in wpu_mcache, p_ic_ar in wpu_icache.)
 //  P3 the guest cannot change its own descriptor: while a context is in the core, the
-//     active descriptor and the context number never change.
+//     active descriptor and the context number never change, but for a grow of its
+//     linear-memory region by the host (P8), which only raises its size.
 //  P4 descriptor protection: a context's descriptor in the bank changes only by a host
 //     write to that context, and only while the context is neither RUNNING nor in the
-//     core.
+//     core; so does where its linear memory starts (P8).
 //  P5 context separation: a context's architectural state and state code change only
 //     by the host (writes, commands) or while that context itself is in the core; the
 //     one exception is a notify waking a WAITING context (P7), which only makes it
@@ -25,7 +26,14 @@
 //  P7 wait and notify (R2, D-076, D-078): a WAITING context is never in the core; a
 //     wait's address lies in the waiter's linear-memory region; a notify wakes only a
 //     WAITING context without a timeout whose address is the notify's, which lies in
-//     the notifier's region (so a program wakes only waiters on its own memory).
+//     the notifier's region (so a program wakes only waiters on its own memory). A
+//     context leaves WAITING only by a notify or WAKE (to RUNNING) or PARK (to HALTED,
+//     VERSION 10), and PARK only while a notify on its address reaches the host (the
+//     address in the filter, or the context's SWAIT bit set).
+//  P8 grow by region (VERSION 10, D-080): a context's linear-memory size changes only
+//     by a host write to that context while it is neither RUNNING nor in the core, or
+//     by a grow of its own region (a GROW whose context's memory starts where its
+//     does), which only raises it, to the size the grow gives.
 
     logic f_past = 1'b0;
     always_ff @(posedge clk) f_past <= 1'b1;
@@ -109,23 +117,45 @@
 
     // ---- P3 ------------------------------------------------------------------------
     // a context leaves the core only through U_SWITCH; while it stays, its descriptor
-    // and number are constant
+    // and number are constant, but for its memory's size, which a grow of its region
+    // raises (P8)
+    desc_t f_d_nm;                                // d without the size
+    always_comb begin f_d_nm = d; f_d_nm.mem_bytes = '0; end
     always_ff @(posedge clk) if (f_past && rst_n && $past(rst_n)) begin
         if ($past(loaded) && $past(us) != U_SWITCH) begin
             p3_stays:      assert (loaded);
             p3_cur:        assert (cur == $past(cur));
-            p3_descriptor: assert (d == $past(d));
+            p3_descriptor: assert (f_d_nm == $past(f_d_nm));
+            if (d.mem_bytes != $past(d.mem_bytes)) begin
+                p3_grow: assert ($past(h_grow) && $past(g_base) == d.mem_base &&
+                                 d.mem_bytes == $past(g_bytes) &&
+                                 d.mem_bytes > $past(d.mem_bytes));
+            end
         end
     end
 
     // ---- P4 + P5 -------------------------------------------------------------------
+    // a notify on context c's wait address would reach the host (P7: PARK)
+    logic [NCTX-1:0] f_kept;
+    always_comb for (int c = 0; c < NCTX; c++) begin
+        f_kept[c] = swait[c];
+        for (int i = 0; i < NKW; i++) if (kw_v[i] && kw_pa[i] == wt_pa[c]) f_kept[c] = 1;
+    end
     for (genvar c = 0; c < NCTX; c++) begin : g_ctx
         wire host_here = h_new && h_isctx && h_ctx_ok && hctx == CW'(c);
         always_ff @(posedge clk) if (f_past && rst_n && $past(rst_n)) begin
-            if (dbank[c] != $past(dbank[c])) begin
+            if (dbank[c] != $past(dbank[c]) || mb_base[c] != $past(mb_base[c])) begin
                 p4_desc_by_host: assert ($past(host_here && h_we) &&
                                          $past(st_b[c]) != S_RUNNING &&
                                          !($past(loaded) && $past(cur) == CW'(c)));
+            end
+            if (mb_bytes[c] != $past(mb_bytes[c])) begin
+                p8_mem: assert (($past(host_here && h_we) && $past(h_desc_wr) &&
+                                 $past(st_b[c]) != S_RUNNING &&
+                                 !($past(loaded) && $past(cur) == CW'(c))) ||
+                                ($past(h_grow) && $past(g_base) == mb_base[c] &&
+                                 mb_bytes[c] == $past(g_bytes) &&
+                                 mb_bytes[c] > $past(mb_bytes[c])));
             end
             if (abank[c] != $past(abank[c])) begin
                 p5_arch: assert ($past(host_here && h_we) ||
@@ -139,6 +169,17 @@
             end
             if (wt_pa[c] != $past(wt_pa[c]) || wt_tm[c] != $past(wt_tm[c])) begin
                 p5_wait: assert ($past(loaded) && $past(cur) == CW'(c));
+            end
+            // leaving WAITING: a notify or WAKE (RUNNING), PARK (HALTED) and only with
+            // the wait's address kept by the filter or the context's SWAIT bit set (a
+            // notify on it then reaches the host); nothing else
+            if ($past(st_b[c]) == S_WAITING && st_b[c] != S_WAITING) begin
+                p7_leave: assert (($past(n_wake) && $past(n_oi) == CW'(c) && st_b[c] == S_RUNNING) ||
+                                  ($past(h_wake) && $past(hctx) == CW'(c) && st_b[c] == S_RUNNING) ||
+                                  ($past(h_park) && $past(hctx) == CW'(c) && st_b[c] == S_HALTED));
+                if (st_b[c] == S_HALTED) begin
+                    p7_park_kept: assert ($past(f_kept[c]));
+                end
             end
             // entering WAITING: only from the core, at an address in the waiter's region
             if (st_b[c] == S_WAITING && $past(st_b[c]) != S_WAITING) begin
@@ -198,7 +239,7 @@
     always_ff @(posedge clk)
         if (h_new && h_isctx && h_ctx_ok && h_we && h_off == R_CMD && h_wdata[7:0] == CMD_FILL &&
             us != U_SWITCH && !h_ctx_busy && f_len == 0) begin
-            f_ctx <= hctx; f_desc <= sanitize(dbank[hctx]);
+            f_ctx <= hctx; f_desc <= sanitize(bank(hctx));
         end
     always_comb if (rst_n && f_past && f_len != 0) begin
         inv_f_ctx:      assert (32'(f_ctx) < NCTX);
@@ -214,6 +255,9 @@
 `ifdef COVER_R2
     always_ff @(posedge clk) if (rst_n) begin                     // the cover_r2 task
         c_wake:   cover (n_wake);                                    // a notify that wakes
+        c_park:   cover (h_park);                                    // a waiter parked
+        c_grow:   cover (h_grow && loaded && d.mem_base == g_base &&
+                         g_bytes > d.mem_bytes);                     // a grow reaches the core
     end
 `else
     always_ff @(posedge clk) if (rst_n) begin

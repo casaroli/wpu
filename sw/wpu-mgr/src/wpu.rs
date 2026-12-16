@@ -152,6 +152,9 @@ pub struct Wpu {
     port: Mutex<()>,
     /// SWAIT, one bit per context (threads, D-076): held while changing it
     pub swait: Mutex<u32>,
+    /// the notify filter (VERSION 10): (address, kept waits on it) per KW register;
+    /// 0 waits: free
+    kw: Mutex<Vec<(u32, u32)>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -186,7 +189,12 @@ impl Wpu {
         // running, then point the DDR window at our buffer (an earlier manager's buffer
         // may have gone back to the kernel) and drop the cache's lines of the old one.
         let nctx = g(g::NCTX);
-        t.write(REG | g::SWAIT, 0);
+        let nkw = g(g::NKW);
+        for i in 0..nkw {
+            t.write(REG | (g::KW + 4 * i), 0);
+        }
+        // every SWAIT bit while stopping: the core parks a waiter only then (VERSION 10)
+        t.write(REG | g::SWAIT, ((1u64 << nctx) - 1) as u32);
         for c in 0..nctx {
             let st = REG | CTX_REGS | c << 8;
             if !stop_ctx(&*t, c) {
@@ -195,6 +203,7 @@ impl Wpu {
             t.write(st | r::CAP_LO, 0);
             t.write(st | r::CAP_HI, 0);
         }
+        t.write(REG | g::SWAIT, 0);
         while g(g::FILL_BUSY) != 0 {}
         let (base, size) = t.ddr_window();
         let size = size.min(g(g::MEM_WIN) as u64) & !63;
@@ -224,7 +233,48 @@ impl Wpu {
             .map(|(i, &s)| Pool { size: s, align: match i { P_CODE => 4, P_MEM => PAGE as u32, _ => 1 }, used: vec![] })
             .collect();
         Ok(Wpu { nctx, caps, t, sh: Mutex::new(Shared { pools, code: HashMap::new() }), irq: Default::default(),
-                 port: Mutex::new(()), swait: Mutex::new(0) })
+                 port: Mutex::new(()), swait: Mutex::new(0), kw: Mutex::new(vec![(0, 0); nkw as usize]) })
+    }
+
+    /// A kept wait's address into the notify filter (VERSION 10), shared by every wait
+    /// kept on it. False: the filter is full (the caller falls back to SWAIT).
+    pub fn kw_add(&self, pa: u32) -> bool {
+        let mut k = self.kw.lock().unwrap();
+        if let Some(e) = k.iter_mut().find(|e| e.1 > 0 && e.0 == pa) {
+            e.1 += 1;
+            return true;
+        }
+        let Some(i) = k.iter().position(|e| e.1 == 0) else { return false };
+        k[i] = (pa, 1);
+        self.t.write(REG | (g::KW + 4 * i as u32), pa | 1);
+        true
+    }
+
+    /// One wait fewer kept on `pa`; the filter drops the address with the last.
+    pub fn kw_remove(&self, pa: u32) {
+        let mut k = self.kw.lock().unwrap();
+        if let Some(i) = k.iter().position(|e| e.1 > 0 && e.0 == pa) {
+            k[i].1 -= 1;
+            if k[i].1 == 0 {
+                self.t.write(REG | (g::KW + 4 * i as u32), 0);
+            }
+        }
+    }
+
+    /// Run `f` with context `ctx`'s SWAIT bit set: the core parks a wait only while a
+    /// notify on it reaches the host (VERSION 10), and a waiter whose program ends is
+    /// taken out with PARK.
+    pub fn with_swait<R>(&self, ctx: u32, f: impl FnOnce() -> R) -> R {
+        let s = self.swait.lock().unwrap();
+        let v = *s | 1 << ctx;
+        if v != *s {
+            self.t.write(REG | g::SWAIT, v);
+        }
+        let r = f();
+        if v != *s {
+            self.t.write(REG | g::SWAIT, *s);
+        }
+        r
     }
 
     pub fn g(&self, a: u32) -> u32 {
@@ -643,7 +693,7 @@ impl Program {
     }
 
     fn stop_and_ready(&self) {
-        stop_ctx(&*self.wpu.t, self.ctx);
+        self.wpu.with_swait(self.ctx, || stop_ctx(&*self.wpu.t, self.ctx));
     }
 
     /// WPU_MGR_TRACE: a thread's starts and stops with its context's registers.
@@ -949,10 +999,13 @@ impl Program {
             while !self.wpu.wait_stop(self.ctx, TICK) {
                 let st = self.reg(r::STATE);
                 if halting || host.cancelled() {
-                    // again every tick: a HALT (or a waiter's freeze) the core dropped
+                    // again every tick: a HALT (or a waiter's PARK) the core dropped
                     match st {
                         S_RUNNING => self.set(r::CMD, CMD_HALT),
-                        S_WAITING => self.set(r::STATE, S_HALTED),
+                        S_WAITING => {
+                            let (t, rb, gn) = (self.wpu.t.clone(), self.rbase, self.generation);
+                            self.wpu.with_swait(self.ctx, || t.write(rb | r::CMD, CMD_PARK | gn << 16));
+                        }
                         _ => {}
                     }
                     halting = true;
@@ -1009,7 +1062,8 @@ impl Program {
                     }
                     self.go(CMD_RESUME | self.generation << 16);
                 }
-                // halted by another thread's memory.grow (R2): on once it is done
+                // halted by someone else (not by this manager since VERSION 10: memory.grow
+                // and parking halt no other thread): on
                 S_HALTED if !self.group().ended() && !host.cancelled() => {
                     self.go(CMD_RESUME | self.generation << 16);
                 }
@@ -1072,30 +1126,22 @@ impl Program {
     }
 
     /// A wait without a timeout that lasts while the context is wanted, or while its
-    /// owner is stopped (R2, D-080): frozen (HALTED written to its STATE) and kept by
-    /// the group, which set SWAIT first so that a notify on its address stops to the
-    /// host; then parked. The core takes a STATE write in any state but RUNNING, so
-    /// the program's other contexts are halted first (`world` written: none starts
-    /// meanwhile): only a notify of theirs can wake the wait, and a woken one could
-    /// have stopped again (a host call, the end) by the time of the write. Ok(None):
-    /// it goes on (a notify woke it before the freeze, or after).
+    /// owner is stopped (R2, D-080): parked by PARK, its address in the notify filter
+    /// first (or SWAIT: `Group::park_wait`), kept by the group, then the context given
+    /// away. The core decides PARK against a notify in the same cycle. Ok(None): it goes
+    /// on (a notify woke it first, or it waits on an address the filter does not cover).
     fn park_waiter(&mut self, host: &mut dyn Host) -> Result<Option<Outcome>, String> {
         let g = self.group().clone();
-        let (t, rbase) = (self.wpu.t.clone(), self.rbase);
-        let frozen = {
-            let _w = g.world.write().unwrap();
-            g.park_wait(self.slot, &mut || {
-                if t.read(rbase | r::STATE) != S_WAITING {
-                    return None;
-                }
-                let pa = t.read(rbase | r::WAIT_PA);
-                t.write(rbase | r::STATE, S_HALTED);
-                // dropped while the core still has the context loaded
-                (t.read(rbase | r::STATE) == S_HALTED).then_some(pa)
-            })
-        };
-        self.tlog(format_args!("freeze {frozen}"));
-        if !frozen {
+        let (t, rbase, gn) = (self.wpu.t.clone(), self.rbase, self.generation);
+        let parked = g.park_wait(
+            self.slot,
+            &mut || (t.read(rbase | r::STATE) == S_WAITING).then(|| t.read(rbase | r::WAIT_PA)),
+            &mut || {
+                t.write(rbase | r::CMD, CMD_PARK | gn << 16);
+                (t.read(rbase | r::STATE) == S_HALTED).then(|| t.read(rbase | r::WAIT_PA))
+            });
+        self.tlog(format_args!("park {parked}"));
+        if !parked {
             return Ok(None);
         }
         self.park_out(host)?;
@@ -1114,12 +1160,12 @@ impl Program {
                 return false;
             }
             if !self.is_parked() && host.contended() {
-                let (t, rbase) = (self.wpu.t.clone(), self.rbase);
-                g.park_timed(slot, &mut || {
-                    t.write(rbase | r::STATE, S_HALTED);
-                    t.read(rbase | r::STATE); // frozen before a notify can look
+                let (t, rbase, gn) = (self.wpu.t.clone(), self.rbase, self.generation);
+                let parked = g.park_timed(slot, &mut || {
+                    t.write(rbase | r::CMD, CMD_PARK | gn << 16);
+                    t.read(rbase | r::STATE) == S_HALTED
                 });
-                if let Err(e) = self.park_out(host) {
+                if parked && let Err(e) = self.park_out(host) {
                     err = Some(e);
                     return false;
                 }
@@ -1289,8 +1335,8 @@ impl Program {
         let slots = self.region(P_STACK) + 8 * sp;
         if hc & 3 == HC_GROW {
             // memory.grow: the manager's policy is the program's page limit. With
-            // threads (R2) the others halt first (`world` written: none starts
-            // meanwhile) and all get the new size before any goes on
+            // threads (R2) one GROW gives every thread the new size (VERSION 10), under
+            // `world` written: no thread starts with the old size meanwhile
             let delta = self.wpu.t.read(slots);
             let g = self.group().clone();
             let _w = g.world.write().unwrap();
@@ -1305,7 +1351,7 @@ impl Program {
                     // the zero fill (through the cache) ends before anyone sees the
                     // new pages: a host call of another thread may write them next
                     while self.wpu.g(g::FILL_BUSY) != 0 {}
-                    g.grow(self.slot, new);
+                    g.grow(self.ctx, new);
                 }
                 pages
             } else {
@@ -1427,9 +1473,11 @@ impl Drop for Program {
     }
 }
 
-/// Stop context `ctx` and make it READY, whatever it does: HALT while it runs, then
-/// READY written (to a waiter too; a notify that wakes it first makes it RUNNING and
-/// the core drops the write, so try again). False if it does not stop within 1 s.
+/// Stop context `ctx` and make it READY, whatever it does: HALT while it runs; a
+/// waiter PARKed (only a notify, WAKE or PARK ends a wait, VERSION 10; the caller sets
+/// the context's SWAIT bit, so that the core takes the PARK), then READY written (a
+/// notify that wakes it first makes it RUNNING: again). False if it does not stop
+/// within 1 s.
 pub fn stop_ctx(t: &dyn Transport, ctx: u32) -> bool {
     let a = REG | CTX_REGS | ctx << 8;
     let end = Instant::now() + Duration::from_secs(1);
@@ -1437,6 +1485,10 @@ pub fn stop_ctx(t: &dyn Transport, ctx: u32) -> bool {
         match t.read(a | r::STATE) {
             S_READY => return true,
             S_RUNNING => t.write(a | r::CMD, CMD_HALT),
+            S_WAITING => {
+                let gn = t.read(a | r::GEN);
+                t.write(a | r::CMD, CMD_PARK | gn << 16);
+            }
             _ => t.write(a | r::STATE, S_READY),
         }
         if Instant::now() > end {

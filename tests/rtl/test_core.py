@@ -1054,6 +1054,187 @@ async def threads(dut):
     await run_jobs([body])
 
 
+V10 = """
+(module
+  (memory 1 2 shared)
+  (func (export "waiter") (result i32)
+    (local $r i32)
+    (local.set $r (memory.atomic.wait32 (i32.const 0) (i32.const 0) (i64.const -1)))
+    (drop (i32.atomic.rmw.add (i32.const 8) (i32.const 1)))
+    (local.get $r))
+  (func (export "notify") (param $a i32) (param $n i32) (result i32)
+    (memory.atomic.notify (local.get $a) (local.get $n)))
+  ;; n compare-exchanges that fail ([16] stays 0, 1 expected)
+  (func (export "cas_fail") (param $n i32) (result i32)
+    (local $i i32)
+    (block $d (loop $l
+      (br_if $d (i32.ge_u (local.get $i) (local.get $n)))
+      (drop (i32.atomic.rmw.cmpxchg (i32.const 16) (i32.const 1) (i32.const 2)))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br $l)))
+    (local.get $i))
+  ;; n compare-exchanges that succeed and change [20]
+  (func (export "cas_ok") (param $n i32) (result i32)
+    (local $i i32)
+    (block $d (loop $l
+      (br_if $d (i32.ge_u (local.get $i) (local.get $n)))
+      (drop (i32.atomic.rmw.cmpxchg (i32.const 20) (local.get $i)
+                                    (i32.add (local.get $i) (i32.const 1))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br $l)))
+    (i32.atomic.load (i32.const 20)))
+  ;; n read-modify-writes that leave [24] as it is
+  (func (export "or0") (param $n i32) (result i32)
+    (local $i i32)
+    (block $d (loop $l
+      (br_if $d (i32.ge_u (local.get $i) (local.get $n)))
+      (drop (i32.atomic.rmw.or (i32.const 24) (i32.const 0)))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br $l)))
+    (local.get $i))
+  (func (export "spin") (param $n i32) (result i32)
+    (local $i i32)
+    (block $d (loop $l
+      (br_if $d (i32.ge_u (local.get $i) (local.get $n)))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br $l)))
+    (local.get $i))
+  ;; runs until the memory has 2 pages, then uses the second
+  (func (export "wait_size") (result i32)
+    (block $d (loop $l
+      (br_if $d (i32.eq (memory.size) (i32.const 2)))
+      (br $l)))
+    (i32.store (i32.const 65536) (i32.const 7))
+    (i32.load (i32.const 65536)))
+)
+"""
+
+
+@cocotb.test()
+async def version10(dut):
+    """VERSION 10 (R2, r2.md section 9): PARK takes a waiter out of the core's waits, only
+    while a notify on its address reaches the host (the address in the filter, or its
+    SWAIT bit set), and a WAITING context ignores INVOKE, STATE writes and a PARK with
+    a stale GEN; the
+    notify filter sends a notify on a kept wait's address to the host, and no other;
+    a grow by region reaches every context on the program's memory, a running one
+    too, and no other region, and never shrinks one; an atomic that leaves memory
+    unchanged ends the slice (D-081), one that changes it does not."""
+    import wasmtime
+    from tests.common.simcore import run_jobs
+    from wpu.convert import convert
+    from wpu.device import (CMD_HALT, CMD_INVOKE, CMD_PARK, CMD_RESUME, CTRL_YIELD, G,
+                            HC_NOTIFY, PAGE, S_DONE, S_HALTED, S_HOSTCALL, S_READY,
+                            S_WAITING, Program, Wpu)
+    t, _ = await _setup(dut)
+    img = convert(wasmtime.wat2wasm(V10))
+
+    def until(f, what):
+        for _ in range(10000):
+            if f():
+                return
+        raise AssertionError(f"timed out waiting for {what}")
+
+    def body():
+        wpu = Wpu(t)
+        assert wpu.g("NKW") == 8
+        main = Program(wpu, img, ctx=0, max_pages=2)
+        w = Program(wpu, img, ctx=1, mem_of=main)
+        d = w.dev
+        # ---- PARK
+        w.start("waiter")
+        until(lambda: d.state == S_WAITING, "the wait")
+        gen = d.reg("GEN")
+        pa = d.reg("WAIT_PA")
+        assert pa == d.reg("MEM_BASE")
+        d.set("STATE", S_READY)                     # ignored while WAITING
+        d.set("CMD", CMD_INVOKE)                    # ignored, GEN unchanged
+        d.command(CMD_PARK)                         # no filter, no SWAIT: refused
+        assert d.state == S_WAITING and d.reg("GEN") == gen
+        wpu.gset("KW", (pa + 4) | 1)                # another address: refused
+        assert wpu.g("KW") == (pa + 4) | 1
+        d.command(CMD_PARK)
+        assert d.state == S_WAITING
+        wpu.gset("KW", pa | 1)
+        d.set("CMD", CMD_PARK | (gen + 1 & 0xFFFF) << 16)   # stale GEN: refused
+        assert d.state == S_WAITING
+        d.command(CMD_PARK)
+        assert d.state == S_HALTED and d.reg("WAIT_PA") == pa and d.reg("WAIT_INFO") & 1 == 0
+        d.command(CMD_PARK)                         # not WAITING: nothing
+        assert d.state == S_HALTED
+        # the filter: a notify on a kept address stops to the host (the core has no
+        # waiter there now) ...
+        md = main.dev
+
+        def host_notify(addr, result):
+            main.start("notify", addr, 1)
+            assert t.wait_stop(md.index, 1.0) and md.state == S_HOSTCALL
+            assert md.reg("HC_KIND") == HC_NOTIFY and md.reg("WAIT_PA") == pa + addr
+            assert md.reg("WAIT_INFO") >> 8 & 31 == 0
+            md.wr64(md.STACK, md.reg("SP"), result)
+            md.command(CMD_RESUME)
+            assert main.wait().values == (result,)
+        host_notify(0, 1)                           # the manager woke the parked one
+        # ... and on another it does not
+        wpu.gset("KW", (pa + 4) | 1)
+        assert main.invoke("notify", 0, 1) == [0]
+        host_notify(4, 0)
+        wpu.gset("KW", 0)
+        assert main.invoke("notify", 4, 1) == [0]
+        # the parked thread continues after its wait (result 0)
+        d.command(CMD_RESUME)
+        assert w.wait().values == (0,)
+        assert int.from_bytes(main.memory_read(8, 4), "little") == 1
+        # PARK with the waiter's SWAIT bit set (the manager's fallback, any address)
+        w.start("waiter")
+        until(lambda: d.state == S_WAITING, "the wait")
+        wpu.gset("SWAIT", 1 << d.index)
+        d.command(CMD_PARK)
+        assert d.state == S_HALTED
+        wpu.gset("SWAIT", 0)
+        d.command(CMD_RESUME)
+        assert w.wait().values == (0,)
+        # ---- grow by region: a running context sees it; another region does not
+        other = Program(wpu, img, ctx=2, max_pages=2)
+        w.start("wait_size")
+        until(lambda: d.retired > 50, "the size loop")
+        md.set("GROW", 2 * PAGE)
+        assert w.wait().values == (7,)
+        assert md.reg("MEM") == d.reg("MEM") == 2 * PAGE
+        assert other.dev.reg("MEM") == PAGE
+        md.set("GROW", PAGE)                        # never smaller
+        assert md.reg("MEM") == d.reg("MEM") == 2 * PAGE
+        other.close()
+        # ---- D-081: an atomic that leaves memory unchanged ends the slice
+        wpu.gset("QUANTUM", 64)
+        spinner = Program(wpu, img, ctx=3)
+        n = 100
+
+        def switches(fn):
+            spinner.start("spin", 1 << 30, fuel=1 << 20, ctrl=CTRL_YIELD)
+            s0 = wpu.g("SWITCHES")
+            r = main.invoke(fn, n)
+            s = wpu.g("SWITCHES") - s0
+            spinner.dev.set("CMD", CMD_HALT)
+            assert t.wait_stop(spinner.dev.index, 1.0)
+            return r, s
+        r, s_fail = switches("cas_fail")
+        assert r == [n] and s_fail >= 2 * n - 4, s_fail
+        r, s_or = switches("or0")
+        assert r == [n] and s_or >= 2 * n - 4, s_or
+        # (about 15 instructions an iteration: two switches per quantum of 64)
+        r, s_ok = switches("cas_ok")
+        assert r == [n] and s_ok < n, s_ok
+        spinner.close()
+        w.close()
+        main.close()
+        _fence_clear(wpu)
+        return s_fail, s_or, s_ok
+    s_fail, s_or, s_ok = (await run_jobs([body]))[0]
+    dut._log.info(f"version10: switches over {100} atomics beside a spinner (QUANTUM 64): "
+                  f"failed cmpxchg {s_fail}, rmw.or 0 {s_or}, cmpxchg that writes {s_ok}")
+
+
 @cocotb.test()
 async def perf(dut):
     """Cycles per instruction of the demo programs on one context (the board's
