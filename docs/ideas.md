@@ -5,6 +5,36 @@ not decisions ([decisions.md](decisions.md)) and not plans ([roadmap.md](roadmap
 nothing here commits the project to anything. Numbers marked as estimates were not
 measured. Newest first.
 
+## Which FPGA accelerator card (16 Dec 2026)
+
+**Question:** what is the best FPGA accelerator card for the WPU?
+
+What matters for us, in order:
+
+1. **Where the daemon runs.** Every host call goes to wpu-mgrd. On the Ultra96 it
+   runs on the A53s next to the fabric: a host call is 16 µs, 5.8 µs of it about 17
+   register reads at 270 ns. Across PCIe a register read is about 1 µs (estimate), so
+   a card whose only CPU is the server's pays that on every read; "host call in one
+   read" (roadmap) becomes necessary rather than nice.
+2. **Logic and on-chip RAM.** Cores are limited by LUTs and block RAM about equally
+   (the V80 entry below); UltraRAM takes the larger memories.
+3. **Memory bandwidth** is not a limit (50 cores need about 120 GB/s); latency to
+   DRAM matters more, through the caches.
+
+| Card | Device | Cores (est.) | CPU next to the fabric | Cost | Port effort |
+|---|---|---|---|---|---|
+| **Alveo V80** | Versal XCV80, 32 GB HBM2e, 4 x 200G | ~40–50 | 2 x A72 (Linux through AMR; AVED leaves them unused) | $9,495, a year of Vivado (Alveo tier) included; a server with a Gen5 x8 / Gen4 x16 slot and data-centre airflow (passive card) | large: Versal flow (CIPS, NoC, PDI) |
+| AWS EC2 F2 (f2.6xlarge) | Virtex UltraScale+ VU47P, 16 GB HBM | ~20–25 | none: the x86 host, across PCIe | about $2/h on demand, $0.70 spot; Vivado licence in AWS's image | medium: same family as ours, AWS's shell, no physical access |
+| Alveo U55C | VU47P, as F2 | ~20–25 | none | card plus server | medium |
+| Kria KR260 (next board, agreed) | K26 | a few | 4 x A53, as now | $349 | a day |
+
+**Conclusion at the time:** the V80 is the best card for the WPU: twice the logic of
+a VU47P, the most UltraRAM, and the only card here whose own Arm cores can run the
+daemon next to the fabric, as today. Its 200G ports also allow a WPU that serves
+the network without the server. F2 is the cheap way to try PCIe first (no hardware,
+no server, tools included), but it gives the worst host-call path. Neither before
+R4 (cores): the KR260 comes first.
+
 ## Cores and clock on an Alveo V80 (16 Dec 2026)
 
 **Question:** how many cores, and at what clock, would fit on an Alveo V80?
