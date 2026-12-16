@@ -75,8 +75,13 @@ First connected 2026-12-11.
     looked up in its binary with `llvm-objdump -d`.
 - **The USB 2.0 link to the onboard hub drops once a boot** ("usb usb1-port1: disabled
   by hub (EMI?), re-enabling..."), between 14 s and 7 h after boot, and stays down until
-  the next boot; the SuperSpeed side stays up. Nothing uses the host ports, so it is
-  harmless; the third hang came 92 s after one, but every boot since 13 Dec has one.
+  the next boot; the SuperSpeed side stays up. **After it, load stalls the A53s' DDR
+  accesses** (`r2.md` §4): every stall seen came after a drop, none before one. A
+  stall ends when another master reads DDR (a JTAG `mrd -force -arm-ap 0` of any DDR
+  address). Workaround under test: switch the USB host controller off at boot, before
+  any drop (`echo ff9e0000.usb1 > /sys/bus/platform/drivers/dwc3-xilinx/unbind`).
+  Nothing uses the host ports, and the gadget (`fe200000.usb`, under `ff9d0000.usb0`)
+  is untouched.
 
 ### USB gadget troubleshooting (2026-12-11), resolved
 - Host: the Genesys hub (USB 2 side `1-1`, USB 3 side `4-1`) shows only the JTAG
