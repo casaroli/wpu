@@ -5,6 +5,32 @@ not decisions ([decisions.md](decisions.md)) and not plans ([roadmap.md](roadmap
 nothing here commits the project to anything. Numbers marked as estimates were not
 measured. Newest first.
 
+## Cores and clock on an Alveo V80 (16 Dec 2026)
+
+**Question:** how many cores, and at what clock, would fit on an Alveo V80?
+
+Arithmetic from our build, not a build: the V80's XCV80 has 2,574,208 LUTs,
+3,741 BRAM36, 1,925 UltraRAM blocks, 10,848 DSPs and 32 GB of HBM2e (about
+820 GB/s); its speed grade is -2 by a third-party listing. One core with eight
+contexts (BUILD 073cdcba on the ZU3EG) takes 29,908 LUTs, 13,073 flip-flops,
+77.5 BRAM36 and 19 DSPs; the AXI interconnect around it about 2,400 LUTs more.
+
+| Limit | Per core | Cores |
+|---|---|---|
+| LUTs, at the ~70 % that still closes timing, +10–15 % for Versal (no F7/F8 muxes) | ~34 k | ~50 |
+| BRAM36, at 85–100 % | 77.5 | 41–48 |
+| BRAM moved to UltraRAM where it fits (the per-context regions, the caches) | | LUTs only: ~50–60 |
+| DSPs | 19 | 570 |
+| HBM: 50 cores x 16 B x 150 MHz = 120 GB/s of 820 | | not a limit |
+
+So about 40–50 cores today, 320–400 hardware contexts, with BRAM and LUTs about
+equal limits. The clock is the earlier estimate (above): ~140–180 MHz for
+today's design (on the ZU3EG it closes 100 MHz with 0.28 ns spare), ~350–450 MHz
+after R5's deeper pipeline; a device 60–70 % full usually loses 10–20 % of that.
+Unknowns: the PL the V80's base shell keeps for itself, R4's interconnect to the
+HBM through the NoC and threads across cores, and the device licence (the part is
+not in our Vivado install).
+
 ## The WPU's writes as whole lines (16 Dec 2026)
 
 **Question:** should the WPU write DDR a 64-byte line at a time instead of one
