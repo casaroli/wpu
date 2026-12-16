@@ -46,13 +46,22 @@ First connected 2026-12-11.
   reboot; the kernel is not randomized). The journal is persistent (`journalctl -b -1`),
   but its last ~30 s before a hang may be missing. Every hang so far (15 and 16 Dec
   2026, `r2.md` §4) was a DDR stall in the PS: writes from the CCI stuck at DDR
-  controller ports 1 and 2, ended by any read that reaches the controller. So look
+  controller ports 1 and 2, ended by any read that reaches the controller. Their cause
+  is the PS's DDR QoS controller: its write throttle, which the Ultra96-v2 preset (and
+  PYNQ's boot image) switches on, holds the CCI's writes once the write queue is
+  nearly full and lets go only on a read (QOS_CTRL at 0xFD090004 is 0x003fffff after
+  every boot; 0 switches it off, D-084). If the board stops anyway, look
   through the debug port first and wait before touching memory:
   `tools/board/stall_probe.py` does that, reads the DDR controller's port state and
   the WPU's, then touches one thing at a time (`--stages`), pinging after each, and
   reads the kernel log out of DDR. Soaks run under `tools/board/soak_watch.sh`, which
   starts the probe as soon as the board stops answering; `tools/board/stall/` has the
-  stall meter and the load cases. More evidence before the reset, all reads:
+  stall meter and the load cases. A probe stage that writes DDR gets stuck itself and
+  leaves the DAP's AXI port in error ("AXI AP transaction error" in `targets`); the PSU
+  target is then gone, and the reset goes through the DAP:
+  `targets -set -filter {name =~ "DAP*"}; rst -por`. devmem2's `w` is a 64-bit access
+  on this aarch64 build and faults at any address that is 4 mod 8; use
+  `tools/board/stall/pm.c` for PS registers. More evidence before the reset, all reads:
   - `rrd pc` on a core that will not halt gives a sampled PC. Take it before halting
     any other core: halting one makes the others wait for it (the second hang's later
     samples were `smp_call_function_single`, waiting for the halted #0).
@@ -78,11 +87,12 @@ First connected 2026-12-11.
 - **The USB 2.0 link to the onboard hub drops once a boot** ("usb usb1-port1: disabled
   by hub (EMI?), re-enabling..."), between 14 s and 7 h after boot, and stays down until
   the next boot; the SuperSpeed side stays up. It matters because the USB host's poll
-  of that hub (every 256 ms) is what ends the PS's DDR stalls (`r2.md` §4): after the
-  drop a stall freezes the board until another master reads DDR (a JTAG
-  `mrd -force -arm-ap 0` of any DDR address, or of the WPU's memory window at
-  0xA8000000 + n). Do not unbind the USB host controller (`ff9e0000.usb1`): that
-  removes the poll too, and every soak then froze within minutes.
+  of that hub (every 256 ms) is what ended the PS's DDR stalls while the QoS throttle
+  was on (`r2.md` §4): after the drop a stall froze the board until another master
+  read DDR (a JTAG `mrd -force -arm-ap 0` of any DDR address, or of the WPU's memory
+  window at 0xA8000000 + n). With the throttle on, do not unbind the USB host
+  controller (`ff9e0000.usb1`): that removes the poll too, and every soak then froze
+  within minutes. With it off (QOS_CTRL 0), a 30-minute soak ran clean without it.
 
 ### USB gadget troubleshooting (2026-12-11), resolved
 - Host: the Genesys hub (USB 2 side `1-1`, USB 3 side `4-1`) shows only the JTAG

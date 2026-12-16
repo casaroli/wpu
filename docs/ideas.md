@@ -5,6 +5,27 @@ not decisions ([decisions.md](decisions.md)) and not plans ([roadmap.md](roadmap
 nothing here commits the project to anything. Numbers marked as estimates were not
 measured. Newest first.
 
+## The WPU's writes as whole lines (16 Dec 2026)
+
+**Question:** should the WPU write DDR a 64-byte line at a time instead of one
+16-byte beat per store?
+
+Today every store leaves the WPU as one AXI write of one 16-byte beat with byte
+strobes (AWLEN 0), so each is a command in the DDR controller's 64-entry write queue,
+and on the LPDDR4 a partial write is a masked write. Under `lockbench light 8` the
+WPU kept that queue 48 or more deep 3.1 % of the time, 60 times as often as the same
+benchmark in WAMR (`tools/board/stall/camwatch.c`, `r2.md` §4). With the board
+preset's QoS throttle that is what stalled the PS (D-084 switches the throttle off);
+without it, a full queue still makes every other master's writes wait.
+
+Merging stores to the same line before they leave (a small write-combining buffer in
+the shell, drained on a fence, an atomic, a host call, a change of line or a few
+cycles' timeout), or a write-back cache, would cut the commands by up to four per line
+and let the controller write whole bursts. Against it: the flush rules must keep the
+memory model (atomics, notify, the host's view through the window), and it is more
+logic in the shell. Not measured: how many stores share a line in real programs, and
+what it would gain in run time.
+
 ## A microkernel in hardware (15 Dec 2026)
 
 **Question:** what if the microkernel itself were in hardware?
