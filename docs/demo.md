@@ -133,14 +133,15 @@ build.
 
 | Runner | Wall | CPU of the process | Board CPU busy (4 cores) |
 |---|---|---|---|
-| WAMR, pthreads 4 x 200,000 | 0.65 s | 2.14 s | 87 % |
-| **WPU**, pthreads 4 x 200,000 | **0.53 s** | **0.03 s** | **6 %** |
-| WAMR, Rust 8 x 100,000 | 0.58 s | 1.00 s | 45 % |
-| **WPU**, Rust 8 x 100,000 | 1.53 s | **0.03 s** | **6 %** |
+| WAMR, pthreads 4 x 200,000 | 0.64 s | 2.14 s | 87 % |
+| **WPU**, pthreads 4 x 200,000 | **0.47 s** | **0.03 s** | **5 %** |
+| WAMR, Rust 8 x 100,000 | 0.57 s | 0.97 s | 44 % |
+| **WPU**, Rust 8 x 100,000 | 1.18 s | **0.04 s** | **7 %** |
 
-Measured 17 Dec 2026 on VERSION 10 (QUANTUM 256): the median of 6 runs on a quiet
-board. The 6-hour soak agrees (means of 1,483 runs: 532 ms and 1,533 ms on the WPU).
-On VERSION 9 the WPU took 1.13 s and 1.27 s.
+Measured 17 Dec 2026 on VERSION 10 with QUANTUM 1,024 (the managers' default since
+that day) and D-087: the median of 6 runs on a quiet board. At QUANTUM 256 the WPU
+took 0.53 s and 1.53 s (the 6-hour soak's means of 1,483 runs: 532 ms and 1,533 ms);
+on VERSION 9, 1.13 s and 1.27 s.
 
 *Say:*
 - **Each thread is a hardware context.** The WPU switches between them itself;
@@ -148,14 +149,15 @@ On VERSION 9 the WPU took 1.13 s and 1.27 s.
   only start the threads and print.
 - **WAMR uses all four ARM cores** for the C program (2.1 s of CPU in 0.65 s): each
   thread is an OS thread, and the contended lock costs it system calls. The WPU
-  runs the same program faster, in 0.53 s on one core at 100 MHz, using 27 ms of
+  runs the same program faster, in 0.47 s on one core at 100 MHz, using 27 ms of
   ARM time: a thread that finds the lock taken gives the core to the next context
   at once.
-- **The Rust program got slower on VERSION 10** (1.27 s on VERSION 9). Its `std`
-  Mutex spins on plain loads (about 100) before it waits, and the hardware ends a
-  waiter's slice early only at a failed compare-exchange, so more Rust threads stay
-  runnable while the lock's holder is off the core ([r2.md](r2.md) §9). A longer
-  QUANTUM wins it back (§10).
+- **The Rust program is the WPU's slower case** (1.18 s, against WAMR's 0.57 s on
+  four cores). Its `std` Mutex spins on plain loads (about 100) before it waits,
+  and the hardware ends a waiter's slice early only at a failed compare-exchange,
+  so spinning threads take turns on the core while the lock's holder waits for its
+  own ([r2.md](r2.md) §9). QUANTUM 1,024 took it from 1.53 s to 1.18 s, a little
+  faster than VERSION 9 (1.27 s; §10).
 - **The Rust program asks for 32 MiB** (`wpu-run --pages 512`): each thread's stack
   comes from the program's memory, and std gives each 2 MiB.
 
