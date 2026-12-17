@@ -17,7 +17,10 @@ scp -q "$ROOT/tools/board/soak.sh" "$BOARD:wpu/demo/soak.sh" || { ev "cannot cop
 ssh "$BOARD" 'sudo dmesg -n 8' || true
 stty -F /dev/ttyUSB1 115200 raw -echo 2>/dev/null
 cat /dev/ttyUSB1 > console.log 2>&1 & P1=$!
-ssh -o ServerAliveInterval=5 -o ServerAliveCountMax=4 "$BOARD" 'sudo dmesg -w' > dmesg.log 2>&1 & P2=$!
+# dmesg -w writes only when the kernel logs, so it would outlive its ssh session: its
+# pid (sudo's, which passes a signal on) is kept on the board to stop it at the end
+DPID=/tmp/wpu-soak-dmesg.pid
+ssh -o ServerAliveInterval=5 -o ServerAliveCountMax=4 "$BOARD" "echo \$\$ > $DPID; exec sudo dmesg -w" > dmesg.log 2>&1 & P2=$!
 ssh -o ServerAliveInterval=5 -o ServerAliveCountMax=4 "$BOARD" 'bash -s' < "$ROOT/tools/board/sensors.sh" > sensors.log 2>&1 & P3=$!
 timeout "$(awk -v h="$HOURS" 'BEGIN { printf "%d", h * 3600 }')" ssh -o ServerAliveInterval=5 -o ServerAliveCountMax=4 "$BOARD" 'bash wpu/demo/soak.sh' > soak.log 2>&1 & P4=$!
 ev "soak started for $HOURS h (loggers $P1 $P2 $P3, soak $P4)"
@@ -34,4 +37,5 @@ while kill -0 $P4 2>/dev/null; do
 done
 kill -0 $P4 2>/dev/null || ev "soak ended: $(tail -1 soak.log)"
 kill $P1 $P2 $P3 $P4 2>/dev/null
+ssh -o ConnectTimeout=5 "$BOARD" "p=\$(cat $DPID 2>/dev/null) && sudo kill \$p 2>/dev/null; rm -f $DPID" || true
 ev "EXIT"
