@@ -26,7 +26,8 @@ sudo ./wpu-mgr run [--env K=V] [--stdin F|-] [--pages N] [--fuel N] [--stats] pr
 | `src/broker.rs`, `src/mbox.rs` | the broker's side of a tenant's worker; the shared mailbox |
 | `src/worker.rs` | the worker process: WASI for one tenant, its sandbox, its view of memory |
 | `src/main.rs` | `info`, `run`, `demo` (the R1 demo), `bench`, `daemon`, `exec`; `--inproc` keeps WASI in the manager |
-| `src/daemon.rs` | wpu-mgrd (D-069): the socket, the context queue, the protocol |
+| `src/daemon.rs` | wpu-mgrd (D-069): the socket, the protocol, a program's threads |
+| `src/sched.rs` | which programs' threads hold the contexts: the queue, turns and handoffs (D-087) |
 | `src/client.rs` | wpu-run (D-069): conversion cache, the request, the sandbox, serving WASI |
 | `src/irq.rs` | the stop interrupt (UIO): spin, then sleep |
 
@@ -238,11 +239,12 @@ with the paths the board no longer takes (memory through the mailbox).
   allocation moves out again (after hours up it said half). A program whose buffer
   still does not fit waits, without a context, while another program holds one
   (logged `waiting for memory`). A program gives its
-  context to a waiting one after a slice (100 ms), while its client is stopped, or
-  when a host call has blocked 10 ms (stdin): it is **parked** (registers and the
-  used stack, call stack, globals and table saved in the daemon; code and memory stay
-  in DDR) and later swapped into whichever context is free. The queue is FIFO; a
-  parked program never waits behind new ones that the live limit holds back. The
+  contexts to waiting ones when its turn (100 ms) is over, all of them at once
+  (D-087, `src/sched.rs`), while its client is stopped, or when a host call has
+  blocked 10 ms (stdin): it is **parked** (registers and the used stack, call stack,
+  globals and table saved in the daemon; code and memory stay in DDR) and later
+  swapped into whichever context is free. Programs wait in order; a parked program
+  never waits behind new ones that the live limit holds back. The
   daemon logs each program's swap count when it ends. On the board (BUILD
   0x0115fcca) primes 1,000,000 takes 1.59 s alone, and 1.71 s per program for 8,
   16 or 24 at once on 8 contexts: beyond the contexts swapping adds nothing visible
@@ -252,10 +254,12 @@ with the paths the board no longer takes (memory through the mailbox).
   logs any difference (the simulation test does).
 - **Threads (R2, D-077, D-080):** a program that imports `wasi.thread-spawn` runs
   each thread in a context of its own, from an OS thread of the daemon, up to 32
-  threads (`wpu-run --threads N`). Threads queue for contexts and swap like
-  programs. A thread waiting without a timeout is parked when another needs its
-  context (HALTED written to its STATE while the program's other contexts are
-  halted, so nothing wakes it in between), and a notify finds it through the host
-  (SWAIT). wpu-run serves each thread's calls from a thread of its own (a mailbox
+  threads (`wpu-run --threads N`). A program asks for a context for each thread
+  that waits for one and, while any does, for each of its active threads without
+  one, so it comes back from a turn whole; its threads share them (D-087). A thread
+  that wants a context while its program holds others takes one from a thread
+  WAITING in its context, which is parked by PARK (VERSION 10) at once; an idle
+  waiter is parked for anyone after a tick (D-086). A notify finds a parked wait
+  through the host (the notify filter, D-085). wpu-run serves each thread's calls from a thread of its own (a mailbox
   slot each), so a blocked read does not stop another thread's output. Details:
   `r2.md` §7.

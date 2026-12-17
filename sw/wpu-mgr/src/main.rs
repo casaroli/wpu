@@ -30,6 +30,7 @@ mod image;
 mod irq;
 mod mbox;
 mod regs;
+mod sched;
 mod sha256;
 mod threads;
 mod transport;

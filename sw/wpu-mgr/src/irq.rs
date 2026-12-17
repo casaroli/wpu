@@ -9,6 +9,7 @@
 //! A context's bit is enabled only while its waiter sleeps, so the spin path costs no
 //! interrupts.
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -94,19 +95,29 @@ impl Irq {
 
     /// Wait until context `ctx` is not live (RUNNING, or WAITING without a timeout:
     /// o_run): spin, then sleep on the interrupt.
-    /// False after `timeout`.
-    pub fn wait_stop(&self, ctx: u32, timeout: Duration) -> bool {
+    /// False after `timeout`, or as soon as `ctx`'s bit in `pokes` is set (`wake`).
+    pub fn wait_stop(&self, ctx: u32, timeout: Duration, pokes: &AtomicU32) -> bool {
         let t0 = Instant::now();
         let spin_end = t0 + self.spin.min(timeout);
         while self.running(ctx) {
+            if pokes.load(Ordering::SeqCst) >> ctx & 1 != 0 {
+                return false;
+            }
             if Instant::now() >= spin_end {
-                return self.sleep(ctx, t0 + timeout);
+                return self.sleep(ctx, t0 + timeout, pokes);
             }
         }
         true
     }
 
-    fn sleep(&self, ctx: u32, end: Instant) -> bool {
+    /// Wake the sleepers (`wait_stop`) to look at their pokes: the poker set its bit
+    /// first, and a sleeper checks it under the lock taken here.
+    pub fn wake(&self) {
+        let _g = self.st.lock().unwrap();
+        self.cv.notify_all();
+    }
+
+    fn sleep(&self, ctx: u32, end: Instant, pokes: &AtomicU32) -> bool {
         let bit = 1u32 << ctx;
         let mut st = self.st.lock().unwrap();
         st.en |= bit;
@@ -118,6 +129,9 @@ impl Irq {
             // this check wakes the wait below
             if !self.running(ctx) {
                 break true;
+            }
+            if pokes.load(Ordering::SeqCst) & bit != 0 {
+                break false;
             }
             let now = Instant::now();
             if now >= end {

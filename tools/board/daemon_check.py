@@ -31,6 +31,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import shlex
 import subprocess
 import sys
@@ -290,6 +291,7 @@ def main() -> int:
         if out.read_bytes() != ref and not ref.startswith(out.read_bytes()):
             bad.append(f"{out.stem}: output differs from primes {STOP_N} alone")
 
+    rings = []
     for k in range(RINGS):
         n += 1
         out = (res / f"ring{k}.txt").read_text(errors="replace")
@@ -297,8 +299,11 @@ def main() -> int:
         secs = float(err.split("lockbench: ", 1)[1].split()[0]) if "lockbench: " in err else None
         if "correct" not in out or secs is None:
             bad.append(f"ring{k}: {out.strip()[-120:]} {err.strip()[-200:]}")
-        elif secs > RING_MAX_S:
-            bad.append(f"ring{k}: {secs:.1f} s, more than {RING_MAX_S} s (threads parked while they ring? D-086)")
+            continue
+        rings.append(secs)
+        if secs > RING_MAX_S:
+            bad.append(f"ring{k}: {secs:.1f} s, more than {RING_MAX_S} s (a ring that holds fewer contexts "
+                       "than threads? D-086, D-087)")
 
     def has(pid: str, what: str) -> bool:
         return any(f"pid {pid} " in ln and what in ln for ln in log)
@@ -308,7 +313,10 @@ def main() -> int:
         bad.append(f"the stopped program (pid {stopped}) did not end normally after SIGCONT")
     if not has(killed, "ended: kind 3"):
         bad.append(f"the program killed while stopped (pid {killed}) was not halted")
-    swaps = sum(int(ln.rsplit(", ", 1)[1].split()[0]) for ln in log if "ended:" in ln and ln.endswith(" swaps"))
+    swaps = sum(int(m.group(1)) for ln in log if "ended:" in ln for m in [re.search(r"(\d+) swaps", ln)] if m)
+    # turns the daemon ended (D-087): programs that gave every context back at once
+    turns = sum(int(m.group(1)) for ln in log if "ended:" in ln for m in [re.search(r"(\d+) turns ended", ln)]
+                if m)
     if swaps == 0:
         bad.append("no swaps: more programs than contexts should have been swapped")
     # threads: more threads than contexts, so waits were kept (parked or timed)
@@ -326,8 +334,9 @@ def main() -> int:
     if (res / "active.txt").read_text().strip() != "active":
         bad.append("wpu-mgrd is not active at the end")
 
-    print(f"{n} runs checked; {swaps} swaps; {kept} waits kept; {port} threaded host calls through the port; "
-          f"{(res / 'time.txt').read_text().strip()}")
+    print(f"{n} runs checked; {swaps} swaps; {turns} turns ended; {kept} waits kept; {port} threaded host calls "
+          f"through the port; {(res / 'time.txt').read_text().strip()}; rings "
+          + " ".join(f"{x:.2f}" for x in rings) + " s")
     for b in bad:
         print("FAIL", b)
     print("BOARD DAEMON CHECK " + ("FAIL" if bad else "PASS"))

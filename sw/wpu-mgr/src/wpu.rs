@@ -80,12 +80,17 @@ struct Shared {
     code: HashMap<Arc<[u8]>, (u32, u32)>,
 }
 
-/// Context swapping (D-072): a program gives its context to a waiting one after it
-/// has had it for SLICE, or when it has waited in a host call for BLOCKED.
+/// Context swapping (D-072, D-087): a program gives its contexts to waiting ones when
+/// its turn of SLICE is over; a thread gives its context to another of its program
+/// after it has had it for SLICE, or when it has waited in a host call for BLOCKED.
 pub const SLICE: Duration = Duration::from_millis(100);
 pub const BLOCKED: Duration = Duration::from_millis(10);
-/// How often a running context's owner is checked (cancel, pause, a slice used up).
-const TICK: Duration = Duration::from_millis(100);
+/// How often a running context's owner is checked (cancel, pause, a slice used up),
+/// unless it is poked (`Wpu::poke`); also how long a wait lasts before it is idle.
+pub const TICK: Duration = Duration::from_millis(100);
+/// How often a context asked to stop (HALT) is checked: a HALT that loses to a wait
+/// leaves it WAITING, which is not a stop.
+const HALT_WAIT: Duration = Duration::from_millis(1);
 /// A wait's timeout at most (a year): the deadline must fit an Instant.
 const MAX_WAIT_NS: i64 = 365 * 86_400 * 1_000_000_000;
 /// In the error of a program whose memory buffer (D-070) the kernel could not give
@@ -155,6 +160,9 @@ pub struct Wpu {
     /// the notify filter (VERSION 10): (address, kept waits on it) per KW register;
     /// 0 waits: free
     kw: Mutex<Vec<(u32, u32)>>,
+    /// contexts whose driving thread is asked to look again now (D-087: its program's
+    /// turn is over, or another of its threads wants a context): `wait_stop` returns
+    pokes: std::sync::atomic::AtomicU32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -165,6 +173,16 @@ pub enum Outcome {
     Exit(u32),
     Halted,
     Preempted,
+}
+
+/// How a waiting thread's park went (`park_waiter`).
+enum Waited {
+    /// a notify woke it before the PARK: it runs on in its context
+    NotParked,
+    /// parked, woken, and running again (in another context, maybe)
+    On,
+    /// the program ended meanwhile
+    Ended(Outcome),
 }
 
 /// A host function: arguments, the context's memory; results, or a stop.
@@ -233,7 +251,8 @@ impl Wpu {
             .map(|(i, &s)| Pool { size: s, align: match i { P_CODE => 4, P_MEM => PAGE as u32, _ => 1 }, used: vec![] })
             .collect();
         Ok(Wpu { nctx, caps, t, sh: Mutex::new(Shared { pools, code: HashMap::new() }), irq: Default::default(),
-                 port: Mutex::new(()), swait: Mutex::new(0), kw: Mutex::new(vec![(0, 0); nkw as usize]) })
+                 port: Mutex::new(()), swait: Mutex::new(0), kw: Mutex::new(vec![(0, 0); nkw as usize]),
+                 pokes: Default::default() })
     }
 
     /// A kept wait's address into the notify filter (VERSION 10), shared by every wait
@@ -286,13 +305,33 @@ impl Wpu {
         self.t.read(REG | a)
     }
 
-    /// Wait until context `ctx` is not RUNNING (on the interrupt, if taken); false
-    /// after `timeout`.
+    /// Wait until context `ctx` is not live (`transport::live`; on the interrupt, if
+    /// taken); false after `timeout`, or at once while it is poked (`poke`) and live.
     pub fn wait_stop(&self, ctx: u32, timeout: Duration) -> bool {
         match self.irq.get() {
-            Some(i) => i.wait_stop(ctx, timeout),
-            None => self.t.wait_stop(ctx, timeout),
+            Some(i) => i.wait_stop(ctx, timeout, &self.pokes),
+            None => {
+                if self.pokes.load(std::sync::atomic::Ordering::SeqCst) >> ctx & 1 != 0 {
+                    return !crate::transport::live(&*self.t, ctx);
+                }
+                self.t.wait_stop(ctx, timeout)
+            }
         }
+    }
+
+    /// Wake the thread that waits for context `ctx` to stop (`wait_stop`); it looks
+    /// again, and the poke stays until it does (`unpoke`). Without the interrupt, the
+    /// thread sees it when its wait ends.
+    pub fn poke(&self, ctx: u32) {
+        self.pokes.fetch_or(1 << ctx, std::sync::atomic::Ordering::SeqCst);
+        if let Some(i) = self.irq.get() {
+            i.wake();
+        }
+    }
+
+    /// The thread driving `ctx` looks: the poke is seen.
+    pub fn unpoke(&self, ctx: u32) {
+        self.pokes.fetch_and(!(1 << ctx), std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -381,17 +420,39 @@ pub trait Host {
     fn paused(&mut self) -> bool {
         false
     }
-    /// Another program waits for a context (D-072): this one gives its context up
-    /// after a slice, while its owner is stopped, or while a host call blocks.
+    /// Another program, or another thread of this one, waits for a context, and none
+    /// is free (D-072, D-087): a thread gives its context up while its owner is
+    /// stopped, while it waits idle, or while a host call blocks.
     fn contended(&mut self) -> bool {
         false
     }
-    /// The program was parked: its context is free for others.
-    fn give_back(&mut self, _ctx: u32) {}
+    /// The thread was parked: its context is free for others. `idle`: the thread will
+    /// not want one for a while (it waits idle, or in a host call), so its program's
+    /// next turn asks for none for it.
+    fn give_back(&mut self, _ctx: u32, _idle: bool) {}
     /// Wait for a context to continue in; None: the program's owner is gone.
     fn take(&mut self) -> Option<u32> {
         None
     }
+    /// The program's turn is over (D-087): each of its threads gives its context
+    /// back now.
+    fn releasing(&mut self) -> bool {
+        false
+    }
+    /// Another thread of the program waits for a context (D-087): this one, WAITING in
+    /// its own, claims to hand it over. False: none asked, or another claimed.
+    fn claim(&mut self) -> bool {
+        false
+    }
+    /// A claim this thread could not keep (a notify woke it before it parked).
+    fn unclaim(&mut self) {}
+    /// Another thread of the program waits for a context, and none was handed over: a
+    /// thread that has run for a slice gives its own up.
+    fn siblings_wait(&mut self) -> bool {
+        false
+    }
+    /// The thread, parked in a wait, has waited for a tick: it is idle now.
+    fn went_idle(&mut self) {}
     /// wasi.thread-spawn (R2): start a thread that runs `wasi_thread_start(tid, arg)`
     /// on the program's memory (`seed`); its id (> 0), or -1 if it cannot start.
     fn spawn(&mut self, _seed: Seed, _arg: u32) -> i32 {
@@ -894,10 +955,10 @@ impl Program {
                   if bad.is_empty() { "ok".to_string() } else { bad.join("; ") });
     }
 
-    /// Park and give the context to the host's queue.
-    fn park_out(&mut self, host: &mut dyn Host) -> Result<(), String> {
+    /// Park and give the context back to the host (`idle`: `Host::give_back`).
+    fn park_out(&mut self, host: &mut dyn Host, idle: bool) -> Result<(), String> {
         let c = self.park()?;
-        host.give_back(c);
+        host.give_back(c, idle);
         Ok(())
     }
 
@@ -905,7 +966,7 @@ impl Program {
     fn park_in(&mut self, host: &mut dyn Host) -> Result<bool, String> {
         let Some(c) = host.take() else { return Ok(false) };
         if let Err(e) = self.unpark(c) {
-            host.give_back(c);
+            host.give_back(c, false);
             return Err(e);
         }
         Ok(true)
@@ -997,17 +1058,30 @@ impl Program {
             // dropped by the core when it stops; the pause is retried after it.
             // `yielding`: halted to give the context to a waiting program (D-072).
             // A HALT that loses to a wait without a timeout (R2) is dropped too: the
-            // context stays live, WAITING. A wait found at a tick while the context is
-            // wanted (or the owner is stopped) is parked (`park_waiter`): waiting
-            // threads go before running ones, which get their slice (D-077). Waiting
-            // means idle (D-086): the same wait for a whole tick, nothing retired
-            // since (`still`). A thread that waits microseconds at a time (a ping-pong
-            // ring, a lock handed back and forth) is running, and is parked only when
-            // its slice is over: parking it would stop its partners until it got a
-            // context back, at a tick.
+            // context stays live, WAITING. A waiting context is parked
+            // (`park_waiter`) when its owner is stopped, when its program's turn is
+            // over (D-087: every thread of the program gives its context back at
+            // once, poked), when another thread of its program waits for a context
+            // (D-087: a handoff, which it claims), or when it is idle and the context
+            // is wanted (D-086: the same wait for a whole tick, nothing retired since,
+            // `still`). A thread that waits microseconds at a time (a ping-pong ring,
+            // a lock handed back and forth) is running: parked alone, it would stop
+            // its partners until it got a context back. A running context gives its
+            // context up when its program's turn is over, or after a slice of its own
+            // while another thread of its program waits for one. A poke wakes the
+            // wait below at once.
             let (mut halting, mut pausing, mut yielding) = (false, false, false);
             let mut still: Option<(u64, Instant)> = None;
-            while !self.wpu.wait_stop(self.ctx, TICK) {
+            // a release (or its poke) seen while the context was stopped: look again
+            // soon (a HALT that lost to a host call was dropped)
+            let mut quick = host.releasing();
+            loop {
+                let wait = if pausing || yielding || quick { HALT_WAIT } else { TICK };
+                quick = false;
+                if self.wpu.wait_stop(self.ctx, wait) {
+                    break;
+                }
+                self.wpu.unpoke(self.ctx);
                 let st = self.reg(r::STATE);
                 if halting || host.cancelled() {
                     // again every tick: a HALT (or a waiter's PARK) the core dropped
@@ -1032,9 +1106,29 @@ impl Program {
                             false
                         }
                     };
-                    if (host.paused() || host.contended() && (idle || self.since.elapsed() >= SLICE))
-                        && let Some(o) = self.park_waiter(host)? {
-                        return Ok(o);
+                    let (mut claimed, mut gives) = (false, None);
+                    if host.paused() {
+                        gives = Some(true);
+                    } else if host.releasing() {
+                        gives = Some(idle);
+                    } else if idle && host.contended() {
+                        gives = Some(true);
+                    } else if host.claim() {
+                        (claimed, gives) = (true, Some(false));
+                    }
+                    if let Some(idle) = gives {
+                        match self.park_waiter(host, idle)? {
+                            Waited::Ended(o) => return Ok(o),
+                            Waited::On => {}
+                            // a notify woke it first: it runs (look again soon: its
+                            // turn may be over)
+                            Waited::NotParked => {
+                                if claimed {
+                                    host.unclaim();
+                                }
+                                quick = true;
+                            }
+                        }
                     }
                     continue;
                 }
@@ -1042,7 +1136,7 @@ impl Program {
                     if host.paused() {
                         self.set(r::CMD, CMD_HALT);
                         pausing = true;
-                    } else if self.since.elapsed() >= SLICE && host.contended() {
+                    } else if host.releasing() || self.since.elapsed() >= SLICE && host.siblings_wait() {
                         self.set(r::CMD, CMD_HALT);
                         yielding = true;
                     }
@@ -1063,13 +1157,13 @@ impl Program {
                 S_HALTED if halting => return Ok(Outcome::Halted),
                 S_HALTED if pausing || yielding => {
                     if yielding {
-                        self.park_out(host)?;
+                        self.park_out(host, false)?;
                     }
                     // a stopped owner: wait, giving the context to others meanwhile;
                     // gone first (a dead owner is no longer stopped either)
                     while pausing && !host.cancelled() && host.paused() {
-                        if !self.is_parked() && host.contended() {
-                            self.park_out(host)?;
+                        if !self.is_parked() && (host.contended() || host.releasing()) {
+                            self.park_out(host, true)?;
                         }
                         std::thread::sleep(Duration::from_millis(100));
                     }
@@ -1147,9 +1241,9 @@ impl Program {
     /// A wait without a timeout that lasts while the context is wanted, or while its
     /// owner is stopped (R2, D-080): parked by PARK, its address in the notify filter
     /// first (or SWAIT: `Group::park_wait`), kept by the group, then the context given
-    /// away. The core decides PARK against a notify in the same cycle. Ok(None): it goes
-    /// on (a notify woke it first, or it waits on an address the filter does not cover).
-    fn park_waiter(&mut self, host: &mut dyn Host) -> Result<Option<Outcome>, String> {
+    /// away (`idle`: `Host::give_back`). The core decides PARK against a notify in the
+    /// same cycle.
+    fn park_waiter(&mut self, host: &mut dyn Host, idle: bool) -> Result<Waited, String> {
         let g = self.group().clone();
         let (t, rbase, gn) = (self.wpu.t.clone(), self.rbase, self.generation);
         let parked = g.park_wait(
@@ -1161,10 +1255,13 @@ impl Program {
             });
         self.tlog(format_args!("park {parked}"));
         if !parked {
-            return Ok(None);
+            return Ok(Waited::NotParked);
         }
-        self.park_out(host)?;
-        self.kept_wait(host, &g)
+        self.park_out(host, idle)?;
+        Ok(match self.kept_wait(host, &g)? {
+            Some(o) => Waited::Ended(o),
+            None => Waited::On,
+        })
     }
 
     /// Wait for a kept wait's end (R2): a notify through the host (0) or the deadline
@@ -1174,20 +1271,27 @@ impl Program {
     fn kept_wait(&mut self, host: &mut dyn Host, g: &Arc<Group>) -> Result<Option<Outcome>, String> {
         let slot = self.slot;
         let mut err = None;
+        // a wait parked for a tick is idle (D-087: its program's next turn asks for
+        // no context for it)
+        let (t0, mut idle) = (Instant::now(), false);
         let r = g.await_wake(slot, &mut || {
             if host.cancelled() {
                 return false;
             }
-            if !self.is_parked() && host.contended() {
+            if !self.is_parked() && (host.releasing() || host.contended()) {
                 let (t, rbase, gn) = (self.wpu.t.clone(), self.rbase, self.generation);
                 let parked = g.park_timed(slot, &mut || {
                     t.write(rbase | r::CMD, CMD_PARK | gn << 16);
                     t.read(rbase | r::STATE) == S_HALTED
                 });
-                if parked && let Err(e) = self.park_out(host) {
+                if parked && let Err(e) = self.park_out(host, true) {
                     err = Some(e);
                     return false;
                 }
+            }
+            if self.is_parked() && !idle && t0.elapsed() >= TICK {
+                host.went_idle();
+                idle = true;
             }
             true
         });

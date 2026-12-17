@@ -27,13 +27,13 @@
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::image::Image;
 use crate::mbox::{self, Shared};
+use crate::sched::Sched;
 use crate::threads::{End, Group, MAX_THREADS, THREAD_START};
 use crate::wasi::Wasi;
 use crate::wpu::{Host, HostResult, Limits, Mem, Outcome, Program, Seed, Wpu};
@@ -42,8 +42,6 @@ pub const SOCKET: &str = "/run/wpu/wpu.sock";
 /// 2: threads (R2), a mailbox slot per thread
 pub const VERSION: u32 = 2;
 pub const MAX_IMAGE: usize = 64 << 20;
-/// programs waiting for a context, at most
-const MAX_QUEUE: usize = 64;
 
 pub const K_DONE: u32 = 0;
 pub const K_EXIT: u32 = 1;
@@ -157,101 +155,16 @@ pub fn peer_gone(fd: RawFd) -> bool {
 }
 
 // --------------------------------------------------------------------- daemon
-/// Hardware contexts free to hand out, and the programs waiting for one (D-072): new
-/// programs and parked ones, served in order. A new program also needs room among
-/// the live programs (`max_alive`: each holds memory); a parked one is already live,
-/// so it is never stuck behind new ones.
-struct Slots {
-    st: Mutex<SlotState>,
-    cv: Condvar,
-    max_alive: usize,
-    /// programs holding a memory buffer of their own (D-070): one that finds none
-    /// waits while any does
-    with_mem: std::sync::atomic::AtomicUsize,
-}
-
 /// How long a program that finds no memory buffer waits even when no other program
 /// holds one: the kernel frees a buffer only once its client has exited.
 const MEM_GRACE: Duration = Duration::from_secs(3);
 
-struct SlotState {
-    free: Vec<bool>,
-    queue: VecDeque<(u64, bool)>, // (ticket, a new program?)
-    next: u64,
-    alive: usize,
-}
-
-impl Slots {
-    fn new(nctx: u32, max_alive: usize) -> Slots {
-        Slots { st: Mutex::new(SlotState { free: vec![true; nctx as usize], queue: VecDeque::new(), next: 0, alive: 0 }),
-                cv: Condvar::new(), max_alive, with_mem: Default::default() }
-    }
-
-    /// The first waiter that could go now.
-    fn first(&self, g: &SlotState) -> Option<u64> {
-        g.queue.iter().find(|&&(_, new)| !new || g.alive < self.max_alive).map(|&(t, _)| t)
-    }
-
-    /// Wait for a context; None if the client left meanwhile, or `stop` says to give
-    /// up (the program ended). `new`: a program not yet live (it counts against
-    /// `max_alive` from now until `leave`).
-    fn take(&self, sock: RawFd, new: bool, stop: &dyn Fn() -> bool) -> Result<Option<u32>, String> {
-        let mut g = self.st.lock().unwrap();
-        if new && g.queue.iter().filter(|q| q.1).count() >= MAX_QUEUE {
-            return Err(format!("{MAX_QUEUE} programs are already waiting for a context"));
-        }
-        let t = g.next;
-        g.next += 1;
-        g.queue.push_back((t, new));
-        let r = loop {
-            if self.first(&g) == Some(t) {
-                if let Some(c) = g.free.iter().position(|&f| f) {
-                    g.free[c] = false;
-                    if new {
-                        g.alive += 1;
-                    }
-                    break Some(c as u32);
-                }
-            }
-            g = self.cv.wait_timeout(g, Duration::from_millis(100)).unwrap().0;
-            if peer_gone(sock) || stop() {
-                break None;
-            }
-        };
-        g.queue.retain(|q| q.0 != t);
-        drop(g);
-        self.cv.notify_all();
-        Ok(r)
-    }
-
-    fn give_back(&self, ctx: u32) {
-        self.st.lock().unwrap().free[ctx as usize] = true;
-        self.cv.notify_all();
-    }
-
-    /// A live program ended. `idle` runs, the lock held, if it was the last one (no
-    /// program can become live meanwhile).
-    fn leave(&self, idle: impl FnOnce()) {
-        let mut g = self.st.lock().unwrap();
-        g.alive -= 1;
-        if g.alive == 0 {
-            idle();
-        }
-        drop(g);
-        self.cv.notify_all();
-    }
-
-    /// Someone waits who could run if a context were free, and none is.
-    fn contended(&self) -> bool {
-        let g = self.st.lock().unwrap();
-        self.first(&g).is_some() && !g.free.iter().any(|&f| f)
-    }
-}
-
 /// A client's program: what its threads share (R2).
 struct Prog {
     wpu: Arc<Wpu>,
-    slots: Arc<Slots>,
+    sched: Arc<Sched>,
+    /// its number in `sched`
+    id: u64,
     group: Arc<Group>,
     img: Arc<Image>,
     grants: Vec<u32>,
@@ -278,6 +191,18 @@ struct ClientHost {
     memops: u64,
     /// whether the client was last seen stopped
     stopped: bool,
+    /// the thread is idle (D-087): parked in a wait for a tick, or in a host call that
+    /// blocked; else it counts among its program's active threads (`Sched::active`)
+    idle: bool,
+}
+
+impl Drop for ClientHost {
+    /// The thread ended.
+    fn drop(&mut self) {
+        if !self.idle {
+            self.prog.sched.active(self.prog.id, false);
+        }
+    }
 }
 
 /// How a thread's run ended, as the program's end (`Group::finish`).
@@ -293,8 +218,10 @@ fn end_of(o: &Result<Outcome, String>) -> End {
 }
 
 impl Prog {
+    /// A thread's host, the thread active from now on (`ClientHost::idle`).
     fn host(self: &Arc<Self>, slot: usize) -> ClientHost {
-        ClientHost { prog: self.clone(), mb: self.mb.slot(slot), slot, memops: 0, stopped: false }
+        self.sched.active(self.id, true);
+        ClientHost { prog: self.clone(), mb: self.mb.slot(slot), slot, memops: 0, stopped: false, idle: false }
     }
 
     /// The client left, or the program ended.
@@ -333,7 +260,7 @@ impl Prog {
     fn thread(self: Arc<Self>, slot: usize, tid: u32, arg: u32, seed: Seed) {
         let mut host = self.host(slot);
         let me = self.clone();
-        let o = match self.slots.take(self.sock, false, &|| me.group.ended()) {
+        let o = match self.sched.take(self.id, Some(self.sock), &|| me.group.ended()) {
             Ok(Some(ctx)) => {
                 let (o, held) = match Program::new_thread(self.wpu.clone(), self.img.clone(), ctx, &self.grants,
                                                           self.lim, seed, self.group.clone(), slot) {
@@ -348,7 +275,7 @@ impl Prog {
                     Err(e) => (Err(format!("thread {tid}: {e}")), Some(ctx)),
                 };
                 if let Some(c) = held {
-                    self.slots.give_back(c);
+                    self.sched.give_back(self.id, c);
                 }
                 o
             }
@@ -457,13 +384,19 @@ pub fn proc_stopped(pid: i32) -> bool {
 impl Host for ClientHost {
     fn call(&mut self, idx: u32, args: &[u64], mem: &mut Mem) -> HostResult {
         // a call that blocks (stdin, a stopped client) gives the context to a waiting
-        // program (D-072)
+        // program or thread (D-072), and to its program's next turn when its turn
+        // ends meanwhile (D-087); the thread is idle from then on
         let (prog, t0) = (self.prog.clone(), std::time::Instant::now());
+        let idle_now = &mut self.idle;
         let mut idle = |m: &mut Mem| {
-            if !m.is_parked() && t0.elapsed() >= crate::wpu::BLOCKED && prog.slots.contended() {
-                if let Ok(c) = m.park() {
-                    prog.slots.give_back(c);
+            let (s, id) = (&prog.sched, prog.id);
+            if !m.is_parked() && (s.releasing(id) || t0.elapsed() >= crate::wpu::BLOCKED && s.contended(id))
+                && let Ok(c) = m.park() {
+                if !*idle_now {
+                    *idle_now = true;
+                    s.active(id, false);
                 }
+                s.give_back(id, c);
             }
         };
         crate::broker::call(&self.mb, prog.mapped, &mut self.memops, idx, args, mem, &|| !prog.gone(), &mut idle)
@@ -473,14 +406,39 @@ impl Host for ClientHost {
         self.prog.gone()
     }
     fn contended(&mut self) -> bool {
-        self.prog.slots.contended()
+        self.prog.sched.contended(self.prog.id)
     }
-    fn give_back(&mut self, ctx: u32) {
-        self.prog.slots.give_back(ctx);
+    fn give_back(&mut self, ctx: u32, idle: bool) {
+        if idle {
+            self.went_idle();
+        }
+        self.prog.sched.give_back(self.prog.id, ctx);
     }
     fn take(&mut self) -> Option<u32> {
+        if self.idle {
+            self.idle = false;
+            self.prog.sched.active(self.prog.id, true);
+        }
         let g = self.prog.group.clone();
-        self.prog.slots.take(self.prog.sock, false, &|| g.ended()).ok().flatten()
+        self.prog.sched.take(self.prog.id, Some(self.prog.sock), &|| g.ended()).ok().flatten()
+    }
+    fn releasing(&mut self) -> bool {
+        self.prog.sched.releasing(self.prog.id)
+    }
+    fn claim(&mut self) -> bool {
+        self.prog.sched.claim(self.prog.id)
+    }
+    fn unclaim(&mut self) {
+        self.prog.sched.unclaim(self.prog.id)
+    }
+    fn siblings_wait(&mut self) -> bool {
+        self.prog.sched.siblings_wait(self.prog.id)
+    }
+    fn went_idle(&mut self) {
+        if !self.idle {
+            self.idle = true;
+            self.prog.sched.active(self.prog.id, false);
+        }
     }
     fn paused(&mut self) -> bool {
         let st = proc_stopped(self.prog.pid);
@@ -582,7 +540,8 @@ pub fn main(wpu: Arc<Wpu>, mut a: Vec<String>) -> Result<u8, String> {
     };
     let share = ((avail / alive as u64 / 65536) as u32).clamp(1, 65536);
     notify_ready();
-    let slots = Arc::new(Slots::new(nctx, alive as usize));
+    let w = wpu.clone();
+    let sched = Arc::new(Sched::new(nctx, alive as usize, Box::new(move |c| w.poke(c))));
     eprintln!("wpu-mgrd: {nctx} contexts, {alive} live programs, {share} pages (64 KiB) of memory each by default, \
                {} memory, socket {path}, {}, {}",
               if wpu.t.code_area().is_some() { "own buffer per program (dma-buf)" } else { "carved" },
@@ -590,10 +549,10 @@ pub fn main(wpu: Arc<Wpu>, mut a: Vec<String>) -> Result<u8, String> {
               match &ran_as { Some(u) => format!("running as {u}"), None => format!("uid {}", unsafe { libc::geteuid() }) });
     for c in l.incoming() {
         let Ok(s) = c else { continue };
-        let (wpu, slots) = (wpu.clone(), slots.clone());
+        let (wpu, sched) = (wpu.clone(), sched.clone());
         std::thread::spawn(move || {
             let who = peer(&s);
-            if let Err(e) = serve_client(&wpu, &slots, s, &who, share) {
+            if let Err(e) = serve_client(&wpu, &sched, s, &who, share) {
                 eprintln!("wpu-mgrd: {who}: {e}");
             }
         });
@@ -639,7 +598,7 @@ fn reply(s: &UnixStream, status: u32, ctx: u32, msg: &str, fds: &[RawFd]) -> Res
     send_fds(s, &o, fds).map_err(|e| format!("reply: {e}"))
 }
 
-fn serve_client(wpu: &Arc<Wpu>, slots: &Arc<Slots>, mut s: UnixStream, who: &str, share: u32)
+fn serve_client(wpu: &Arc<Wpu>, sched: &Arc<Sched>, mut s: UnixStream, who: &str, share: u32)
                 -> Result<(), String> {
     s.set_read_timeout(Some(Duration::from_secs(10))).ok();
     let mut h = [0u8; 20];
@@ -661,18 +620,26 @@ fn serve_client(wpu: &Arc<Wpu>, slots: &Arc<Slots>, mut s: UnixStream, who: &str
     };
     drop(b);
     let sock = s.as_raw_fd();
-    let ctx = match slots.take(sock, true, &|| false) {
+    let id = sched.register();
+    let ctx = match sched.take(id, Some(sock), &|| false) {
         Ok(Some(c)) => c,
-        Ok(None) => return Ok(()),
-        Err(e) => return reply(&s, 1, 0, &e, &[]),
+        Ok(None) => {
+            sched.leave(id, || {});
+            return Ok(());
+        }
+        Err(e) => {
+            sched.leave(id, || {});
+            return reply(&s, 1, 0, &e, &[]);
+        }
     };
     let threads = if threads == 0 { MAX_THREADS } else { threads.min(MAX_THREADS) };
-    let (r, held) = run(wpu, slots, img, ctx, if max_pages > 0 { max_pages } else { share }, threads, &mut s, who);
+    let (r, held) = run(wpu, sched, id, img, ctx, if max_pages > 0 { max_pages } else { share }, threads, &mut s,
+                        who);
     if let Some(c) = held {
-        slots.give_back(c);
+        sched.give_back(id, c);
     }
     // the notify filter holds only live programs' waits: with none live, it is empty
-    slots.leave(|| {
+    sched.leave(id, || {
         let n = wpu.kw_in_use();
         if n > 0 {
             eprintln!("wpu-mgrd: notify filter: {n} entries left with no program live");
@@ -684,7 +651,7 @@ fn serve_client(wpu: &Arc<Wpu>, slots: &Arc<Slots>, mut s: UnixStream, who: &str
 /// Run one client's program from context `ctx`; also returns the context it holds at
 /// the end (another one, or none, if it was swapped, D-072).
 #[allow(clippy::too_many_arguments)]
-fn run(wpu: &Arc<Wpu>, slots: &Arc<Slots>, img: Image, ctx: u32, max_pages: u32, threads: usize,
+fn run(wpu: &Arc<Wpu>, sched: &Arc<Sched>, id: u64, img: Image, ctx: u32, max_pages: u32, threads: usize,
        s: &mut UnixStream, who: &str) -> (Result<(), String>, Option<u32>) {
     let lim = Limits { max_pages: max_pages.min(65536), ..Limits::default() };
     let mut grants: Vec<u32> = Wasi::imports_of(&img).iter().map(|x| x.0).collect();
@@ -699,14 +666,14 @@ fn run(wpu: &Arc<Wpu>, slots: &Arc<Slots>, img: Image, ctx: u32, max_pages: u32,
             // program holds one, or for a moment (a client that just exited), wait
             // without the context, then try again
             Err(e) if e.contains(crate::wpu::NO_BUFFER)
-                && (slots.with_mem.load(Ordering::Acquire) > 0 || t0.elapsed() < MEM_GRACE) => {
+                && (sched.with_mem.load(Ordering::Acquire) > 0 || t0.elapsed() < MEM_GRACE) => {
                 if !said {
                     eprintln!("wpu-mgrd: {who}: waiting for memory ({e})");
                     said = true;
                 }
-                slots.give_back(ctx);
+                sched.give_back(id, ctx);
                 std::thread::sleep(Duration::from_millis(100));
-                match slots.take(s.as_raw_fd(), false, &|| false) {
+                match sched.take(id, Some(s.as_raw_fd()), &|| false) {
                     Ok(Some(c)) => ctx = c,
                     Ok(None) => return (Err("the client left while waiting for memory".into()), None),
                     Err(e) => return (Err(e), None),
@@ -717,27 +684,27 @@ fn run(wpu: &Arc<Wpu>, slots: &Arc<Slots>, img: Image, ctx: u32, max_pages: u32,
     };
     let own = p.own_mem().is_some();
     if own {
-        slots.with_mem.fetch_add(1, Ordering::AcqRel);
+        sched.with_mem.fetch_add(1, Ordering::AcqRel);
     }
     let nslots = if threaded.is_some() { threads.max(1) } else { 1 };
     // the simulation keeps its stop waits short while a program with threads runs
     if threaded.is_some() {
         wpu.t.threaded(true);
     }
-    let r = run_program(wpu, slots, &mut p, s, who, grants, lim, nslots);
+    let r = run_program(wpu, sched, id, &mut p, s, who, grants, lim, nslots);
     if threaded.is_some() {
         wpu.t.threaded(false);
     }
     let held = (!p.is_parked()).then_some(p.ctx);
     drop(p); // releases the regions (and the context's registers, if it holds one)
     if own {
-        slots.with_mem.fetch_sub(1, Ordering::AcqRel);
+        sched.with_mem.fetch_sub(1, Ordering::AcqRel);
     }
     (r, held)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_program(wpu: &Arc<Wpu>, slots: &Arc<Slots>, p: &mut Program, s: &mut UnixStream, who: &str,
+fn run_program(wpu: &Arc<Wpu>, sched: &Arc<Sched>, id: u64, p: &mut Program, s: &mut UnixStream, who: &str,
                grants: Vec<u32>, lim: Limits, nslots: usize) -> Result<(), String> {
     let ctx = p.ctx;
     let (mb, mbfd) = Shared::create_n("wpu-mailbox", nslots)?;
@@ -754,11 +721,12 @@ fn run_program(wpu: &Arc<Wpu>, slots: &Arc<Slots>, p: &mut Program, s: &mut Unix
     eprintln!("wpu-mgrd: {who}: started in context {ctx}{}",
               if nslots > 1 { format!(", threads up to {nslots}") } else { String::new() });
     let pid = peer_pid(s.as_raw_fd());
-    let prog = Arc::new(Prog { wpu: wpu.clone(), slots: slots.clone(), group: p.group().clone(), img: p.img.clone(),
+    let prog = Arc::new(Prog { wpu: wpu.clone(), sched: sched.clone(), id, group: p.group().clone(), img: p.img.clone(),
                                grants, lim, mb, nslots, sock: s.as_raw_fd(), mapped, pid, who: who.to_string(),
                                handles: Mutex::new(Vec::new()) });
     let mut host = prog.host(0);
     let o = p.run_start(&mut host).and_then(|_| p.call_export("_start", &[], None, &mut host));
+    drop(host);
     // `_start` returned or the program ended otherwise: every thread ends (within a
     // tick) before the main thread's memory goes
     let g = prog.group.clone();
@@ -788,8 +756,8 @@ fn run_program(wpu: &Arc<Wpu>, slots: &Arc<Slots>, p: &mut Program, s: &mut Unix
     } else {
         String::new()
     };
-    eprintln!("wpu-mgrd: {who}: ended: kind {} code {} {}; {} instructions, {} host calls, {} swaps{threads}",
-              f.kind, f.code, f.msg, f.retired, f.host_calls, st.swaps);
+    eprintln!("wpu-mgrd: {who}: ended: kind {} code {} {}; {} instructions, {} host calls, {} swaps, {} turns ended\
+               {threads}", f.kind, f.code, f.msg, f.retired, f.host_calls, st.swaps, sched.turns_of(id));
     drop(st);
     let _ = s.write_all(&f.encode());
     prog.mb.unmap(nslots);
