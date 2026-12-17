@@ -100,7 +100,8 @@ static unsigned long long probe_ns(void) {
     return now_ns() - t0;
 }
 
-static void stats(const char *name, const unsigned long long *v, unsigned n, double *mean, double *sd) {
+static void stats(const char *name, const char *unit, const unsigned long long *v, unsigned n, double *mean,
+                  double *sd) {
     double m = 0, q = 0;
     unsigned long long lo = ~0ull, hi = 0;
     for (unsigned i = 0; i < n; i++) {
@@ -112,7 +113,7 @@ static void stats(const char *name, const unsigned long long *v, unsigned n, dou
     for (unsigned i = 0; i < n; i++) q += (v[i] - m) * (v[i] - m);
     *mean = m;
     *sd = n > 1 ? __builtin_sqrt(q / (n - 1)) : 0;
-    printf("  %-5s %5u  mean %9.0f ns  sd %7.0f  min %llu  max %llu\n", name, n, m, *sd, lo, hi);
+    printf("  %-5s %5u  mean %9.1f%s  sd %7.1f  min %llu  max %llu\n", name, n, m, unit, *sd, lo, hi);
 }
 
 static void clock_mode(unsigned n, double *hit_ns, double *miss_ns) {
@@ -125,8 +126,8 @@ static void clock_mode(unsigned n, double *hit_ns, double *miss_ns) {
     }
     double mh, sh, mm, sm;
     printf("clock: %u batches of %d loads each way\n", n, SETS);
-    stats("hit", h, n, &mh, &sh);
-    stats("miss", ms, n, &mm, &sm);
+    stats("hit", " ns", h, n, &mh, &sh);
+    stats("miss", " ns", ms, n, &mm, &sm);
     printf("  a miss costs %.1f ns more; one batch tells them apart by %.1f sd\n",
            (mm - mh) / SETS, (mm - mh) / (sh > sm ? sh : sm));
     *hit_ns = mh;
@@ -151,7 +152,7 @@ static void spy_mode(unsigned rounds, unsigned us) {
     double secs = (now_ns() - t_start) / 1e9, m, sd;
     printf("spy: %u rounds of a %u us sleep, %.1f rounds/s; lines evicted meanwhile:\n",
            rounds, us, rounds / secs);
-    stats("lines", est, rounds, &m, &sd);
+    stats("lines", "", est, rounds, &m, &sd);
     free(est);
 }
 

@@ -8,6 +8,8 @@ them) and counts switches, waits and instructions.
                               threaded program; each the mean and standard deviation over
                               quanta 240..272, since one schedule can be off by 10 %
   lock_holder.py quantum      rule 1 alone with a quantum of 1024 and 4096 on the lock programs
+  lock_holder.py rust         the Rust threads program (std's Mutex spins by loads), one and eight
+                              workers: today, rule 1, the candidate, and a quantum of 1024
 
   defer: an atomic that writes nonzero over 0 (a lock taken) opens a section, one
          that writes 0 over nonzero (released) closes it; while a section is open
@@ -146,7 +148,7 @@ LB = Path(ROOT / "build/board/wasi/lockbench.wasm").read_bytes()
 RS = Path(ROOT / "build/board/wasi/threads.wasm").read_bytes()
 CASES = [("heavy 1x2000", LB, ["heavy", "1", "2000"]), ("heavy 4x2000", LB, ["heavy", "4", "2000"]),
          ("heavy 8x2000", LB, ["heavy", "8", "2000"]), ("light 8x20000", LB, ["light", "8", "20000"]),
-         ("pingpong 2x500", LB, ["pingpong", "2", "500"]), ("rust 8x1000", RS, ["threads", "8", "1000"])]
+         ("pingpong 2x500", LB, ["pingpong", "2", "500"]), ("rust 8x1000", RS, ["8", "1000"])]
 CONFIGS = [("Q256", dict(q=256)), ("Q4096", dict(q=4096)),
            ("Q256+defer", dict(q=256, defer=True)), ("Q256+yield", dict(q=256, **{"yield": True})),
            ("Q256+both", dict(q=256, defer=True, **{"yield": True}))] + \
@@ -160,7 +162,7 @@ if sys.argv[1:] == ["candidate"]:       # D-081's candidate rule on every thread
     PT = Path(ROOT / "build/board/wasi/pthreads.wasm").read_bytes()
     CASES = [("heavy 8x2000", LB, ["heavy", "8", "2000"]), ("light 8x20000", LB, ["light", "8", "20000"]),
              ("pingpong 4x200", LB, ["pingpong", "4", "200"]), ("pthreads 8x2000", PT, ["8", "2000"]),
-             ("rust 8x1000", RS, ["threads", "8", "1000"]), ("rayon sum 8x5000", RB, ["sum", "8", "5000"]),
+             ("rust 8x1000", RS, ["8", "1000"]), ("rayon sum 8x5000", RB, ["sum", "8", "5000"]),
              ("rayon sort 8x5000", RB, ["sort", "8", "5000"]), ("std rw 8x2000", RB, ["rw", "8", "2000"]),
              ("spinlock 8x2000", RB, ["spin", "8", "2000"]), ("cas ctr 8x5000", RB, ["cas", "8", "5000"])]
     CONFIGS = [("today", dict(q=256)), ("rule 1", dict(q=256, **{"yield": True})),
@@ -217,6 +219,29 @@ if sys.argv[1:] == ["candidate"]:
             sw, wt, ins = (statistics.mean(r[k] for r in rs) for k in (1, 2, 3))
             sd = statistics.stdev(r[3] for r in rs)
             print(f"{name:18} {cname:12} {'ok' if ok else 'BAD':3} {sw:9.0f} {wt:7.0f} {ins:10.0f} {sd:7.0f}",
+                  flush=True)
+    sys.exit(0)
+
+if sys.argv[1:] == ["rust"]:           # the Rust threads program: std's Mutex spins by loads
+    import statistics
+    QS = (240, 248, 252, 256, 260, 264, 272)
+    print(f"{'case':18} {'config':12} {'ok':3} {'switches':>9} {'waits':>7} {'instr':>10} {'sd':>7} {'yields':>7}"
+          f"   (means over quanta {QS[0]}..{QS[-1]})")
+    configs = (("today", {}, 256), ("rule 1", {"yield": True}, 256),
+               ("rule 1+cand", {"yield": True, "cas": True, "cap": 256}, 256),
+               ("+cand+debt", {"yield": True, "cas": True, "cap": 256, "debt": True}, 256),
+               ("today 1024", {}, 1024), ("rule 1 1024", {"yield": True}, 1024))
+    for name, args in (("rust 1x2000", ["1", "2000"]), ("rust 8x2000", ["8", "2000"])):
+        for cname, cfg, q0 in configs if args[0] != "1" else configs[:2]:
+            rs = []
+            for q in QS:
+                MODE.update({"defer": False, "yield": False, "cap": 4096, "cas": False, "debt": False,
+                             "q": round(q * q0 / 256)}, **cfg)
+                rs.append(run(RS, args))
+            ok = all(r[0] for r in rs)
+            sw, wt, ins, yl = (statistics.mean(r[k] for r in rs) for k in (1, 2, 3, 4))
+            sd = statistics.stdev(r[3] for r in rs)
+            print(f"{name:18} {cname:12} {'ok' if ok else 'BAD':3} {sw:9.0f} {wt:7.0f} {ins:10.0f} {sd:7.0f} {yl:7.0f}",
                   flush=True)
     sys.exit(0)
 
