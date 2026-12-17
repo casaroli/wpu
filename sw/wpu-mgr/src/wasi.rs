@@ -154,12 +154,25 @@ impl Wasi {
                 if fd != 1 && fd != 2 {
                     EBADF
                 } else {
-                    let mut data = Vec::new();
-                    for (p, ln) in Self::iovs(m, a32(1), a32(2))? {
-                        data.extend(m.read(p, ln as usize)?);
+                    // a piece at a time, each a step of the client's (D-091): the
+                    // whole is never copied, which would take long between two looks
+                    // at the gate; a bad buffer faults before anything is written
+                    let iovs = Self::iovs(m, a32(1), a32(2))?;
+                    for &(p, ln) in &iovs {
+                        crate::guest::check(m.size(), p, ln as usize)?;
                     }
-                    if fd == 1 { (self.stdout)(&data) } else { (self.stderr)(&data) }
-                    m.put32(a32(3), data.len() as u32)?;
+                    let mut total = 0u32;
+                    for (p, ln) in iovs {
+                        let mut off = 0usize;
+                        while off < ln as usize {
+                            let k = (ln as usize - off).min(crate::mbox::SYS_STEP);
+                            let piece = m.read(p + off as u32, k)?;
+                            if fd == 1 { (self.stdout)(&piece) } else { (self.stderr)(&piece) }
+                            off += k;
+                        }
+                        total = total.wrapping_add(ln);
+                    }
+                    m.put32(a32(3), total)?;
                     SUCCESS
                 }
             }
@@ -258,11 +271,22 @@ impl Wasi {
                 if n > m.size() as usize {
                     return Err(Fault);
                 }
-                let bytes = match &mut self.random {
-                    Some(f) => f(n),
-                    None => os_random(n),
-                };
-                m.write(a32(0), &bytes)?;
+                match &mut self.random {
+                    Some(f) => {
+                        let b = f(n);
+                        m.write(a32(0), &b)?;
+                    }
+                    None => {
+                        // a piece at a time, each a step of the client's (D-091)
+                        crate::guest::check(m.size(), a32(0), n)?;
+                        let mut off = 0;
+                        while off < n {
+                            let k = (n - off).min(crate::mbox::SYS_STEP / 4);
+                            m.write(a32(0) + off as u32, &os_random(k))?;
+                            off += k;
+                        }
+                    }
+                }
                 SUCCESS
             }
             "sched_yield" => SUCCESS,
@@ -317,6 +341,7 @@ fn os_random(n: usize) -> Vec<u8> {
     let mut b = vec![0u8; n];
     let mut got = 0;
     while got < n {
+        crate::mbox::pass();
         let r = unsafe { libc::getrandom(b[got..].as_mut_ptr() as *mut _, n - got, 0) };
         if r < 0 {
             if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {

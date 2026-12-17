@@ -16,7 +16,8 @@ import sys
 NAMES = {1: "Flush", 2: "Owner", 3: "Boundary", 4: "GiveUp", 5: "Wake", 6: "Taken", 7: "Poke",
          8: "Unpark0", 9: "Unpark1", 10: "Go", 11: "Stop", 12: "Hc0", 13: "Hc1", 14: "Park0",
          15: "Park1", 16: "Post", 17: "Done", 18: "Prog", 19: "IrqSleep", 20: "IrqWake",
-         21: "CCall", 22: "CDone", 23: "GoCtr", 24: "StopCtr", 25: "WaitRet", 26: "Paused0", 27: "Paused1", 28: "Buf"}
+         21: "CCall", 22: "CDone", 23: "GoCtr", 24: "StopCtr", 25: "WaitRet", 26: "Paused0", 27: "Paused1", 28: "Buf",
+         29: "Gate", 30: "GateWait", 31: "GatePass"}
 PAD = 5_000_000
 
 

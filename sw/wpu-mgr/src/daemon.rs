@@ -570,6 +570,12 @@ pub fn main(wpu: Arc<Wpu>, mut a: Vec<String>) -> Result<u8, String> {
                                         w2.flush_caches();
                                         w2.kw_show(id);
                                     })));
+    if iso == crate::sched::Isolation::Slots {
+        // turns end and start on time though no thread waits for a context (D-091)
+        let s = sched.clone();
+        std::thread::Builder::new().name("slots".into()).spawn(move || s.clock())
+            .map_err(|e| format!("start the slot clock: {e}"))?;
+    }
     eprintln!("wpu-mgrd: {nctx} contexts, {alive} live programs, {share} pages (64 KiB) of memory each by default, \
                {} memory, socket {path}, {}, {}{}",
               if wpu.t.code_area().is_some() { "own buffer per program (dma-buf)" } else { "carved" },
@@ -767,6 +773,11 @@ fn run_program(wpu: &Arc<Wpu>, sched: &Arc<Sched>, id: u64, p: &mut Program, s: 
     let ctx = p.ctx;
     let (mb, mbfd) = Shared::create_n("wpu-mailbox", nslots)?;
     let mbfd = unsafe { std::os::fd::OwnedFd::from_raw_fd(mbfd) };
+    // Slots: the client serves the program's host calls in its turns only (D-091)
+    if sched.isolation() == crate::sched::Isolation::Slots {
+        let gate = crate::mbox::Gate::map(mbfd.as_raw_fd())?;
+        sched.set_gate(id, Box::new(move |open| gate.set(open)));
+    }
     // the program's memory, for the client to map (D-070): a buffer of its own, so
     // whatever the client keeps mapped is never another program's
     let memfd = p.own_mem().and_then(|o| wpu.t.export_mem(o));

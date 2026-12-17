@@ -15,6 +15,10 @@
 //! process serves each slot that has a thread from a thread of its own (the daemon
 //! announces them in slot 0), all with one WASI state; the main thread waits for the
 //! daemon's final message, which ends the process whatever the others are doing.
+//!
+//! With the daemon in slots (D-091) it serves host calls only in its program's turns:
+//! it copies memory and makes system calls in steps, and before each waits while the
+//! program's gate (in the mailbox) is shut (`mbox::pass`).
 
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
@@ -149,6 +153,8 @@ pub fn main(a: Vec<String>) -> Result<u8, String> {
     let nslots = (unsafe { libc::lseek(mbfd, 0, libc::SEEK_END) }.max(0) as usize / mbox::SIZE).max(1);
     let mb = Shared::map_n(mbfd, nslots)?;
     unsafe { libc::close(mbfd) };
+    // host calls go in steps, each after a look at the program's gate (D-091)
+    mbox::use_gate(&mb, s.as_raw_fd());
     // the program's memory, if the daemon sent it (D-070): mapped here, host calls
     // reach it without asking the daemon; else they ask (a memory request per access)
     let slice = fds.get(1).and_then(|&fd| {
@@ -169,7 +175,9 @@ pub fn main(a: Vec<String>) -> Result<u8, String> {
         Box::new(move |b: &[u8]| {
             let mut p = 0;
             while p < b.len() {
-                let r = unsafe { libc::write(fd, b[p..].as_ptr() as *const _, b.len() - p) };
+                mbox::pass();
+                let k = (b.len() - p).min(mbox::SYS_STEP);
+                let r = unsafe { libc::write(fd, b[p..].as_ptr() as *const _, k) };
                 if r <= 0 {
                     break;
                 }

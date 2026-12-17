@@ -62,6 +62,11 @@ pub enum M {
     Paused1 = 27,
     /// program a's memory buffer is at window offset b
     Buf = 28,
+    /// program a's gate opened (b = 1) or shut (b = 0) (sched, Slots)
+    Gate = 29,
+    /// the client found its gate shut; it opened (a: the client's call in progress)
+    GateWait = 30,
+    GatePass = 31,
 }
 
 struct Buf {

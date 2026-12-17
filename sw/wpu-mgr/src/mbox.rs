@@ -11,8 +11,14 @@
 //! in the same memfd (slot 0: the main thread). The daemon sets a thread's bit in
 //! slot 0's `spawned` and bumps `spawn_seq` (a futex) before the thread's first call;
 //! the client then serves that slot too.
+//!
+//! Slot 0's `gate` (Slots, D-091): the daemon shuts it when the program's turn ends
+//! and opens it when the next one starts; the client serves host calls in steps of at
+//! most STEP bytes of memory (SYS_STEP through a system call) and looks at the gate
+//! before each (`pass`), so the work of a call that spans a boundary waits for the
+//! program's next turn instead of running in another program's.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering};
 
 pub const IDLE: u32 = 0;
 pub const CALL: u32 = 1;
@@ -28,6 +34,13 @@ pub const DATA: usize = 64 << 10;
 /// ranges of at most WRITES_BYTES in all
 pub const MAX_WRITES: usize = 8;
 pub const WRITES_BYTES: u32 = 256;
+/// The most guest memory the client copies between looks at its gate: 16 KiB take
+/// about 0.6 ms through its uncached mapping (27 MB/s), well inside the pad between
+/// two turns (sched::PAD, 5 ms)
+pub const STEP: usize = 16 << 10;
+/// The most one of its system calls moves (a write into the page cache, getrandom
+/// fills a quarter of this): about a millisecond on the board's A53
+pub const SYS_STEP: usize = 256 << 10;
 
 // results: status
 pub const R_OK: u32 = 0;
@@ -68,12 +81,16 @@ pub struct Mbox {
     /// the daemon bumps when it sets one
     pub spawned: AtomicU32,
     pub spawn_seq: AtomicU32,
+    /// slot 0 only (Slots, D-091): nonzero while the program's turn is over; a futex
+    /// word the daemon wakes when it opens
+    pub gate: AtomicU32,
     pub args: [u64; MAX_ARGS],
     pub results: [u64; MAX_RESULTS],
     pub data: [u8; DATA],
 }
 
 pub const SIZE: usize = size_of::<Mbox>().next_multiple_of(4096);
+const _: () = assert!(std::mem::offset_of!(Mbox, gate) + 4 <= 4096);
 
 /// A mapped mailbox. Fields other than `state` are only touched by the side whose
 /// turn it is; `state` moves the turn with release/acquire ordering.
@@ -194,6 +211,85 @@ impl Shared {
             }
         }
     }
+}
+
+/// The daemon's hold on a program's gate (slot 0's `gate`): the mailbox's first page
+/// mapped on its own, so that it lives as long as the scheduler keeps it, whatever
+/// becomes of the mailbox's mapping. Dropped, it opens the gate.
+pub struct Gate(*mut libc::c_void);
+
+unsafe impl Send for Gate {}
+unsafe impl Sync for Gate {}
+
+impl Gate {
+    pub fn map(fd: i32) -> Result<Gate, String> {
+        let p = unsafe {
+            libc::mmap(std::ptr::null_mut(), 4096, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd, 0)
+        };
+        if p == libc::MAP_FAILED {
+            return Err(format!("map the gate: {}", std::io::Error::last_os_error()));
+        }
+        Ok(Gate(p))
+    }
+
+    fn word(&self) -> &AtomicU32 {
+        unsafe { &*((self.0 as *const u8).add(std::mem::offset_of!(Mbox, gate)) as *const AtomicU32) }
+    }
+
+    pub fn set(&self, open: bool) {
+        let w = self.word();
+        w.store(!open as u32, Ordering::Release);
+        if open {
+            unsafe { libc::syscall(libc::SYS_futex, w as *const AtomicU32, libc::FUTEX_WAKE, i32::MAX, 0, 0, 0) };
+        }
+    }
+}
+
+impl Drop for Gate {
+    fn drop(&mut self) {
+        self.set(true);
+        unsafe { libc::munmap(self.0, 4096) };
+    }
+}
+
+/// The client's gate (slot 0's `gate` in its mapping), once `use_gate` named it, and
+/// the daemon's socket.
+static GATE: AtomicUsize = AtomicUsize::new(0);
+static GATE_SOCK: AtomicI32 = AtomicI32::new(-1);
+
+/// The client (wpu-run): from now on `pass` waits while the gate of mailbox `mb`
+/// (slot 0) is shut; `sock` is the daemon's socket (a daemon that is gone lets it on).
+pub fn use_gate(mb: &Shared, sock: i32) {
+    GATE_SOCK.store(sock, Ordering::Relaxed);
+    GATE.store(&mb.m().gate as *const AtomicU32 as usize, Ordering::Release);
+}
+
+/// Whether this process has a gate (`use_gate`).
+pub fn gated() -> bool {
+    GATE.load(Ordering::Relaxed) != 0
+}
+
+/// Between two steps of a host call: wait while the program's turn is over (its gate
+/// is shut). One load while it is open; nothing in a process without a gate.
+pub fn pass() {
+    let p = GATE.load(Ordering::Acquire);
+    if p == 0 {
+        return;
+    }
+    let g = unsafe { &*(p as *const AtomicU32) };
+    if g.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    crate::mark::mark(crate::mark::M::GateWait, 0, 0);
+    let sock = GATE_SOCK.load(Ordering::Relaxed);
+    loop {
+        let ts = libc::timespec { tv_sec: 0, tv_nsec: 100_000_000 };
+        unsafe { libc::syscall(libc::SYS_futex, g as *const AtomicU32, libc::FUTEX_WAIT, 1, &ts, 0, 0) };
+        if g.load(Ordering::Acquire) == 0 || crate::daemon::peer_gone(sock) {
+            break;
+        }
+    }
+    crate::mark::mark(crate::mark::M::GatePass, 0, 0);
 }
 
 /// Order normal and device memory accesses before the state change (aarch64: the

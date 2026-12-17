@@ -16,6 +16,13 @@
 //! programs that waited. The programs whose turns end are the oldest first, and only
 //! as many as the waiting programs need.
 //!
+//! Slots (D-089, D-091): the live programs take turns in a fixed rotation. Each turn
+//! lasts SLICE and comes round whether its program wants the core or not, so no
+//! program's turns tell when another one runs, waits or blocks; a turn ends at its
+//! boundary though no thread waits for a context (`clock`). A program's client serves
+//! its host calls only in the program's turns (`set_gate`): a call that blocks its
+//! thread across a boundary goes on in the program's next turn, not in another's.
+//!
 //! Handoff (D-087): a thread that wants a context while its program holds others asks
 //! its program's threads (they are poked): one that is WAITING in its context parks
 //! (`claim`), and the context stays in the program for the thread that asked, without
@@ -51,7 +58,9 @@ pub enum Isolation {
     /// program gets it, and its turn starts PAD after the last one's ended; a
     /// program whose threads all give their contexts back gives its turn up
     Turns,
-    /// as Turns, but a turn lasts SLICE whether the program's threads run or not
+    /// the live programs take turns in a fixed rotation: a turn lasts SLICE whether
+    /// the program's threads run or not, and comes whether it wants the core or not;
+    /// its client serves its host calls only in its turns (D-091)
     Slots,
 }
 
@@ -102,6 +111,10 @@ struct St {
     last: Option<u64>,
     start_at: Option<Instant>,
     turn_end: Option<Instant>,
+    /// Slots: the live programs in the order of their turns (the next one first)
+    ring: VecDeque<u64>,
+    /// Slots: each program's gate (`set_gate`)
+    gates: HashMap<u64, Box<dyn Fn(bool) + Send>>,
 }
 
 pub struct Sched {
@@ -148,7 +161,8 @@ impl Sched {
                   tick: Duration, iso: Isolation, flush: Box<dyn Fn(u64) + Send + Sync>) -> Sched {
         Sched {
             st: Mutex::new(St { ctx: vec![Ctx::Free; nctx as usize], progs: HashMap::new(), queue: VecDeque::new(),
-                                next: 1, alive: 0, owner: None, last: None, start_at: None, turn_end: None }),
+                                next: 1, alive: 0, owner: None, last: None, start_at: None, turn_end: None,
+                                ring: VecDeque::new(), gates: HashMap::new() }),
             cv: Condvar::new(), max_alive, with_mem: Default::default(), poke, slice, tick, iso, flush,
             pad: PAD,
         }
@@ -179,6 +193,50 @@ impl Sched {
             p.stale = true;
         }
         true
+    }
+
+    /// Slots: `gate` lets program `id`'s client serve its host calls (true) or holds
+    /// it (false). It is open in the program's turns only (set now as it should be),
+    /// and is dropped when the program leaves. Other modes keep none: the client is
+    /// never held.
+    pub fn set_gate(&self, id: u64, gate: Box<dyn Fn(bool) + Send>) {
+        if self.iso != Isolation::Slots {
+            return;
+        }
+        let mut g = self.lock();
+        if g.progs.contains_key(&id) {
+            gate(g.owner == Some(id));
+            g.gates.insert(id, gate);
+        }
+    }
+
+    fn gate(&self, g: &St, id: u64, open: bool) {
+        if let Some(f) = g.gates.get(&id) {
+            crate::mark::mark(crate::mark::M::Gate, id, open as u64);
+            f(open);
+        }
+    }
+
+    /// Slots: end each turn at its boundary and start the next on time whether or not
+    /// any thread waits for a context; without it a turn would run on while nobody
+    /// looked (its program's threads run; the next program's are in host calls).
+    /// Runs for good, on a thread of its own.
+    pub fn clock(&self) {
+        let mut g = self.lock();
+        loop {
+            let before = (g.owner, g.start_at, g.turn_end);
+            self.maintain(&mut g);
+            if (g.owner, g.start_at, g.turn_end) != before {
+                self.cv.notify_all();
+            }
+            let now = Instant::now();
+            let wait = match self.next_deadline(&g) {
+                Some(t) if t > now => t - now,
+                Some(_) => POLL,
+                None => Duration::from_secs(1),
+            };
+            g = self.cv.wait_timeout(g, wait).unwrap().0;
+        }
     }
 
     /// A new program (not live until it gets a context); its threads count themselves
@@ -409,6 +467,7 @@ impl Sched {
             // its threads' give_back wakes the waiters
             Some(o) if g.progs.get(&o).is_some_and(|p| p.releasing) => None,
             Some(_) => g.turn_end,
+            None if g.ring.is_empty() && g.queue.is_empty() => None,
             None => g.start_at,
         }
     }
@@ -489,8 +548,12 @@ impl Sched {
         let nctx = g.ctx.len();
         let now = Instant::now();
         if g.owner.is_none() && g.start_at.is_none_or(|t| now >= t) {
-            let first = g.queue.iter().copied()
-                .find(|q| g.progs.get(q).is_some_and(|p| need(p, nctx) > 0 && self.can_go(g, p)));
+            let first = if self.iso == Isolation::Slots {
+                self.next_in_ring(g)
+            } else {
+                g.queue.iter().copied()
+                    .find(|q| g.progs.get(q).is_some_and(|p| need(p, nctx) > 0 && self.can_go(g, p)))
+            };
             if let Some(q) = first {
                 let stale = g.progs.get_mut(&q).is_some_and(|p| std::mem::take(&mut p.stale));
                 if g.last != Some(q) || stale {
@@ -500,13 +563,20 @@ impl Sched {
                 crate::mark::mark(crate::mark::M::Owner, q, 0);
                 g.owner = Some(q);
                 g.last = Some(q);
-                g.turn_end = Some(now + self.slice);
+                // Slots: the turn ends SLICE after its due start (the turns keep to a
+                // grid however late this thread woke), unless the core sat free longer
+                let start = match g.start_at {
+                    Some(t) if self.iso == Isolation::Slots && now - t < GRACE => t,
+                    _ => now,
+                };
+                g.turn_end = Some(start + self.slice);
                 let p = g.progs.get_mut(&q).unwrap();
                 p.turn = Some(now);
                 if p.new {
                     p.new = false;
                     g.alive += 1;
                 }
+                self.gate(g, q, true);
                 if trace() {
                     eprintln!("[sched] {:?} p{q}: has the core", std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_micros() % 100_000_000);
@@ -527,12 +597,66 @@ impl Sched {
         g.queue.retain(|q| progs.get(q).is_some_and(|p| need(p, nctx) > 0));
     }
 
+    /// Slots: the programs that wait for their first context join the rotation while
+    /// there is room, at the end of the round (before the program whose turn was
+    /// last); then the next program in it, whether it wants the core or not.
+    fn next_in_ring(&self, g: &mut St) -> Option<u64> {
+        let nctx = g.ctx.len();
+        while g.alive < self.max_alive {
+            let Some(q) = g.queue.iter().copied()
+                .find(|q| g.progs.get(q).is_some_and(|p| p.new && need(p, nctx) > 0)) else { break };
+            g.progs.get_mut(&q).unwrap().new = false;
+            g.alive += 1;
+            let at = if g.last.is_some() && g.ring.back() == g.last.as_ref() { g.ring.len() - 1 } else { g.ring.len() };
+            g.ring.insert(at, q);
+        }
+        let q = g.ring.pop_front()?;
+        g.ring.push_back(q);
+        Some(q)
+    }
+
+    /// `turns` in Slots: the turn is its program's up to its boundary, whatever its
+    /// threads do. There it ends if another program is in the rotation or may join it
+    /// (its gate shuts; its contexts come back, `release`, or it holds none); alone,
+    /// the program keeps the core and the turn renews. True: the turn ended.
+    fn slot_boundary(&self, g: &mut St, o: u64, now: Instant) -> bool {
+        let nctx = g.ctx.len();
+        let mut end = g.turn_end.unwrap_or(now);
+        if now < end {
+            return false;
+        }
+        let here = g.progs.contains_key(&o);
+        let others = g.ring.iter().any(|&q| q != o)
+            || g.alive < self.max_alive
+                && g.queue.iter().any(|q| g.progs.get(q).is_some_and(|p| p.new && need(p, nctx) > 0));
+        if here && !others {
+            while end <= now {
+                end += self.slice;
+            }
+            g.turn_end = Some(end);
+            return false;
+        }
+        crate::mark::mark(crate::mark::M::Boundary, o, (now - end).as_nanos() as u64);
+        if trace() {
+            eprintln!("[sched] {:?} p{o}: boundary seen {} us after it", std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_micros() % 100_000_000,
+                (now - end).as_micros());
+        }
+        self.gate(g, o, false);
+        if g.progs.get(&o).is_some_and(|p| p.held + p.reserved > 0) {
+            self.release(g, o);
+        } else {
+            self.give_up(g, end);
+        }
+        true
+    }
+
     /// `turns` with isolation. A turn renews every SLICE from its start while no other
     /// program waits, so it ends only on those boundaries (a program that arrives
     /// between two waits for the next): at one, if another program waits, its
     /// contexts all come back (`release`; `released` gives the core up). A program
-    /// that holds no context gives its turn up at once (Turns) or at the next boundary
-    /// (Slots); one that ended, likewise. True: the turn ended.
+    /// that holds no context gives its turn up at once; one that ended, likewise.
+    /// Slots: `slot_boundary`. True: the turn ended.
     fn turns_isolated(&self, g: &mut St) -> bool {
         let nctx = g.ctx.len();
         let now = Instant::now();
@@ -540,6 +664,9 @@ impl Sched {
         // its turn ended at `turn_end`: it gives the core up once its contexts are back
         if g.progs.get(&o).is_some_and(|p| p.releasing) {
             return false;
+        }
+        if self.iso == Isolation::Slots {
+            return self.slot_boundary(g, o, now);
         }
         // the boundary: `turn_end`, moved on past those nobody looked at in time
         let mut end = g.turn_end.unwrap_or(now);
@@ -554,11 +681,7 @@ impl Sched {
         let at_end = now >= end;
         let p = g.progs.get(&o);
         if p.is_none_or(|p| p.held + p.reserved == 0) {
-            match self.iso {
-                Isolation::Slots if !at_end => return false,
-                Isolation::Slots => self.give_up(g, end),
-                _ => self.give_up(g, now),
-            }
+            self.give_up(g, now);
             return true;
         }
         if at_end {
@@ -666,11 +789,14 @@ impl Sched {
             }
         }
         g.queue.retain(|&q| q != id);
+        g.ring.retain(|&q| q != id);
+        let gate = g.gates.remove(&id);
         if g.alive == 0 {
             idle();
         }
         self.maintain(&mut g);
         drop(g);
+        drop(gate);
         self.cv.notify_all();
     }
 }
@@ -772,6 +898,55 @@ mod tests {
                 Isolation::Turns => assert!(start < Duration::from_millis(10) + s.pad + GRACE, "{start:?}"),
                 _ => assert!(start >= SLICE + s.pad && start < SLICE + s.pad + GRACE, "{start:?}"),
             }
+        }
+    }
+
+    /// Slots: the programs take turns in a fixed rotation, whether they want the core
+    /// or not (a program in a host call keeps its turns, for its client to serve the
+    /// call), and a turn ends at its boundary though no thread waits for a context.
+    /// Each program's gate is open in its turns only.
+    #[test]
+    fn slots_fixed_rotation() {
+        let (s, _, _) = isolated(2, Isolation::Slots);
+        let s2 = s.clone();
+        std::thread::spawn(move || s2.clock());
+        let (a, b) = (s.register(), s.register());
+        s.active(a, true);
+        s.active(b, true);
+        let t0 = Instant::now();
+        let ca = take(&s, a);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        for id in [a, b] {
+            let l = log.clone();
+            s.set_gate(id, Box::new(move |open| l.lock().unwrap().push((id, open, t0.elapsed()))));
+        }
+        let s2 = s.clone();
+        let hb = std::thread::spawn(move || (take(&s2, b), t0.elapsed()));
+        // a's thread goes into a long host call: it gives its context back
+        s.active(a, false);
+        s.give_back(a, ca);
+        let (cb, start) = hb.join().unwrap();
+        let turn = SLICE + s.pad;
+        assert!(start >= turn && start < turn + GRACE, "{start:?}");
+        // b runs on and no thread waits: its turn ends at its boundary all the same
+        while !s.releasing(b) {
+            assert!(t0.elapsed() < 3 * turn, "b's turn did not end");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let ended = t0.elapsed();
+        assert!(ended >= turn + SLICE && ended < turn + SLICE + GRACE, "{ended:?}");
+        s.give_back(b, cb);
+        // b wants the core again: it waits out a's turn, though a wants none
+        let c = take(&s, b);
+        let again = t0.elapsed();
+        assert!(again >= 3 * turn && again < 3 * turn + GRACE, "{again:?}");
+        s.give_back(b, c);
+        let l = log.lock().unwrap();
+        let ev: Vec<(u64, bool)> = l.iter().map(|x| (x.0, x.1)).collect();
+        assert_eq!(ev, vec![(a, true), (b, false), (a, false), (b, true), (b, false), (a, true), (a, false), (b, true)]);
+        let due = [SLICE, turn, turn + SLICE, 2 * turn, 2 * turn + SLICE, 3 * turn];
+        for (x, d) in l[2..].iter().zip(due) {
+            assert!(x.2 >= d && x.2 < d + GRACE, "{:?} at {:?}, due {d:?}", (x.0, x.1), x.2);
         }
     }
 

@@ -23,11 +23,11 @@ sudo ./wpu-mgr run [--env K=V] [--stdin F|-] [--pages N] [--fuel N] [--stats] pr
 | `src/transport.rs` | `Board` (registers through `/dev/mem`, linear memory in a CMA buffer from zocl) and `Sim` (a socket to cocotb) |
 | `src/wpu.rs` | pools, shared code regions, instantiation, calls, the host-call loop, linear-memory access |
 | `src/wasi.rs` | WASI preview 1, a port of `sw/wpu/wasi.py` (no file system yet), over any `GuestMem` |
-| `src/broker.rs`, `src/mbox.rs` | the broker's side of a tenant's worker; the shared mailbox |
+| `src/broker.rs`, `src/mbox.rs` | the broker's side of a tenant's worker; the shared mailbox, and in it a program's gate (D-091) |
 | `src/worker.rs` | the worker process: WASI for one tenant, its sandbox, its view of memory |
 | `src/main.rs` | `info`, `run`, `demo` (the R1 demo), `bench`, `daemon`, `exec`; `--inproc` keeps WASI in the manager |
 | `src/daemon.rs` | wpu-mgrd (D-069): the socket, the protocol, a program's threads |
-| `src/sched.rs` | which programs' threads hold the contexts: the queue, turns and handoffs (D-087); isolation between programs (`--isolate`, D-089) |
+| `src/sched.rs` | which programs' threads hold the contexts: the queue, turns and handoffs (D-087); isolation between programs (`--isolate`, D-089; the slots' rotation and clock, D-091) |
 | `src/client.rs` | wpu-run (D-069): conversion cache, the request, the sandbox, serving WASI |
 | `src/irq.rs` | the stop interrupt (UIO): spin, then sleep |
 
@@ -67,11 +67,13 @@ client record each step of a switch and of a host call, time-stamped (with the c
 counters where they matter), in N million 32-byte records in
 `/dev/shm/wpu-marks.PID`, with no lock or system call per mark (`mark.rs`); a client's
 sandbox then also allows `getcpu`. `tools/board/marks.py` follows a program's turns
-and host calls through them. The PYNQ kernel has no ftrace or kprobes, so the marks
+and host calls through them (and, in slots, each program's gate and when its client
+waited at it). The PYNQ kernel has no ftrace or kprobes, so the marks
 stand in for them. It does have the A53's PMU (perf_event, though not the perf tool):
 `tools/board/pmc.c` counts events in one thread, `samp.c` samples its PC, and
 `prof.py` sets two samples side by side by function (`r2.md` §10). The daemon names
-its threads `pN` (program N's first thread) and `pN.S` (its thread in slot S).
+its threads `pN` (program N's first thread) and `pN.S` (its thread in slot S), and
+the slot clock `slots`.
 
 ## Bitstream
 
@@ -267,9 +269,13 @@ with the paths the board no longer takes (memory through the mailbox).
   `/etc/default/wpu-mgrd`) runs one program at a time, its threads on every context; both caches are emptied and the notify filter
   handed over when another program gets the core, and turns start 5 ms after a
   100 ms boundary, so a program cannot tell from the cache or the clock what another
-  does with them. In `slots` a program keeps the core to the boundary even when its
-  threads all wait, so not even its pauses show. A program that starts waits for the
-  boundary (`r2.md` §10 has the measurements and the cost). `WPU_SCHED_TRACE` logs
+  does with them. In `slots` the live programs take turns in a fixed rotation: each
+  program's turn comes round whether it wants the core or not (a clock thread,
+  `slots`, ends and starts them), and its client serves its host calls only in its
+  turns, in steps, held at a gate in between (D-091, proposed), so neither its pauses
+  nor its long host calls show; a program that waits costs the others its turns. A
+  program that starts waits for the boundary (`r2.md` §10 has the measurements and
+  the cost). `WPU_SCHED_TRACE` logs
   the turns. What the daemon does for one program takes no time that another's past
   sets: the host-call and switch paths allocate nothing in steady state (D-090; the
   heap, musl's, is every program's).

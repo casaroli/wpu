@@ -32,7 +32,8 @@ const FT_SYMLINK: u8 = 7;
 
 const RIGHTS_ALL: u64 = (1 << 29) - 1;
 const MAX_PATH: usize = 4096;
-const IO_CHUNK: usize = 1 << 20;
+/// The most one read moves: a system call is a step of the client's (D-091)
+const IO_CHUNK: usize = crate::mbox::SYS_STEP;
 
 /// Linux errno → WASI errno.
 pub fn errno(e: i32) -> u64 {
@@ -330,6 +331,7 @@ impl Fs {
                     let (p, len) = (u32::from_le_bytes(c[..4].try_into().unwrap()),
                                     u32::from_le_bytes(c[4..].try_into().unwrap()) as usize);
                     let mut buf = vec![0u8; len.min(IO_CHUNK)];
+                    crate::mbox::pass();
                     let r = unsafe {
                         if pread { libc::pread(h, buf.as_mut_ptr() as _, buf.len(), off) }
                         else { libc::read(h, buf.as_mut_ptr() as _, buf.len()) }
@@ -361,20 +363,33 @@ impl Fs {
                 for c in raw.chunks(8) {
                     let (p, len) = (u32::from_le_bytes(c[..4].try_into().unwrap()),
                                     u32::from_le_bytes(c[4..].try_into().unwrap()) as usize);
-                    let data = m.read(p, len)?;
-                    let r = unsafe {
-                        if pwrite { libc::pwrite(h, data.as_ptr() as _, data.len(), off) }
-                        else { libc::write(h, data.as_ptr() as _, data.len()) }
-                    };
-                    if r < 0 {
-                        if total == 0 {
-                            return Ok(Some(last_err()));
+                    // a piece at a time, each a step of the client's (D-091); a bad
+                    // buffer faults before any of it is written
+                    crate::guest::check(m.size(), p, len)?;
+                    let (mut put, mut err) = (0usize, None);
+                    while put < len {
+                        let k = (len - put).min(crate::mbox::SYS_STEP);
+                        let data = m.read(p + put as u32, k)?;
+                        crate::mbox::pass();
+                        let r = unsafe {
+                            if pwrite { libc::pwrite(h, data.as_ptr() as _, k, off + put as i64) }
+                            else { libc::write(h, data.as_ptr() as _, k) }
+                        };
+                        if r < 0 {
+                            err = Some(last_err());
+                            break;
                         }
-                        break;
+                        put += r as usize;
+                        if (r as usize) < k {
+                            break;
+                        }
                     }
-                    total += r as u64;
-                    off += r as i64;
-                    if (r as usize) < len {
+                    if let Some(e) = err && total == 0 && put == 0 {
+                        return Ok(Some(e));
+                    }
+                    total += put as u64;
+                    off += put as i64;
+                    if put < len {
                         break;
                     }
                 }

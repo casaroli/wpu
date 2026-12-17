@@ -151,15 +151,22 @@ impl GuestMem for SliceMem {
     fn size(&self) -> u32 {
         self.size
     }
+    // in steps, each after a look at the gate (D-091)
     fn read(&mut self, addr: u32, n: usize) -> Result<Vec<u8>, Fault> {
         guest::check(self.size, addr, n)?;
         let mut out = vec![0u8; n];
-        unsafe { dev_read(self.base.add(addr as usize), &mut out) };
+        for (i, c) in out.chunks_mut(mbox::STEP).enumerate() {
+            mbox::pass();
+            unsafe { dev_read(self.base.add(addr as usize + i * mbox::STEP), c) };
+        }
         Ok(out)
     }
     fn write(&mut self, addr: u32, data: &[u8]) -> Result<(), Fault> {
         guest::check(self.size, addr, data.len())?;
-        unsafe { dev_write(self.base.add(addr as usize), data) };
+        for (i, c) in data.chunks(mbox::STEP).enumerate() {
+            mbox::pass();
+            unsafe { dev_write(self.base.add(addr as usize + i * mbox::STEP), c) };
+        }
         if !self.dirty && !data.is_empty() {
             self.wr_bytes = self.wr_bytes.saturating_add(data.len() as u32);
             if self.wr.len() == mbox::MAX_WRITES || self.wr_bytes > mbox::WRITES_BYTES {
@@ -235,12 +242,15 @@ impl GuestMem for BrokerMem<'_> {
     fn size(&self) -> u32 {
         self.size
     }
+    // a request at a time, each after a look at the gate (D-091): no larger than a
+    // step then
     fn read(&mut self, addr: u32, n: usize) -> Result<Vec<u8>, Fault> {
         guest::check(self.size, addr, n)?;
         let mut out = Vec::with_capacity(n);
         let mut a = addr;
         while out.len() < n {
-            let k = (n - out.len()).min(mbox::DATA);
+            let k = (n - out.len()).min(if mbox::gated() { mbox::STEP } else { mbox::DATA });
+            mbox::pass();
             self.op(mbox::M_READ, a, k)?;
             out.extend_from_slice(&self.mb.m().data[..k]);
             a += k as u32;
@@ -249,9 +259,11 @@ impl GuestMem for BrokerMem<'_> {
     }
     fn write(&mut self, addr: u32, data: &[u8]) -> Result<(), Fault> {
         guest::check(self.size, addr, data.len())?;
-        for (i, c) in data.chunks(mbox::DATA).enumerate() {
+        let step = if mbox::gated() { mbox::STEP } else { mbox::DATA };
+        for (i, c) in data.chunks(step).enumerate() {
+            mbox::pass();
             self.mb.m().data[..c.len()].copy_from_slice(c);
-            self.op(mbox::M_WRITE, addr + (i * mbox::DATA) as u32, c.len())?;
+            self.op(mbox::M_WRITE, addr + (i * step) as u32, c.len())?;
         }
         Ok(())
     }
@@ -346,6 +358,7 @@ pub fn serve(mb: &Shared, slice: Option<Slice>, w: &std::sync::Mutex<Wasi>, aliv
             wait_input(fd);
             g
         });
+        mbox::pass();
         let mut w = w.lock().unwrap();
         let (r, dirty, wr) = match slice {
             Some(Slice(base, len)) if direct && size as u64 <= len => {
