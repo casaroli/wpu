@@ -999,8 +999,14 @@ impl Program {
             // A HALT that loses to a wait without a timeout (R2) is dropped too: the
             // context stays live, WAITING. A wait found at a tick while the context is
             // wanted (or the owner is stopped) is parked (`park_waiter`): waiting
-            // threads go before running ones, which get their slice (D-077).
+            // threads go before running ones, which get their slice (D-077). Waiting
+            // means idle (D-086): the same wait for a whole tick, nothing retired
+            // since (`still`). A thread that waits microseconds at a time (a ping-pong
+            // ring, a lock handed back and forth) is running, and is parked only when
+            // its slice is over: parking it would stop its partners until it got a
+            // context back, at a tick.
             let (mut halting, mut pausing, mut yielding) = (false, false, false);
+            let mut still: Option<(u64, Instant)> = None;
             while !self.wpu.wait_stop(self.ctx, TICK) {
                 let st = self.reg(r::STATE);
                 if halting || host.cancelled() {
@@ -1018,7 +1024,15 @@ impl Program {
                 }
                 if st == S_WAITING {
                     (pausing, yielding) = (false, false);
-                    if (host.paused() || host.contended())
+                    let n = self.retired();
+                    let idle = match still {
+                        Some((n0, t0)) if n0 == n => t0.elapsed() >= TICK,
+                        _ => {
+                            still = Some((n, Instant::now()));
+                            false
+                        }
+                    };
+                    if (host.paused() || host.contended() && (idle || self.since.elapsed() >= SLICE))
                         && let Some(o) = self.park_waiter(host)? {
                         return Ok(o);
                     }

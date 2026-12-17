@@ -6,12 +6,15 @@
 # it only when it starts; the script puts the daemon's value back at the end.
 #
 #   bash quantum_study.sh [ROUNDS] [QUANTUM ...]      default: 3 rounds, 256 1024 4096
+#   ONLY=REGEX bash quantum_study.sh ...               only the programs it matches,
+#                                                      and no latency part
 #
 # Per program and quantum: the best wall time of ROUNDS runs and the core's switches
 # in that run. Then the host-call latency: writes.wasm (2,000 fd_write calls) alone
 # and beside seven spin.wasm (busy contexts), per call: less nop.wasm (an empty
 # _start), so that wpu-run's start and the load do not count.
 set -u
+ONLY=${ONLY:-}
 R=${1:-3}
 shift || true
 QS=${*:-256 1024 4096}
@@ -21,17 +24,20 @@ reg() { local v; v=$(sudo ./pm $((WPU + $1)) ${2:-} | awk '{print $2}'); echo $(
 Q0=$(reg 0x030)
 trap 'reg 0x030 $Q0 > /dev/null; kill ${SPIN[@]:-} 2> /dev/null' EXIT
 
+# Rust's threads take 2 MiB stacks from memory.grow: more than the default share of
+# memory (232 pages on the board), so those ask for 32 MiB, as tools/demo/threads.sh
+RUST="wpu-run --pages 512"
 PROGS=(
-    "lockbench.wasm heavy 8 200000"
-    "lockbench.wasm light 8 200000"
-    "lockbench.wasm pingpong 2 100000"
-    "pthreads.wasm 8 200000"
-    "threads.wasm 8 100000"
-    "rayonbench.wasm sum 8 200000"
-    "rayonbench.wasm sort 8 100000"
-    "rayonbench.wasm rw 8 2000"
-    "rayonbench.wasm spin 8 2000"
-    "rayonbench.wasm cas 8 5000"
+    "./lockbench.wasm heavy 8 200000"
+    "./lockbench.wasm light 8 200000"
+    "./lockbench.wasm pingpong 2 100000"
+    "./pthreads.wasm 8 200000"
+    "$RUST ./threads.wasm 8 100000"
+    "$RUST ./rayonbench.wasm sum 8 200000"
+    "$RUST ./rayonbench.wasm sort 8 100000"
+    "$RUST ./rayonbench.wasm rw 8 200000"
+    "$RUST ./rayonbench.wasm spin 8 200000"
+    "$RUST ./rayonbench.wasm cas 8 500000"
 )
 
 now() { date +%s.%N; }
@@ -42,7 +48,7 @@ one() {
     local best= bsw= i t0 t1 s0 s1 dt
     for ((i = 0; i < R; i++)); do
         s0=$(reg 0x044); t0=$(now)
-        ./"$@" > /tmp/qs.out 2> /tmp/qs.err
+        "$@" > /tmp/qs.out 2> /tmp/qs.err
         t1=$(now); s1=$(reg 0x044)
         grep -q correct /tmp/qs.out || { echo "WRONG: $*: $(cat /tmp/qs.out /tmp/qs.err)" >&2; return 1; }
         dt=$(sub "$t1" "$t0")
@@ -53,11 +59,12 @@ one() {
     echo "$best $bsw"
 }
 
-printf '%-34s' program
+printf '%-52s' program
 for q in $QS; do printf ' %16s' "Q=$q s/switches"; done
 echo
 for p in "${PROGS[@]}"; do
-    printf '%-34s' "$p"
+    [ -n "$ONLY" ] && [[ ! $p =~ $ONLY ]] && continue
+    printf '%-52s' "$p"
     for q in $QS; do
         reg 0x030 "$q" > /dev/null
         r=$(one $p) || r="FAIL -"
@@ -66,6 +73,7 @@ for p in "${PROGS[@]}"; do
     echo
 done
 
+[ -n "$ONLY" ] && exit 0
 echo
 # best wall time of R runs (s)
 best_of() {
