@@ -1212,12 +1212,37 @@ impl Program {
                     let v = self.rd64_block(self.region(P_STACK), ft.results.len());
                     return Ok(Outcome::Done(v.iter().zip(&ft.results).map(|(v, t)| v & vmask(*t)).collect()));
                 }
-                S_TRAPPED => return Ok(Outcome::Trap { code: self.reg(r::TRAP), pc: self.reg(r::TRAP_PC) }),
+                S_TRAPPED => {
+                    let (code, pc) = (self.reg(r::TRAP), self.reg(r::TRAP_PC));
+                    if std::env::var_os("WPU_TRAP_STACK").is_some() {
+                        eprintln!("{}", self.stack_report(pc));
+                    }
+                    return Ok(Outcome::Trap { code, pc });
+                }
                 S_HALTED => return Ok(Outcome::Halted),
                 S_PREEMPTED => return Ok(Outcome::Preempted),
                 _ => return Err(format!("context {}: unexpected state {st}", self.ctx)),
             }
         }
+    }
+
+    /// The call stack at a trap (WPU_TRAP_STACK, for debugging): its depth, and the Wasm
+    /// functions it goes through, innermost (the one at `pc`) first.
+    fn stack_report(&self, pc: u32) -> String {
+        let csp = self.reg(r::CSP) as usize;
+        let es = self.rd64_block(self.region(P_CSTACK), csp.min(self.sizes[P_CSTACK] as usize));
+        let mut f: Vec<(u32, u32)> = self.img.funcs.iter().map(|f| (f.entry_pc, f.wasm_index)).collect();
+        f.sort_unstable();
+        let of = |pc: u32| match f.partition_point(|e| e.0 <= pc) {
+            _ if pc == u32::MAX => "host".to_string(),
+            0 => format!("?{pc:#x}"),
+            i => f[i - 1].1.to_string(),
+        };
+        let mut chain = vec![of(pc)];
+        chain.extend(es.iter().rev().map(|&e| of(e as u32)));
+        format!("[trap ctx {} slot {}] call stack {csp} deep (limit {}), operand stack {} of {} slots, functions \
+                 innermost first: {}", self.ctx, self.slot, self.sizes[P_CSTACK], self.reg(r::SP),
+                self.sizes[P_STACK], chain.join(" "))
     }
 
     /// Start the context: `cmd` is INVOKE, RESUME or WAKE. Under `world` read, so no
