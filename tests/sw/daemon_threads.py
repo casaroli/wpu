@@ -210,6 +210,27 @@ TRAP_THREAD = f"""
 )
 """
 
+# Main waits for good on [0] while two threads want the one context left (on two
+# contexts): the manager parks main's wait, its address in the notify filter (D-085),
+# to run the second thread, which ends the program (7) while the first spins. Main's
+# wait is still kept then: the program's end gives its address back to the filter,
+# which other programs share (the daemon says at idle if entries are left).
+EXIT_PARKED = f"""
+(module
+  {SPAWN}
+  {EXIT}
+  (memory (export "memory") 1 1 shared)
+  (func (export "wasi_thread_start") (param $tid i32) (param $i i32)
+    (if (local.get $i) (then (call $exit (i32.const 7))))
+    (loop $l (br $l)))
+  (func (export "_start")
+    (drop (call $spawn (i32.const 0)))
+    (drop (call $spawn (i32.const 1)))
+    (drop (memory.atomic.wait32 (i32.const 0) (i32.const 0) (i64.const -1)))
+    (call $exit (i32.const 1)))
+)
+"""
+
 # _start returns while a thread spins: the program ends (0), the thread with it.
 RETURN = f"""
 (module
@@ -231,6 +252,7 @@ PROGRAMS: dict[str, tuple[str, int, str]] = {
     "t_grow": (GROW, 0, ""),
     "t_many": (MANY, 0, ""),
     "t_exit": (EXIT_THREAD, 7, ""),
+    "t_exit_parked": (EXIT_PARKED, 7, ""),
     "t_trap": (TRAP_THREAD, 128, "UNREACHABLE"),
     "t_return": (RETURN, 0, ""),
 }

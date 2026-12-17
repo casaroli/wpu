@@ -410,3 +410,16 @@ impl Group {
         self.mem.store(v, Ordering::Release);
     }
 }
+
+impl Drop for Group {
+    /// The program is over: the waits still kept (a thread that never came back from
+    /// one: the main thread, when another ends the program or the client is killed)
+    /// give their addresses back to the notify filter, which other programs share.
+    /// SWAIT bits went with the contexts (`hold`).
+    fn drop(&mut self) {
+        let kept = std::mem::take(&mut self.st.get_mut().unwrap().kept);
+        for k in kept.iter().filter(|k| k.parked && k.kw) {
+            self.wpu.kw_remove(k.pa);
+        }
+    }
+}

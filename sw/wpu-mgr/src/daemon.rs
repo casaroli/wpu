@@ -229,10 +229,14 @@ impl Slots {
         self.cv.notify_all();
     }
 
-    /// A live program ended.
-    fn leave(&self) {
+    /// A live program ended. `idle` runs, the lock held, if it was the last one (no
+    /// program can become live meanwhile).
+    fn leave(&self, idle: impl FnOnce()) {
         let mut g = self.st.lock().unwrap();
         g.alive -= 1;
+        if g.alive == 0 {
+            idle();
+        }
         drop(g);
         self.cv.notify_all();
     }
@@ -667,7 +671,13 @@ fn serve_client(wpu: &Arc<Wpu>, slots: &Arc<Slots>, mut s: UnixStream, who: &str
     if let Some(c) = held {
         slots.give_back(c);
     }
-    slots.leave();
+    // the notify filter holds only live programs' waits: with none live, it is empty
+    slots.leave(|| {
+        let n = wpu.kw_in_use();
+        if n > 0 {
+            eprintln!("wpu-mgrd: notify filter: {n} entries left with no program live");
+        }
+    });
     r
 }
 

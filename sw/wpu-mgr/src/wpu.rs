@@ -250,6 +250,11 @@ impl Wpu {
         true
     }
 
+    /// Entries of the notify filter in use.
+    pub fn kw_in_use(&self) -> usize {
+        self.kw.lock().unwrap().iter().filter(|e| e.1 > 0).count()
+    }
+
     /// One wait fewer kept on `pa`; the filter drops the address with the last.
     pub fn kw_remove(&self, pa: u32) {
         let mut k = self.kw.lock().unwrap();

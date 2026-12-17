@@ -466,8 +466,8 @@ async def daemon_threads(dut):
                     time.sleep(0.1)
                 # WPU_THREADS_ONLY=a,b: only those (pthreads among them), each alone
                 only = [x for x in os.environ.get("WPU_THREADS_ONLY", "").split(",") if x]
-                order = ["t_timed", "t_return", "t_exit", "t_trap", "t_timed_notify", "t_wake", "t_grow",
-                         "t_many"]
+                order = ["t_timed", "t_return", "t_exit", "t_exit_parked", "t_trap", "t_timed_notify",
+                         "t_wake", "t_grow", "t_many"]
                 for name in order:
                     if only and name not in only:
                         continue
@@ -498,6 +498,7 @@ async def daemon_threads(dut):
         for ln in log:
             dut._log.info(ln)
         bad += [("swap", ln) for ln in log if ln.startswith("[swap]") and not ln.endswith(": ok")]
+        bad += [("filter", ln) for ln in log if "notify filter:" in ln]   # entries left over
         ended = [ln for ln in log if "ended:" in ln]
         if not only_one() and not any("waits kept" in ln and " 0 waits kept" not in ln for ln in ended):
             bad.append(("no wait was kept", ended))
