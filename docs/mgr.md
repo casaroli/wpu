@@ -27,7 +27,7 @@ sudo ./wpu-mgr run [--env K=V] [--stdin F|-] [--pages N] [--fuel N] [--stats] pr
 | `src/worker.rs` | the worker process: WASI for one tenant, its sandbox, its view of memory |
 | `src/main.rs` | `info`, `run`, `demo` (the R1 demo), `bench`, `daemon`, `exec`; `--inproc` keeps WASI in the manager |
 | `src/daemon.rs` | wpu-mgrd (D-069): the socket, the protocol, a program's threads |
-| `src/sched.rs` | which programs' threads hold the contexts: the queue, turns and handoffs (D-087) |
+| `src/sched.rs` | which programs' threads hold the contexts: the queue, turns and handoffs (D-087); isolation between programs (`--isolate`, D-089) |
 | `src/client.rs` | wpu-run (D-069): conversion cache, the request, the sandbox, serving WASI |
 | `src/irq.rs` | the stop interrupt (UIO): spin, then sleep |
 
@@ -252,6 +252,15 @@ with the paths the board no longer takes (memory through the mailbox).
   waiting for stdin give their contexts away, and Ctrl-Z parks a program while
   others wait. With `WPU_SWAP_CHECK` set the daemon reads back every swap-in and
   logs any difference (the simulation test does).
+- **Isolation (D-089, proposed):** `--isolate turns` or `slots` (default `off`; the
+  service reads `WPU_MGRD_ARGS` from `/etc/default/wpu-mgrd`) runs one program at a
+  time, its threads on every context; both caches are emptied and the notify filter
+  handed over when another program gets the core, and turns start 5 ms after a
+  100 ms boundary, so a program cannot tell from the cache or the clock what another
+  does with them. In `slots` a program keeps the core to the boundary even when its
+  threads all wait, so not even its pauses show. A program that starts waits for the
+  boundary (`r2.md` §10 has the measurements and the cost). `WPU_SCHED_TRACE` logs
+  the turns.
 - **Threads (R2, D-077, D-080):** a program that imports `wasi.thread-spawn` runs
   each thread in a context of its own, from an OS thread of the daemon, up to 32
   threads (`wpu-run --threads N`). A program asks for a context for each thread

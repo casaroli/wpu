@@ -399,8 +399,11 @@ impl Host for ClientHost {
                 s.give_back(id, c);
             }
         };
-        crate::broker::call(&self.mb, prog.mapped, &mut self.memops, idx, args, mem, &|| !prog.gone(), &mut idle)
-            .unwrap_or_else(|| HostResult::Fail("the program's process ended".into()))
+        mem.waker(Some(self.mb.state_addr()));
+        let r = crate::broker::call(&self.mb, prog.mapped, &mut self.memops, idx, args, mem, &|| !prog.gone(),
+                                    &mut idle);
+        mem.waker(None);
+        r.unwrap_or_else(|| HostResult::Fail("the program's process ended".into()))
     }
     fn cancelled(&mut self) -> bool {
         self.prog.gone()
@@ -462,6 +465,7 @@ pub fn main(wpu: Arc<Wpu>, mut a: Vec<String>) -> Result<u8, String> {
     let mut nctx = wpu.nctx;
     let mut alive: Option<u32> = None;
     let mut user = Some(USER.to_string());
+    let mut iso = crate::sched::Isolation::Off;
     while let Some(f) = a.first().cloned() {
         a.remove(0);
         let mut val = || if a.is_empty() { Err(format!("{f} needs a value")) } else { Ok(a.remove(0)) };
@@ -472,6 +476,12 @@ pub fn main(wpu: Arc<Wpu>, mut a: Vec<String>) -> Result<u8, String> {
             "--contexts" => nctx = val()?.parse::<u32>().map_err(|_| "--contexts N")?.clamp(1, wpu.nctx),
             "--alive" => alive = Some(val()?.parse::<u32>().map_err(|_| "--alive N")?.max(1)),
             "--user" => user = Some(val()?).filter(|u| u != "-"),
+            "--isolate" => iso = match val()?.as_str() {
+                "off" => crate::sched::Isolation::Off,
+                "turns" => crate::sched::Isolation::Turns,
+                "slots" => crate::sched::Isolation::Slots,
+                _ => return Err("--isolate off|turns|slots".into()),
+            },
             _ => return Err(format!("daemon: unknown option {f}")),
         }
     }
@@ -540,13 +550,22 @@ pub fn main(wpu: Arc<Wpu>, mut a: Vec<String>) -> Result<u8, String> {
     };
     let share = ((avail / alive as u64 / 65536) as u32).clamp(1, 65536);
     notify_ready();
-    let w = wpu.clone();
-    let sched = Arc::new(Sched::new(nctx, alive as usize, Box::new(move |c| w.poke(c))));
+    let (w, w2) = (wpu.clone(), wpu.clone());
+    let sched = Arc::new(Sched::new(nctx, alive as usize, Box::new(move |c| w.poke(c)), iso,
+                                    Box::new(move |id| {
+                                        w2.flush_caches();
+                                        w2.kw_show(id);
+                                    })));
     eprintln!("wpu-mgrd: {nctx} contexts, {alive} live programs, {share} pages (64 KiB) of memory each by default, \
-               {} memory, socket {path}, {}, {}",
+               {} memory, socket {path}, {}, {}{}",
               if wpu.t.code_area().is_some() { "own buffer per program (dma-buf)" } else { "carved" },
               if wpu.irq.get().is_some() { format!("stop interrupt (spin {spin_us} us)") } else { "polling".into() },
-              match &ran_as { Some(u) => format!("running as {u}"), None => format!("uid {}", unsafe { libc::geteuid() }) });
+              match &ran_as { Some(u) => format!("running as {u}"), None => format!("uid {}", unsafe { libc::geteuid() }) },
+              match iso {
+                  crate::sched::Isolation::Off => "",
+                  crate::sched::Isolation::Turns => ", programs isolated in turns",
+                  crate::sched::Isolation::Slots => ", programs isolated in fixed slots",
+              });
     for c in l.incoming() {
         let Ok(s) = c else { continue };
         let (wpu, sched) = (wpu.clone(), sched.clone());
@@ -650,6 +669,21 @@ fn serve_client(wpu: &Arc<Wpu>, sched: &Arc<Sched>, mut s: UnixStream, who: &str
 
 /// Run one client's program from context `ctx`; also returns the context it holds at
 /// the end (another one, or none, if it was swapped, D-072).
+/// A program's turns, for its host calls (isolation, D-089).
+struct SchedTurn {
+    sched: Arc<Sched>,
+    id: u64,
+}
+
+impl crate::wpu::Turn for SchedTurn {
+    fn elsewhere(&self) -> bool {
+        self.sched.elsewhere(self.id)
+    }
+    fn defer_flush(&self) -> bool {
+        self.sched.defer_flush(self.id)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run(wpu: &Arc<Wpu>, sched: &Arc<Sched>, id: u64, img: Image, ctx: u32, max_pages: u32, threads: usize,
        s: &mut UnixStream, who: &str) -> (Result<(), String>, Option<u32>) {
@@ -682,6 +716,9 @@ fn run(wpu: &Arc<Wpu>, sched: &Arc<Sched>, id: u64, img: Image, ctx: u32, max_pa
             Err(e) => return (reply(s, 1, ctx, &e, &[]), Some(ctx)),
         }
     };
+    if sched.isolation() != crate::sched::Isolation::Off {
+        let _ = p.group().iso.set((id, Arc::new(SchedTurn { sched: sched.clone(), id })));
+    }
     let own = p.own_mem().is_some();
     if own {
         sched.with_mem.fetch_add(1, Ordering::AcqRel);

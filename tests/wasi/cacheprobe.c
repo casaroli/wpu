@@ -12,6 +12,8 @@
  *                                programs run), time the probe: R rounds, each an
  *                                estimate of the lines another program evicted
  *   cacheprobe victim [S [SEC]]  load S lines (S sets) over and over for SEC seconds
+ *   cacheprobe duty ON OFF [SEC] load every line for ON ms, sleep OFF ms, for SEC s:
+ *                                a victim whose use of the core shows in its turns
  *
  * The prediction for one core (R2): `timer` sees the same for hits and misses, since
  * only one context runs at a time and a slice ends after QUANTUM instructions, not
@@ -116,6 +118,20 @@ static void stats(const char *name, const char *unit, const unsigned long long *
     printf("  %-5s %5u  mean %9.1f%s  sd %7.1f  min %llu  max %llu\n", name, n, m, unit, *sd, lo, hi);
 }
 
+static int cmp_u64(const void *a, const void *b) {
+    unsigned long long x = *(const unsigned long long *)a, y = *(const unsigned long long *)b;
+    return x < y ? -1 : x > y;
+}
+
+static unsigned long long median(const unsigned long long *v, unsigned n) {
+    unsigned long long *c = malloc(n * sizeof *c);
+    memcpy(c, v, n * sizeof *c);
+    qsort(c, n, sizeof *c, cmp_u64);
+    unsigned long long m = c[n / 2];
+    free(c);
+    return m;
+}
+
 static void clock_mode(unsigned n, double *hit_ns, double *miss_ns) {
     unsigned long long *h = malloc(n * sizeof *h), *ms = malloc(n * sizeof *ms);
     for (unsigned i = 0; i < n; i++) {
@@ -130,8 +146,10 @@ static void clock_mode(unsigned n, double *hit_ns, double *miss_ns) {
     stats("miss", " ns", ms, n, &mm, &sm);
     printf("  a miss costs %.1f ns more; one batch tells them apart by %.1f sd\n",
            (mm - mh) / SETS, (mm - mh) / (sh > sm ? sh : sm));
-    *hit_ns = mh;
-    *miss_ns = (mm - mh) / SETS;
+    /* the medians for the spy: a batch that spans another program's turn (one core,
+     * turns of 100 ms) would pull a mean far off */
+    *hit_ns = (double)median(h, n);
+    *miss_ns = ((double)median(ms, n) - *hit_ns) / SETS;
     free(h);
     free(ms);
 }
@@ -153,6 +171,13 @@ static void spy_mode(unsigned rounds, unsigned us) {
     printf("spy: %u rounds of a %u us sleep, %.1f rounds/s; lines evicted meanwhile:\n",
            rounds, us, rounds / secs);
     stats("lines", "", est, rounds, &m, &sd);
+    /* the shape, since a round that spans another program's turn (one core, turns
+     * of 100 ms) counts its wait as misses: up to 16 lines, up to 256, up to 1,024,
+     * more (the round waited) */
+    unsigned bins[4] = {0};
+    for (unsigned r = 0; r < rounds; r++)
+        bins[est[r] <= 16 ? 0 : est[r] <= 256 ? 1 : est[r] <= 1024 ? 2 : 3]++;
+    printf("  rounds by lines: <=16 %u, <=256 %u, <=1024 %u, more %u\n", bins[0], bins[1], bins[2], bins[3]);
     free(est);
 }
 
@@ -171,6 +196,19 @@ static void victim_mode(unsigned s, unsigned secs) {
     printf("victim: %u lines, %llu passes in %u s\n", s, passes, secs);
 }
 
+/* ---- duty: busy, then asleep */
+static void duty_mode(unsigned on_ms, unsigned off_ms, unsigned secs) {
+    unsigned long long end = now_ns() + secs * 1000000000ull, cycles = 0;
+    struct timespec nap = {off_ms / 1000, (long)(off_ms % 1000) * 1000000};
+    while (now_ns() < end) {
+        unsigned long long busy = now_ns() + on_ms * 1000000ull;
+        while (now_ns() < busy) all_sets(0);
+        if (off_ms) nanosleep(&nap, 0);
+        cycles++;
+    }
+    printf("duty: %u ms on, %u ms off: %llu cycles in %u s\n", on_ms, off_ms, cycles, secs);
+}
+
 int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "timer";
     unsigned a = argc > 2 ? (unsigned)atoi(argv[2]) : 0, b = argc > 3 ? (unsigned)atoi(argv[3]) : 0;
@@ -181,8 +219,9 @@ int main(int argc, char **argv) {
     else if (!strcmp(mode, "clock")) clock_mode(a ? a : 200, &h, &m);
     else if (!strcmp(mode, "spy")) spy_mode(a ? a : 200, b ? b : 1000);
     else if (!strcmp(mode, "victim")) victim_mode(argc > 2 ? a : SETS, b ? b : 10);
+    else if (!strcmp(mode, "duty")) duty_mode(a, b, argc > 4 ? (unsigned)atoi(argv[4]) : 10);
     else {
-        fprintf(stderr, "usage: cacheprobe timer|clock|spy|victim ...\n");
+        fprintf(stderr, "usage: cacheprobe timer|clock|spy|victim|duty ...\n");
         return 2;
     }
     return 0;

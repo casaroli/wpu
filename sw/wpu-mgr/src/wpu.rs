@@ -159,12 +159,38 @@ pub struct Wpu {
     port: Mutex<()>,
     /// SWAIT, one bit per context (threads, D-076): held while changing it
     pub swait: Mutex<u32>,
-    /// the notify filter (VERSION 10): (address, kept waits on it) per KW register;
-    /// 0 waits: free
-    kw: Mutex<Vec<(u32, u32)>>,
+    /// the notify filter (VERSION 10)
+    kw: Mutex<Kw>,
     /// contexts whose driving thread is asked to look again now (D-087: its program's
     /// turn is over, or another of its threads wants a context): `wait_stop` returns
     pokes: std::sync::atomic::AtomicU32,
+    /// per context: the futex its driving thread waits on in a host call (the
+    /// mailbox's state word), which a poke wakes too; 0: none
+    wakers: Mutex<Vec<usize>>,
+}
+
+/// The notify filter, kept by the manager: the addresses where it keeps waits, and
+/// which of them are in the KW registers.
+struct Kw {
+    /// (address, waits kept on it, program)
+    waits: Vec<(u32, u32, u64)>,
+    /// per KW register: the address in it, and its program
+    regs: Vec<Option<(u32, u64)>>,
+    /// the program whose addresses are in the registers (0: every program's, without
+    /// isolation)
+    shown: u64,
+}
+
+/// What a program's host calls need from the scheduler with isolation (D-089): a
+/// call that blocked went on without the program's contexts, and it may end while
+/// another program has the core.
+pub trait Turn: Send + Sync {
+    /// Another program has the core now.
+    fn elsewhere(&self) -> bool;
+    /// The program's memory changed in DDR, not through the caches: true if both are
+    /// emptied before its next turn (it does not have the core now); false if it
+    /// has it (invalidate now).
+    fn defer_flush(&self) -> bool;
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -253,36 +279,93 @@ impl Wpu {
             .map(|(i, &s)| Pool { size: s, align: match i { P_CODE => 4, P_MEM => PAGE as u32, _ => 1 }, used: vec![] })
             .collect();
         Ok(Wpu { nctx, caps, t, sh: Mutex::new(Shared { pools, code: HashMap::new() }), irq: Default::default(),
-                 port: Mutex::new(()), swait: Mutex::new(0), kw: Mutex::new(vec![(0, 0); nkw as usize]),
-                 pokes: Default::default() })
+                 port: Mutex::new(()), swait: Mutex::new(0),
+                 kw: Mutex::new(Kw { waits: Vec::new(), regs: vec![None; nkw as usize], shown: 0 }),
+                 pokes: Default::default(), wakers: Mutex::new(vec![0; nctx as usize]) })
     }
 
     /// A kept wait's address into the notify filter (VERSION 10), shared by every wait
-    /// kept on it. False: the filter is full (the caller falls back to SWAIT).
-    pub fn kw_add(&self, pa: u32) -> bool {
+    /// kept on it; `tag`: the program (0 for every program without isolation), whose
+    /// addresses take up to NKW entries. In the filter now if its program's are shown
+    /// (`kw_show`). False: the program's entries are all taken (the caller falls back
+    /// to SWAIT).
+    pub fn kw_add(&self, pa: u32, tag: u64) -> bool {
         let mut k = self.kw.lock().unwrap();
-        if let Some(e) = k.iter_mut().find(|e| e.1 > 0 && e.0 == pa) {
+        if let Some(e) = k.waits.iter_mut().find(|e| e.0 == pa && e.2 == tag) {
             e.1 += 1;
             return true;
         }
-        let Some(i) = k.iter().position(|e| e.1 == 0) else { return false };
-        k[i] = (pa, 1);
-        self.t.write(REG | (g::KW + 4 * i as u32), pa | 1);
+        if k.waits.iter().filter(|e| e.2 == tag).count() >= k.regs.len() {
+            return false;
+        }
+        k.waits.push((pa, 1, tag));
+        if k.shown == tag {
+            let i = k.regs.iter().position(|r| r.is_none()).expect("a register for each shown address");
+            k.regs[i] = Some((pa, tag));
+            self.t.write(REG | (g::KW + 4 * i as u32), pa | 1);
+        }
         true
     }
 
-    /// Entries of the notify filter in use.
+    /// Addresses in the notify filter, every program's.
     pub fn kw_in_use(&self) -> usize {
-        self.kw.lock().unwrap().iter().filter(|e| e.1 > 0).count()
+        self.kw.lock().unwrap().waits.len()
     }
 
     /// One wait fewer kept on `pa`; the filter drops the address with the last.
-    pub fn kw_remove(&self, pa: u32) {
+    pub fn kw_remove(&self, pa: u32, tag: u64) {
         let mut k = self.kw.lock().unwrap();
-        if let Some(i) = k.iter().position(|e| e.1 > 0 && e.0 == pa) {
-            k[i].1 -= 1;
-            if k[i].1 == 0 {
+        let Some(j) = k.waits.iter().position(|e| e.0 == pa && e.2 == tag) else { return };
+        k.waits[j].1 -= 1;
+        if k.waits[j].1 > 0 {
+            return;
+        }
+        k.waits.swap_remove(j);
+        if let Some(i) = k.regs.iter().position(|r| *r == Some((pa, tag))) {
+            k.regs[i] = None;
+            self.t.write(REG | (g::KW + 4 * i as u32), 0);
+        }
+    }
+
+    /// With isolation (D-089): the filter holds program `tag`'s addresses alone from
+    /// now on (its turn starts; none of the others' contexts runs, so no notify of
+    /// theirs can need theirs), so how many the others keep does not change how many
+    /// it may.
+    pub fn kw_show(&self, tag: u64) {
+        let mut k = self.kw.lock().unwrap();
+        if k.shown == tag {
+            return;
+        }
+        k.shown = tag;
+        for i in 0..k.regs.len() {
+            if k.regs[i].is_some_and(|r| r.1 != tag) {
+                k.regs[i] = None;
                 self.t.write(REG | (g::KW + 4 * i as u32), 0);
+            }
+        }
+        let mine: Vec<u32> = k.waits.iter().filter(|e| e.2 == tag).map(|e| e.0).collect();
+        for pa in mine {
+            if k.regs.contains(&Some((pa, tag))) {
+                continue;
+            }
+            let i = k.regs.iter().position(|r| r.is_none()).expect("a register for each shown address");
+            k.regs[i] = Some((pa, tag));
+            self.t.write(REG | (g::KW + 4 * i as u32), pa | 1);
+        }
+    }
+
+    /// Empty both caches (isolation, D-089): the write buffer drains, every line of
+    /// both is invalidated, and this returns once both are idle again, so the next
+    /// program starts with none of the last one's lines. About 10 us (1,024 lines).
+    pub fn flush_caches(&self) {
+        let t = &self.t;
+        t.barrier();
+        t.write(REG | g::MCACHE, 1);
+        let c0 = t.read(REG | g::CYC_LO);
+        while t.read(REG | g::MCACHE) & 1 == 0 || t.read(REG | g::ICACHE) & 1 == 0 {
+            if t.read(REG | g::CYC_LO).wrapping_sub(c0) > DRAIN_CYCLES {
+                eprintln!("wpu-mgrd: the caches did not come back idle after the invalidation");
+                break;
             }
         }
     }
@@ -328,6 +411,23 @@ impl Wpu {
         self.pokes.fetch_or(1 << ctx, std::sync::atomic::Ordering::SeqCst);
         if let Some(i) = self.irq.get() {
             i.wake();
+        }
+        // in a host call: woken where it waits (under the lock, so the word is still
+        // there: the thread clears it before its call returns)
+        let w = self.wakers.lock().unwrap();
+        if let Some(&a) = w.get(ctx as usize) && a != 0 {
+            unsafe {
+                libc::syscall(libc::SYS_futex, a as *const std::sync::atomic::AtomicU32, libc::FUTEX_WAKE, i32::MAX,
+                              0, 0, 0);
+            }
+        }
+    }
+
+    /// The thread driving `ctx` waits in a host call on the futex at `word` (0: no
+    /// longer).
+    fn set_waker(&self, ctx: u32, word: usize) {
+        if let Some(w) = self.wakers.lock().unwrap().get_mut(ctx as usize) {
+            *w = word;
         }
     }
 
@@ -1572,7 +1672,14 @@ impl Program {
             (r, t)
         };
         let (r, t_done) = r;
-        // parked while the call blocked (D-072): back into a context for the results
+        // the program's turn ended during the call, or this thread has had the context
+        // for SLICE and a sibling waits: out of it now, as RUNNING would be (a program
+        // that calls the host over and over is seldom RUNNING when its turn ends)
+        if !self.is_parked() && (host.releasing() || self.since.elapsed() >= SLICE && host.siblings_wait()) {
+            self.park_out(host, false)?;
+        }
+        // parked while the call blocked (D-072), or just now: back into a context for
+        // the results
         if self.is_parked() && !self.park_in(host)? {
             return Ok(Some(Outcome::Halted));
         }
@@ -1677,6 +1784,9 @@ pub struct Mem<'a> {
     size: u32,
     direct: Option<bool>, // None: not decided yet
     dirty: bool,
+    /// isolation (D-089): parked while another program has the core, so the access
+    /// leaves the WPU alone (DDR only, the caches emptied before its next turn)
+    aside: bool,
 }
 
 /// How long to wait for the write buffer, in WPU cycles (2 ms at 100 MHz). Counted
@@ -1686,16 +1796,27 @@ const DRAIN_CYCLES: u32 = 200_000;
 impl<'a> Mem<'a> {
     fn begin(p: &'a mut Program) -> Mem<'a> {
         let size = p.reg(r::MEM);
-        Mem { p, size, direct: None, dirty: false }
+        Mem { p, size, direct: None, dirty: false, aside: false }
     }
 
     /// Park the program while its host call blocks (D-072); the call goes on (memory
     /// stays where it is) and the program gets a context back before its results.
     pub fn park(&mut self) -> Result<u32, String> {
+        if !self.p.is_parked() {
+            self.p.wpu.set_waker(self.p.ctx, 0);
+        }
         self.p.park()
     }
     pub fn is_parked(&self) -> bool {
         self.p.is_parked()
+    }
+    /// The thread waits in its host call on the futex at `word` (None: it no longer
+    /// does): a poke of its context wakes it there too (`Wpu::poke`), so it sees at
+    /// once that its program's turn is over.
+    pub fn waker(&mut self, word: Option<usize>) {
+        if !self.p.is_parked() {
+            self.p.wpu.set_waker(self.p.ctx, word.unwrap_or(0));
+        }
     }
     /// Profiling (WPU_PROFILE): stage `i` took since `t0`, or `ns`.
     pub fn prof_add(&mut self, i: usize, t0: Instant) -> Instant {
@@ -1727,6 +1848,15 @@ impl<'a> Mem<'a> {
             // tests: every access through the host port
             self.direct = Some(false);
             return false;
+        }
+        // isolation: another program's turn. None of this program's lines is in the
+        // caches (they were emptied when that turn began) and none of its writes is
+        // in the buffer, so DDR is current; neither the drain (as long as that
+        // program's writes take) nor the port (which fills lines) is used
+        if self.p.is_parked() && self.p.group().iso.get().is_some_and(|t| t.1.elsewhere()) {
+            self.aside = true;
+            self.direct = Some(true);
+            return true;
         }
         let t = &self.p.wpu.t;
         // a zero fill (loading, memory.grow) still running would overwrite what we
@@ -1794,6 +1924,10 @@ impl<'a> Mem<'a> {
         if n == 0 {
             return Ok(());
         }
+        if self.aside {
+            self.dirty = true;
+            return Ok(());
+        }
         // exactly those bytes from DDR (the worker's stores completed before it
         // answered), with byte enables at the edges: the rest of a word may be another
         // thread's store, which a whole-word write would undo (D-079)
@@ -1807,6 +1941,9 @@ impl<'a> Mem<'a> {
     /// Make direct writes visible to the core: complete them, then invalidate the
     /// cache (it blocks new requests until it has started, so RESUME is safe).
     fn end(self) {
+        if self.dirty && self.aside && self.p.group().iso.get().is_some_and(|t| t.1.defer_flush()) {
+            return;
+        }
         if self.dirty {
             let t = &self.p.wpu.t;
             t.barrier();

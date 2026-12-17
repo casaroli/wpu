@@ -1,6 +1,8 @@
 # wpu-mgrd (D-069): loads the WPU bitstream and owns the WPU; programs started as
 # ./prog.wasm (binfmt_misc -> wpu-run) connect to /run/wpu/wpu.sock. It starts as
 # root to open the WPU, then runs as the user wpu (install.sh creates it).
+# Options for the daemon (`wpu-mgr` without arguments lists them) go in /etc/default/wpu-mgrd as
+# WPU_MGRD_ARGS, e.g. WPU_MGRD_ARGS="--isolate slots" (D-089).
 [Unit]
 Description=WPU daemon (WebAssembly Processing Unit)
 After=local-fs.target
@@ -10,7 +12,8 @@ Wants=wpu-binfmt.service
 Type=notify
 NotifyAccess=main
 ExecStartPre=/usr/local/lib/wpu/load-bit.sh
-ExecStart=/usr/local/bin/wpu-mgr daemon
+EnvironmentFile=-/etc/default/wpu-mgrd
+ExecStart=/usr/local/bin/wpu-mgr daemon $WPU_MGRD_ARGS
 Restart=on-failure
 RestartSec=2
 

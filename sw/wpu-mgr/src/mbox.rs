@@ -144,6 +144,11 @@ impl Shared {
         unsafe { &(*self.0).state }
     }
 
+    /// The state word's address: a futex wake there makes `wait_tick` tick at once.
+    pub fn state_addr(&self) -> usize {
+        self.state() as *const AtomicU32 as usize
+    }
+
     /// Hand the turn over: earlier writes to the mailbox (and to DDR) first.
     pub fn post(&self, s: u32) {
         barrier();

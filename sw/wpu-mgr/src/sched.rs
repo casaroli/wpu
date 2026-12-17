@@ -34,6 +34,26 @@ const MAX_QUEUE: usize = 64;
 const POLL: Duration = Duration::from_millis(10);
 /// How often it checks that its client is still there.
 const GONE_POLL: Duration = Duration::from_millis(100);
+/// With isolation, how long after a turn's end the next program's turn starts:
+/// longer than parking a program's contexts takes (25 to 330 us each), so the next
+/// program cannot tell from its start how long that took.
+const PAD: Duration = Duration::from_millis(5);
+/// With isolation, how late after a turn's boundary a thread that waits for the core
+/// may see it and still end the turn there (it wakes at the boundary, `next_deadline`)
+const GRACE: Duration = Duration::from_millis(2);
+
+/// Time isolation between programs (D-089, proposed; `wpu-mgr daemon --isolate`).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Isolation {
+    /// programs share the core; turns end only while programs wait (D-087)
+    Off,
+    /// the core runs one program at a time: both caches are emptied when another
+    /// program gets it, and its turn starts PAD after the last one's ended; a
+    /// program whose threads all give their contexts back gives its turn up
+    Turns,
+    /// as Turns, but a turn lasts SLICE whether the program's threads run or not
+    Slots,
+}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Ctx {
@@ -63,6 +83,9 @@ struct Prog {
     releasing: bool,
     /// turns it was asked to end
     turns: u64,
+    /// isolation: its memory changed in DDR while it was off the core; the caches are
+    /// emptied before its next turn
+    stale: bool,
 }
 
 struct St {
@@ -73,6 +96,12 @@ struct St {
     next: u64,
     /// programs that hold memory (they got a context once)
     alive: usize,
+    /// isolation: the program whose turn it is, the one whose turn it was last, when
+    /// the next turn may start, and when this one ends
+    owner: Option<u64>,
+    last: Option<u64>,
+    start_at: Option<Instant>,
+    turn_end: Option<Instant>,
 }
 
 pub struct Sched {
@@ -86,6 +115,12 @@ pub struct Sched {
     poke: Box<dyn Fn(u32) + Send + Sync>,
     slice: Duration,
     tick: Duration,
+    iso: Isolation,
+    /// PAD (shorter in tests)
+    pad: Duration,
+    /// with isolation, a program's turn starts: empty the core's caches and show its
+    /// addresses in the notify filter (`Wpu::flush_caches`, `Wpu::kw_show`)
+    flush: Box<dyn Fn(u64) + Send + Sync>,
 }
 
 /// Contexts `p` should be given now: one for each thread that waits for one, and,
@@ -97,26 +132,53 @@ fn need(p: &Prog, nctx: usize) -> usize {
     p.want.max(p.active.min(nctx).saturating_sub(p.held)).saturating_sub(p.reserved)
 }
 
+/// WPU_TRACE, or WPU_SCHED_TRACE for the scheduler alone.
 fn trace() -> bool {
-    crate::wpu::trace()
+    static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::wpu::trace() || *T.get_or_init(|| std::env::var_os("WPU_SCHED_TRACE").is_some())
 }
 
 impl Sched {
-    pub fn new(nctx: u32, max_alive: usize, poke: Box<dyn Fn(u32) + Send + Sync>) -> Sched {
-        Sched::with_times(nctx, max_alive, poke, crate::wpu::SLICE, crate::wpu::TICK)
+    pub fn new(nctx: u32, max_alive: usize, poke: Box<dyn Fn(u32) + Send + Sync>, iso: Isolation,
+               flush: Box<dyn Fn(u64) + Send + Sync>) -> Sched {
+        Sched::with_times(nctx, max_alive, poke, crate::wpu::SLICE, crate::wpu::TICK, iso, flush)
     }
 
     fn with_times(nctx: u32, max_alive: usize, poke: Box<dyn Fn(u32) + Send + Sync>, slice: Duration,
-                  tick: Duration) -> Sched {
+                  tick: Duration, iso: Isolation, flush: Box<dyn Fn(u64) + Send + Sync>) -> Sched {
         Sched {
             st: Mutex::new(St { ctx: vec![Ctx::Free; nctx as usize], progs: HashMap::new(), queue: VecDeque::new(),
-                                next: 1, alive: 0 }),
-            cv: Condvar::new(), max_alive, with_mem: Default::default(), poke, slice, tick,
+                                next: 1, alive: 0, owner: None, last: None, start_at: None, turn_end: None }),
+            cv: Condvar::new(), max_alive, with_mem: Default::default(), poke, slice, tick, iso, flush,
+            pad: PAD,
         }
     }
 
     fn lock(&self) -> MutexGuard<'_, St> {
         self.st.lock().unwrap()
+    }
+
+    pub fn isolation(&self) -> Isolation {
+        self.iso
+    }
+
+    /// Isolation: another program than `id` has the core.
+    pub fn elsewhere(&self, id: u64) -> bool {
+        self.lock().owner.is_some_and(|o| o != id)
+    }
+
+    /// Isolation: `id`'s memory changed in DDR behind the caches. Unless it has the
+    /// core, they are emptied before its next turn (true); if it has, the caller
+    /// invalidates them (false).
+    pub fn defer_flush(&self, id: u64) -> bool {
+        let mut g = self.lock();
+        if g.owner == Some(id) {
+            return false;
+        }
+        if let Some(p) = g.progs.get_mut(&id) {
+            p.stale = true;
+        }
+        true
     }
 
     /// A new program (not live until it gets a context); its threads count themselves
@@ -165,7 +227,12 @@ impl Sched {
                 break Some(c);
             }
             self.ask_handoff(&mut g, id, again);
-            let w = self.cv.wait_timeout(g, POLL).unwrap();
+            let now = Instant::now();
+            let wait = match self.next_deadline(&g) {
+                Some(t) if t > now => (t - now).min(POLL),
+                _ => POLL,
+            };
+            let w = self.cv.wait_timeout(g, wait).unwrap();
             g = w.0;
             // a handoff nobody claimed within POLL (no thread of it was WAITING
             // then): asked again, since a thread that starts to wait is not woken
@@ -319,6 +386,42 @@ impl Sched {
         if want > 0 && !g.queue.contains(&id) {
             g.queue.push_back(id);
         }
+        // with isolation the core is free once the turn's contexts are all back; the
+        // next turn starts PAD after the turn's end, however long they took
+        if g.owner == Some(id) {
+            let end = g.turn_end.unwrap_or_else(Instant::now);
+            self.give_up(g, end);
+        }
+    }
+
+    /// With isolation, when the scheduler next has something to do on its own: the
+    /// next turn's start, or the end of this one. A thread that waits for a context
+    /// wakes then, not up to POLL later, so the next turn starts when it should
+    /// (its start does not depend on when the last program's threads woke it).
+    fn next_deadline(&self, g: &St) -> Option<Instant> {
+        if self.iso == Isolation::Off {
+            return None;
+        }
+        match g.owner {
+            // its threads' give_back wakes the waiters
+            Some(o) if g.progs.get(&o).is_some_and(|p| p.releasing) => None,
+            Some(_) => g.turn_end,
+            None => g.start_at,
+        }
+    }
+
+    /// The program whose turn it is gives the core up (isolation): the next turn may
+    /// start PAD after `at`.
+    fn give_up(&self, g: &mut St, at: Instant) {
+        if trace() {
+            let (now, pad) = (Instant::now(), self.pad);
+            let late = now.saturating_duration_since(at + pad);
+            eprintln!("[sched] p{}: core given up {} us after the boundary{}", g.owner.unwrap_or(0),
+                      now.saturating_duration_since(at).as_micros(),
+                      if late.is_zero() { String::new() } else { format!(", {} us after the pad", late.as_micros()) });
+        }
+        g.owner = None;
+        g.start_at = Some(at + self.pad);
     }
 
     /// Reservations not taken for a tick go back; free contexts go to the programs
@@ -351,6 +454,9 @@ impl Sched {
     /// Free contexts to the programs that wait, the first first, each as many as it
     /// needs; a program that needs none leaves the queue.
     fn dispatch(&self, g: &mut St) {
+        if self.iso != Isolation::Off {
+            return self.dispatch_isolated(g);
+        }
         let nctx = g.ctx.len();
         let now = Instant::now();
         while let Some(c) = g.ctx.iter().position(|x| *x == Ctx::Free) {
@@ -372,10 +478,102 @@ impl Sched {
         g.queue.retain(|q| progs.get(q).is_some_and(|p| need(p, nctx) > 0));
     }
 
+    /// `dispatch` with isolation: free contexts go only to the program whose turn it
+    /// is. With none, the first program that waits gets the turn once `start_at` is
+    /// past, the caches emptied first if another program had the last turn.
+    fn dispatch_isolated(&self, g: &mut St) {
+        let nctx = g.ctx.len();
+        let now = Instant::now();
+        if g.owner.is_none() && g.start_at.is_none_or(|t| now >= t) {
+            let first = g.queue.iter().copied()
+                .find(|q| g.progs.get(q).is_some_and(|p| need(p, nctx) > 0 && self.can_go(g, p)));
+            if let Some(q) = first {
+                let stale = g.progs.get_mut(&q).is_some_and(|p| std::mem::take(&mut p.stale));
+                if g.last != Some(q) || stale {
+                    (self.flush)(q);
+                }
+                g.owner = Some(q);
+                g.last = Some(q);
+                g.turn_end = Some(now + self.slice);
+                let p = g.progs.get_mut(&q).unwrap();
+                p.turn = Some(now);
+                if p.new {
+                    p.new = false;
+                    g.alive += 1;
+                }
+                if trace() {
+                    eprintln!("[sched] {:?} p{q}: has the core", std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_micros() % 100_000_000);
+                }
+            }
+        }
+        if let Some(o) = g.owner {
+            while let Some(c) = g.ctx.iter().position(|x| *x == Ctx::Free) {
+                let Some(p) = g.progs.get_mut(&o) else { break };
+                if need(p, nctx) == 0 {
+                    break;
+                }
+                p.reserved += 1;
+                g.ctx[c] = Ctx::Reserved { prog: o, at: now };
+            }
+        }
+        let progs = &g.progs;
+        g.queue.retain(|q| progs.get(q).is_some_and(|p| need(p, nctx) > 0));
+    }
+
+    /// `turns` with isolation. A turn renews every SLICE from its start while no other
+    /// program waits, so it ends only on those boundaries (a program that arrives
+    /// between two waits for the next): at one, if another program waits, its
+    /// contexts all come back (`release`; `released` gives the core up). A program
+    /// that holds no context gives its turn up at once (Turns) or at the next boundary
+    /// (Slots); one that ended, likewise. True: the turn ended.
+    fn turns_isolated(&self, g: &mut St) -> bool {
+        let nctx = g.ctx.len();
+        let now = Instant::now();
+        let Some(o) = g.owner else { return false };
+        // its turn ended at `turn_end`: it gives the core up once its contexts are back
+        if g.progs.get(&o).is_some_and(|p| p.releasing) {
+            return false;
+        }
+        // the boundary: `turn_end`, moved on past those nobody looked at in time
+        let mut end = g.turn_end.unwrap_or(now);
+        if now >= end + GRACE {
+            let k = ((now - end).as_nanos() / self.slice.as_nanos()) as u32;
+            end += self.slice * k;
+            if now >= end + GRACE {
+                end += self.slice;
+            }
+            g.turn_end = Some(end);
+        }
+        let at_end = now >= end;
+        let p = g.progs.get(&o);
+        if p.is_none_or(|p| p.held + p.reserved == 0) {
+            match self.iso {
+                Isolation::Slots if !at_end => return false,
+                Isolation::Slots => self.give_up(g, end),
+                _ => self.give_up(g, now),
+            }
+            return true;
+        }
+        if at_end {
+            let others = g.queue.iter()
+                .any(|q| *q != o && g.progs.get(q).is_some_and(|p| need(p, nctx) > 0 && self.can_go(g, p)));
+            if others {
+                self.release(g, o);
+                return true;
+            }
+            g.turn_end = Some(end + self.slice);
+        }
+        false
+    }
+
     /// While the programs that wait need more contexts than are free or on their way
     /// back, end the turn of the program whose turn began first, if it is over and
     /// others than it wait. True: a turn ended.
     fn turns(&self, g: &mut St) -> bool {
+        if self.iso != Isolation::Off {
+            return self.turns_isolated(g);
+        }
         let nctx = g.ctx.len();
         let now = Instant::now();
         let mut ended = false;
@@ -409,6 +607,14 @@ impl Sched {
     /// its context up.
     pub fn contended(&self, id: u64) -> bool {
         let g = self.lock();
+        if self.iso != Isolation::Off {
+            // its own threads wait for its contexts; or, in Turns, another program
+            // waits for the core, which it gets once this one's threads all wait
+            let nctx = g.ctx.len();
+            return g.progs.get(&id).is_some_and(|p| p.want > p.reserved + p.claimed)
+                || self.iso == Isolation::Turns && g.queue.iter()
+                    .any(|q| *q != id && g.progs.get(q).is_some_and(|p| need(p, nctx) > 0 && self.can_go(&g, p)));
+        }
         if g.ctx.contains(&Ctx::Free) {
             return false;
         }
@@ -471,12 +677,90 @@ mod tests {
         let p = pokes.clone();
         let s = Sched::with_times(nctx, 16, Box::new(move |c| {
             p.fetch_or(1 << c, Ordering::SeqCst);
-        }), SLICE, TICK);
+        }), SLICE, TICK, Isolation::Off, Box::new(|_| {}));
         (Arc::new(s), pokes)
     }
 
     fn take(s: &Sched, id: u64) -> u32 {
         s.take(id, None, &|| false).unwrap().unwrap()
+    }
+
+    /// An isolated scheduler: the programs whose turns began (each one's flush).
+    fn isolated(nctx: u32, iso: Isolation) -> (Arc<Sched>, Arc<AtomicU32>, Arc<Mutex<Vec<u64>>>) {
+        let pokes = Arc::new(AtomicU32::new(0));
+        let p = pokes.clone();
+        let flushed = Arc::new(Mutex::new(Vec::new()));
+        let f = flushed.clone();
+        let mut s = Sched::with_times(nctx, 16, Box::new(move |c| {
+            p.fetch_or(1 << c, Ordering::SeqCst);
+        }), SLICE, TICK, iso, Box::new(move |id| f.lock().unwrap().push(id)));
+        s.pad = Duration::from_millis(5);
+        (Arc::new(s), pokes, flushed)
+    }
+
+    /// With isolation only one program holds contexts, though more are free; the
+    /// next one's turn starts at a boundary of the first one's (SLICE after it began)
+    /// plus the pad, with the caches emptied first; the first one's own threads still
+    /// get free contexts in its turn.
+    #[test]
+    fn isolated_one_program_at_a_time() {
+        let (s, pokes, flushed) = isolated(4, Isolation::Turns);
+        let (a, b) = (s.register(), s.register());
+        s.active(a, true);
+        s.active(b, true);
+        let t0 = Instant::now();
+        let ca = take(&s, a);
+        assert_eq!(*flushed.lock().unwrap(), vec![a]);
+        let s2 = s.clone();
+        let hb = std::thread::spawn(move || (take(&s2, b), Instant::now()));
+        std::thread::sleep(Duration::from_millis(10));
+        assert!(!hb.is_finished(), "b waits though three contexts are free");
+        s.active(a, true);
+        let ca2 = take(&s, a);
+        assert_ne!(ca, ca2);
+        while !s.releasing(a) {
+            assert!(t0.elapsed() < SLICE * 3);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let ended = t0.elapsed();
+        assert!(ended >= SLICE && ended < SLICE + GRACE, "{ended:?}");
+        assert_eq!(pokes.load(Ordering::SeqCst), 1 << ca | 1 << ca2);
+        assert!(s.elsewhere(b) && !s.elsewhere(a));
+        std::thread::sleep(Duration::from_millis(2));
+        s.give_back(a, ca);
+        s.give_back(a, ca2);
+        let (_, at) = hb.join().unwrap();
+        let start = at - t0;
+        assert!(start >= SLICE + s.pad && start < SLICE + s.pad + GRACE, "{start:?}");
+        assert_eq!(*flushed.lock().unwrap(), vec![a, b]);
+        assert!(s.elsewhere(a) && !s.elsewhere(b));
+        // a's memory changed while it was off the core: emptied before its next turn
+        assert!(s.defer_flush(a));
+        assert!(!s.defer_flush(b), "b has the core: it invalidates at once");
+    }
+
+    /// Turns: a program whose threads all give their contexts back gives the core up
+    /// at once. Slots: it keeps it to the boundary.
+    #[test]
+    fn isolated_idle_program() {
+        for iso in [Isolation::Turns, Isolation::Slots] {
+            let (s, _, _) = isolated(2, iso);
+            let (a, b) = (s.register(), s.register());
+            s.active(a, true);
+            s.active(b, true);
+            let t0 = Instant::now();
+            let ca = take(&s, a);
+            let s2 = s.clone();
+            let hb = std::thread::spawn(move || (take(&s2, b), Instant::now()));
+            std::thread::sleep(Duration::from_millis(10));
+            s.active(a, false);
+            s.give_back(a, ca);
+            let start = hb.join().unwrap().1 - t0;
+            match iso {
+                Isolation::Turns => assert!(start < Duration::from_millis(10) + s.pad + GRACE, "{start:?}"),
+                _ => assert!(start >= SLICE + s.pad && start < SLICE + s.pad + GRACE, "{start:?}"),
+            }
+        }
     }
 
     /// A program takes free contexts at once, one per thread; given back, they go to
@@ -609,7 +893,7 @@ mod tests {
     #[test]
     fn new_programs_wait_for_room() {
         let pokes = Box::new(|_| {});
-        let s = Arc::new(Sched::with_times(4, 1, pokes, SLICE, TICK));
+        let s = Arc::new(Sched::with_times(4, 1, pokes, SLICE, TICK, Isolation::Off, Box::new(|_| {})));
         let a = s.register();
         let c = s.take(a, None, &|| false).unwrap().unwrap();
         let b = s.register();

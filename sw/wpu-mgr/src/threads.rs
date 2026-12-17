@@ -102,6 +102,8 @@ pub struct Group {
     /// MEM, the memory's size in bytes, for every thread (changed under `world`)
     pub mem: AtomicU32,
     wpu: Arc<Wpu>,
+    /// with isolation (D-089): the program's id in the scheduler, and its turns
+    pub iso: std::sync::OnceLock<(u64, Arc<dyn crate::wpu::Turn>)>,
 }
 
 impl Group {
@@ -110,11 +112,16 @@ impl Group {
         st.threads = vec![None; max_threads.max(1)];
         st.threads[0] = Some((0, None));
         Arc::new(Group { st: Mutex::new(st), cv: Condvar::new(), world: RwLock::new(()),
-                         mem: AtomicU32::new(mem), wpu })
+                         mem: AtomicU32::new(mem), wpu, iso: std::sync::OnceLock::new() })
     }
 
     pub fn lock(&self) -> MutexGuard<'_, State> {
         self.st.lock().unwrap()
+    }
+
+    /// Its addresses' tag in the notify filter: the program, with isolation.
+    fn tag(&self) -> u64 {
+        self.iso.get().map_or(0, |x| x.0)
     }
 
     fn swait(&self, ctx: u32, on: bool) {
@@ -144,7 +151,7 @@ impl Group {
     /// with no room there, SWAIT for every context the program holds while any such
     /// wait is kept. True: in the filter.
     fn filter_on(&self, st: &mut State, pa: u32) -> bool {
-        if self.wpu.kw_add(pa) {
+        if self.wpu.kw_add(pa, self.tag()) {
             return true;
         }
         st.overflow += 1;
@@ -159,7 +166,7 @@ impl Group {
     /// `filter_on` undone (the wait is over, or it was not parked after all).
     fn filter_off(&self, st: &mut State, pa: u32, kw: bool) {
         if kw {
-            self.wpu.kw_remove(pa);
+            self.wpu.kw_remove(pa, self.tag());
             return;
         }
         st.overflow -= 1;
@@ -419,7 +426,7 @@ impl Drop for Group {
     fn drop(&mut self) {
         let kept = std::mem::take(&mut self.st.get_mut().unwrap().kept);
         for k in kept.iter().filter(|k| k.parked && k.kw) {
-            self.wpu.kw_remove(k.pa);
+            self.wpu.kw_remove(k.pa, self.tag());
         }
     }
 }
