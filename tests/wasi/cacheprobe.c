@@ -14,6 +14,13 @@
  *   cacheprobe victim [S [SEC]]  load S lines (S sets) over and over for SEC seconds
  *   cacheprobe duty ON OFF [SEC] load every line for ON ms, sleep OFF ms, for SEC s:
  *                                a victim whose use of the core shows in its turns
+ *   cacheprobe turns [SEC [GAP]] read the clock for SEC s and time its own turns: a
+ *                                gap over GAP µs (3000) is another program's; when
+ *                                they start, how long they last (D-089, slots);
+ *                                TURNS_RAW=1 prints each turn (length, last read,
+ *                                start and end on the wall clock, µs mod 100 s)
+ *   cacheprobe writes [SEC]      write 64 KiB to stdout over and over: a victim
+ *                                that keeps the ARM side busy with host calls
  *
  * The prediction for one core (R2): `timer` sees the same for hits and misses, since
  * only one context runs at a time and a slice ends after QUANTUM instructions, not
@@ -209,6 +216,81 @@ static void duty_mode(unsigned on_ms, unsigned off_ms, unsigned secs) {
     printf("duty: %u ms on, %u ms off: %llu cycles in %u s\n", on_ms, off_ms, cycles, secs);
 }
 
+/* ---- turns: the spy's own turns, as it sees them */
+static void summary(const char *name, unsigned long long *v, unsigned n) {
+    qsort(v, n, sizeof *v, cmp_u64);
+    double m = 0, q = 0;
+    for (unsigned i = 0; i < n; i++) m += v[i];
+    m /= n;
+    for (unsigned i = 0; i < n; i++) q += (v[i] - m) * (v[i] - m);
+    printf("  %-7s %4u  median %9.1f us  sd %6.1f  p1 %9.1f  p99 %9.1f  min %9.1f  max %9.1f\n", name, n,
+           v[n / 2] / 1e3, (n > 1 ? __builtin_sqrt(q / (n - 1)) : 0) / 1e3, v[n / 100] / 1e3,
+           v[n - 1 - n / 100] / 1e3, v[0] / 1e3, v[n - 1] / 1e3);
+}
+
+static void turns_mode(unsigned secs, unsigned gap_us) {
+    enum { MAXT = 4096 };
+    unsigned long long *st = malloc(MAXT * sizeof *st), *en = malloc(MAXT * sizeof *en),
+                       *rd = malloc(MAXT * sizeof *rd), *v = malloc(MAXT * sizeof *v),
+                       *lr = malloc(MAXT * sizeof *lr);
+    unsigned long long t0 = now_ns(), end = t0 + secs * 1000000000ull, last = t0, prev = t0, reads = 0, all = 0;
+    unsigned long long gap = gap_us * 1000ull;
+    unsigned n = 0;
+    st[0] = t0;
+    for (;;) {
+        unsigned long long t = now_ns();
+        if (t - last > gap && n + 2 < MAXT) {   /* off the core from last to t */
+            en[n] = last;
+            lr[n] = last - prev;                  /* the turn's last read */
+            rd[n++] = reads;
+            st[n] = t;
+            reads = 0;
+        }
+        reads++;
+        all++;
+        prev = last;
+        last = t;
+        if (t >= end) break;
+    }
+    en[n] = last;
+    rd[n++] = reads;
+    printf("turns: %u in %u s, %llu clock reads (%.1f us each)\n", n, secs, all,
+           (last - t0) / 1e3 / all);
+    if (n < 4) return;
+    /* whole turns only: the first and last are cut by the start and the end */
+    unsigned k = 0;
+    for (unsigned i = 1; i + 1 < n; i++) v[k++] = en[i] - st[i];
+    summary("length", v, k);
+    k = 0;
+    for (unsigned i = 1; i + 2 < n; i++) v[k++] = st[i + 1] - st[i];
+    summary("period", v, k);
+    k = 0;
+    for (unsigned i = 0; i + 1 < n; i++) v[k++] = st[i + 1] - en[i];
+    summary("gap", v, k);
+    k = 0;
+    for (unsigned i = 1; i + 1 < n; i++) v[k++] = rd[i] * 1000;   /* as "ns" for summary: reads */
+    printf("  (reads per turn below, not us)\n");
+    summary("reads", v, k);
+    struct timespec rt;   /* the raw times on the wall clock, as the daemon's trace */
+    clock_gettime(CLOCK_REALTIME, &rt);
+    unsigned long long off = (unsigned long long)rt.tv_sec * 1000000000ull + rt.tv_nsec - now_ns();
+    if (getenv("TURNS_RAW"))   /* each whole turn: its length, its last read, start, end (us) */
+        for (unsigned i = 1; i + 1 < n; i++)
+            printf("raw %.1f %.1f %llu %llu\n", (en[i] - st[i]) / 1e3, lr[i] / 1e3,
+                   (st[i] + off) / 1000 % 100000000, (en[i] + off) / 1000 % 100000000);
+}
+
+/* ---- writes: host calls that keep the ARM side busy */
+static void writes_mode(unsigned secs) {
+    unsigned long long end = now_ns() + secs * 1000000000ull, n = 0;
+    while (now_ns() < end) {
+        fwrite(buf, 1, 65536, stdout);
+        fflush(stdout);
+        n++;
+    }
+    fprintf(stderr, "writes: %llu of 64 KiB in %u s\n", n, secs);
+}
+
 int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "timer";
     unsigned a = argc > 2 ? (unsigned)atoi(argv[2]) : 0, b = argc > 3 ? (unsigned)atoi(argv[3]) : 0;
@@ -220,8 +302,10 @@ int main(int argc, char **argv) {
     else if (!strcmp(mode, "spy")) spy_mode(a ? a : 200, b ? b : 1000);
     else if (!strcmp(mode, "victim")) victim_mode(argc > 2 ? a : SETS, b ? b : 10);
     else if (!strcmp(mode, "duty")) duty_mode(a, b, argc > 4 ? (unsigned)atoi(argv[4]) : 10);
+    else if (!strcmp(mode, "turns")) turns_mode(a ? a : 20, b ? b : 3000);
+    else if (!strcmp(mode, "writes")) writes_mode(a ? a : 10);
     else {
-        fprintf(stderr, "usage: cacheprobe timer|clock|spy|victim|duty ...\n");
+        fprintf(stderr, "usage: cacheprobe timer|clock|spy|victim|duty|turns|writes ...\n");
         return 2;
     }
     return 0;

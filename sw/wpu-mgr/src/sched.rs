@@ -559,6 +559,11 @@ impl Sched {
             let others = g.queue.iter()
                 .any(|q| *q != o && g.progs.get(q).is_some_and(|p| need(p, nctx) > 0 && self.can_go(g, p)));
             if others {
+                if trace() {
+                    eprintln!("[sched] {:?} p{o}: boundary seen {} us after it", std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_micros() % 100_000_000,
+                        (now - end).as_micros());
+                }
                 self.release(g, o);
                 return true;
             }
