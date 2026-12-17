@@ -9,7 +9,8 @@
 #
 # Per program and quantum: the best wall time of ROUNDS runs and the core's switches
 # in that run. Then the host-call latency: writes.wasm (2,000 fd_write calls) alone
-# and beside seven spin.wasm (busy contexts), per call.
+# and beside seven spin.wasm (busy contexts), per call: less nop.wasm (an empty
+# _start), so that wpu-run's start and the load do not count.
 set -u
 R=${1:-3}
 shift || true
@@ -66,28 +67,33 @@ for p in "${PROGS[@]}"; do
 done
 
 echo
-echo "host-call latency: writes.wasm, 2,000 fd_write calls (us per call)"
+# best wall time of R runs (s)
+best_of() {
+    local best= i t0 t1 dt
+    for ((i = 0; i < R; i++)); do
+        t0=$(now); ./"$@" > /dev/null; t1=$(now)
+        dt=$(sub "$t1" "$t0")
+        if [ -z "$best" ] || awk -v a="$dt" -v b="$best" 'BEGIN{exit !(a < b)}'; then best=$dt; fi
+    done
+    echo "$best"
+}
+# writes.wasm less nop.wasm (wpu-run's start, the load and the end), per call (us)
+per_call() {
+    local w n
+    n=$(best_of nop.wasm); w=$(best_of writes.wasm)
+    awk -v w="$w" -v n="$n" 'BEGIN{printf "%.1f", (w - n) / 2000 * 1e6}'
+}
+
+echo "host-call latency: writes.wasm (2,000 fd_write calls) less nop.wasm, us per call"
 printf '%-10s %10s %14s\n' quantum alone "7 busy beside"
 SPIN=()
 for q in $QS; do
     reg 0x030 "$q" > /dev/null
-    best=
-    for ((i = 0; i < R; i++)); do
-        t0=$(now); ./writes.wasm > /dev/null; t1=$(now)
-        dt=$(sub "$t1" "$t0")
-        [ -z "$best" ] || awk -v a="$dt" -v b="$best" 'BEGIN{exit !(a < b)}' && best=$dt
-    done
-    alone=$best
-    SPIN=()
+    alone=$(per_call)
     for ((k = 0; k < 7; k++)); do ./spin.wasm & SPIN+=($!); done
     sleep 2
-    best=
-    for ((i = 0; i < R; i++)); do
-        t0=$(now); ./writes.wasm > /dev/null; t1=$(now)
-        dt=$(sub "$t1" "$t0")
-        [ -z "$best" ] || awk -v a="$dt" -v b="$best" 'BEGIN{exit !(a < b)}' && best=$dt
-    done
+    beside=$(per_call)
     kill "${SPIN[@]}" 2> /dev/null; wait "${SPIN[@]}" 2> /dev/null; SPIN=()
-    awk -v q="$q" -v a="$alone" -v b="$best" 'BEGIN{printf "%-10s %10.1f %14.1f\n", q, a / 2000 * 1e6, b / 2000 * 1e6}'
+    printf '%-10s %10s %14s\n' "$q" "$alone" "$beside"
     sleep 1
 done
