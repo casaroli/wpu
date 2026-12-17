@@ -94,6 +94,21 @@ First connected 2026-12-11.
   window at 0xA8000000 + n). With the throttle on, do not unbind the USB host
   controller (`ff9e0000.usb1`): that removes the poll too, and every soak then froze
   within minutes. With it off (QOS_CTRL 0), a 30-minute soak ran clean without it.
+- **`/dev/mem` reaches RAM on this kernel** (`CONFIG_STRICT_DEVMEM` is off), so a
+  register tool with a wrong address writes into whatever page the kernel has there.
+  On 17 Dec 2026 `pm r 0x004` (pm takes `ADDR [VALUE]`) wrote 4 to physical address 0,
+  which held the root filesystem's cached group descriptors: group 0's block bitmap
+  pointer went from 1027 to 4. ext4 had not used it yet (the descriptor's checksum
+  still matched 1027), so writing 1027 back and flushing the journal repaired it; the
+  next mount checked every descriptor clean. `pm` now takes only whole numbers and
+  refuses any address in a "System RAM" range of `/proc/iomem`.
+- **Never freeze the root filesystem with one sudo and thaw it with another.** Every
+  `sudo` writes to `/` before running its command, so on a frozen root the thawing
+  `sudo fsfreeze -u /` hangs in D state, and so do journald and every later sudo.
+  Freeze and thaw in one root shell (`sudo sh -c 'fsfreeze -f / && fsfreeze -u /'`).
+  If it happens anyway: SysRq allows only sync, remount and reboot (`kernel.sysrq` =
+  176), and a frozen ext4 is clean on disk, so reboot from the UART: a break on
+  `/dev/ttyUSB1`, then `b` (pyserial `send_break()`, then `write(b"b")`).
 
 ### USB gadget troubleshooting (2026-12-11), resolved
 - Host: the Genesys hub (USB 2 side `1-1`, USB 3 side `4-1`) shows only the JTAG
