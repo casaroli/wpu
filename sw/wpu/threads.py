@@ -6,7 +6,7 @@ one linear memory, the way the WPU runs it as several hardware contexts:
 - `wasi.thread-spawn(start_arg)` instantiates the module again on the same memory
   and calls `wasi_thread_start(tid, start_arg)` in the new context;
 - a scheduler runs the threads round-robin, QUANTUM instructions each (the core's
-  scheduler does the same; the managers set QUANTUM 256), and, as the core does
+  scheduler does the same; the managers set QUANTUM 1,024), and, as the core does
   (D-081), a slice ends early after an atomic read-modify-write or compare-exchange
   that leaves memory unchanged (a failed compare-exchange, musl's spin hint);
 - `memory.atomic.wait` blocks a thread (model.Waiting); `memory.atomic.notify` wakes
@@ -30,7 +30,7 @@ from .model import Context, Preempted, TrapError, Waiting
 from .wasi import ModelMemory, ProcExit, Wasi, _grants
 
 SPAWN = "wasi.thread-spawn"
-QUANTUM = 256
+QUANTUM = 1024
 MAX_THREADS = 32
 TIMED_OUT = 2
 

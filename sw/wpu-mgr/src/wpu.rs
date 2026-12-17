@@ -143,8 +143,10 @@ pub const PROF_STAGES: [&str; PROF_N] = [
 ];
 pub const PROF_N: usize = 9;
 
-/// Scheduling quantum the manager sets (D-046; `tools/board/quantum.py`).
-pub const QUANTUM: u32 = 256;
+/// Scheduling quantum the manager sets (D-046; `tools/board/quantum.py`): 1,024 since
+/// 17 Dec 2026 (D-081, `r2.md` §10: threaded programs 9 to 43 % faster than at 256; a
+/// host call beside seven busy contexts waits 147 us instead of 37 us).
+pub const QUANTUM: u32 = 1024;
 
 pub struct Wpu {
     pub t: Arc<dyn Transport>,
@@ -240,7 +242,7 @@ impl Wpu {
         }
         t.write(REG | g::MCACHE, 1);
         // instructions per slice: 4.6 cycles per switch cost 1.3 % at 256 with 8
-        // contexts (board, D-046); a context waits at most ~22 us for its turn
+        // contexts (board, D-046), a quarter of that at 1,024
         t.write(REG | g::QUANTUM, QUANTUM);
         let mut caps = [0u32; 6];
         for (i, a) in POOL_CAPS.iter().enumerate() {
