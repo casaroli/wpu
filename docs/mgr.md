@@ -252,9 +252,9 @@ with the paths the board no longer takes (memory through the mailbox).
   waiting for stdin give their contexts away, and Ctrl-Z parks a program while
   others wait. With `WPU_SWAP_CHECK` set the daemon reads back every swap-in and
   logs any difference (the simulation test does).
-- **Isolation (D-089, proposed):** `--isolate turns` or `slots` (default `off`; the
-  service reads `WPU_MGRD_ARGS` from `/etc/default/wpu-mgrd`) runs one program at a
-  time, its threads on every context; both caches are emptied and the notify filter
+- **Isolation (D-089):** `--isolate slots` (the default since 17 Dec 2026) or `turns`
+  (`off` shares the core; the service reads `WPU_MGRD_ARGS` from
+  `/etc/default/wpu-mgrd`) runs one program at a time, its threads on every context; both caches are emptied and the notify filter
   handed over when another program gets the core, and turns start 5 ms after a
   100 ms boundary, so a program cannot tell from the cache or the clock what another
   does with them. In `slots` a program keeps the core to the boundary even when its

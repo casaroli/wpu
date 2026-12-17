@@ -288,7 +288,8 @@ async def daemon(dut):
     def body():
         srv = Server(dut, t)
         d = subprocess.Popen([str(MGR), "--sim", f"127.0.0.1:{srv.port}", "daemon", "--no-irq",
-                              "--contexts", "2", "--alive", "4", "--socket", str(sock)],
+                              "--contexts", "2", "--alive", "4", "--socket", str(sock),
+                              "--isolate", "off"],   # programs share the contexts (D-089)
                              stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
                              env={**os.environ, "WPU_SWAP_CHECK": "1"})   # each swap-in read back
         bad = []
@@ -447,7 +448,8 @@ async def daemon_threads(dut):
     def body():
         srv = Server(dut, t)
         d = subprocess.Popen([str(MGR), "--sim", f"127.0.0.1:{srv.port}", "daemon", "--no-irq",
-                              "--contexts", "2", "--alive", "4", "--socket", str(sock)],
+                              "--contexts", "2", "--alive", "4", "--socket", str(sock),
+                              "--isolate", "off"],   # programs share the contexts (D-089)
                              stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
                              env={**os.environ, "WPU_SWAP_CHECK": "1"})
         bad = []

@@ -465,7 +465,7 @@ pub fn main(wpu: Arc<Wpu>, mut a: Vec<String>) -> Result<u8, String> {
     let mut nctx = wpu.nctx;
     let mut alive: Option<u32> = None;
     let mut user = Some(USER.to_string());
-    let mut iso = crate::sched::Isolation::Off;
+    let mut iso = crate::sched::Isolation::Slots;   // the default (D-089)
     while let Some(f) = a.first().cloned() {
         a.remove(0);
         let mut val = || if a.is_empty() { Err(format!("{f} needs a value")) } else { Ok(a.remove(0)) };

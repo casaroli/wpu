@@ -42,7 +42,7 @@ const PAD: Duration = Duration::from_millis(5);
 /// may see it and still end the turn there (it wakes at the boundary, `next_deadline`)
 const GRACE: Duration = Duration::from_millis(2);
 
-/// Time isolation between programs (D-089, proposed; `wpu-mgr daemon --isolate`).
+/// Time isolation between programs (D-089; `wpu-mgr daemon --isolate`, slots by default).
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Isolation {
     /// programs share the core; turns end only while programs wait (D-087)

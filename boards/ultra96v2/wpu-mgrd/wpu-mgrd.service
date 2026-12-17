@@ -2,7 +2,8 @@
 # ./prog.wasm (binfmt_misc -> wpu-run) connect to /run/wpu/wpu.sock. It starts as
 # root to open the WPU, then runs as the user wpu (install.sh creates it).
 # Options for the daemon (`wpu-mgr` without arguments lists them) go in /etc/default/wpu-mgrd as
-# WPU_MGRD_ARGS, e.g. WPU_MGRD_ARGS="--isolate slots" (D-089).
+# WPU_MGRD_ARGS, e.g. WPU_MGRD_ARGS="--isolate off" (programs share the core; the
+# default is slots, D-089).
 [Unit]
 Description=WPU daemon (WebAssembly Processing Unit)
 After=local-fs.target

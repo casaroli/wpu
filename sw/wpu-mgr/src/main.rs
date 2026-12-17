@@ -522,7 +522,7 @@ fn main() -> ExitCode {
             "demo" => cmd_demo(open(&sim)?, a),
             "bench" => cmd_bench(open(&sim)?, a.first().map(|s| s.as_str()).unwrap_or("wpu/bench")),
             _ => {
-                eprintln!("usage: wpu-mgr [--sim HOST:PORT] [--inproc] info | run [opts] PROG.wpu [ARGS] | demo DIR | bench DIR | daemon [--socket P] [--spin-us N] [--no-irq] [--contexts N] [--alive N] [--user U] [--isolate off|turns|slots]\n       wpu-mgr exec PROG [ARGS] (= wpu-run)");
+                eprintln!("usage: wpu-mgr [--sim HOST:PORT] [--inproc] info | run [opts] PROG.wpu [ARGS] | demo DIR | bench DIR | daemon [--socket P] [--spin-us N] [--no-irq] [--contexts N] [--alive N] [--user U] [--isolate slots|turns|off]\n       wpu-mgr exec PROG [ARGS] (= wpu-run)");
                 Ok(2)
             }
         }
