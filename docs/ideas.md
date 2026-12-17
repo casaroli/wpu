@@ -5,6 +5,39 @@ not decisions ([decisions.md](decisions.md)) and not plans ([roadmap.md](roadmap
 nothing here commits the project to anything. Numbers marked as estimates were not
 measured. Newest first.
 
+## A program's host call served during another's slot (17 Dec 2026)
+
+**Question:** with slots (D-089), does a host call that one program starts near the
+end of its turn tell the next program anything while it is served?
+
+Only the program's Wasm stops at the boundary. Its client process (`wpu-run`, the
+WASI side) goes on serving the call, so a long call (a large write to a file, say)
+keeps an A53, the ARM's L2 and DDR busy in the next program's slot. The spy's host
+calls are served by the same A53s and L2, so in principle it can see that.
+
+**Measured (17 Dec, VERSION 10, after D-090):** beside a program that writes 64 KiB
+to `/dev/null` over and over, nothing (those calls end within microseconds). Beside
+one whose writes go through a pipe to `cat`, 8 MiB a call (300 ms each: the client
+reads the program's memory through its uncached mapping at 27 MB/s), two things:
+
+- The other program, blocked at a boundary, does not want the core, so the spy gets
+  that slot too: its turns are 200 ms, the period 310 ms (210 beside one that
+  computes). This is the leak `r2.md` §10 already names (slots show whether the
+  other program wanted the core); a fixed schedule hides it.
+- In those turns the spy's calls are 1.3 to 1.8 % slower (16,992 to 17,101 clock reads
+  in 200 ms, against 2 × 8,653 to 8,662 beside the computing program): the copy on
+  the other A53s and `cat` share the L2 and DDR with the daemon. A turn's reads vary
+  by about 12 (sd), so one turn shows it. 1 MiB a call (37 ms) showed it once in
+  three runs (−0.6 %). A fixed schedule does not hide this, nor do the domain
+  register and the timer in hardware: the call is served on the ARM.
+
+The remedies, roughly in order of cost: stop the client process
+(SIGSTOP) at the boundary and continue it at the program's next turn, as the WPU
+side already is (a call in progress then takes one more turn); give each domain its
+own A53 for its clients (`taskset`; 4 A53s, so at most 4 domains); serve a call
+started in a turn only during the program's own turns (the client checks the turn
+between steps), which needs the client's work to be cut into steps.
+
 ## Which FPGA accelerator card (16 Dec 2026)
 
 **Question:** what is the best FPGA accelerator card for the WPU?

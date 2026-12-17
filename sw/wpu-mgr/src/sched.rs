@@ -217,6 +217,7 @@ impl Sched {
         let (mut checked, mut again) = (Instant::now(), false);
         let r = loop {
             if let Some(c) = self.pick(&mut g, id) {
+                crate::mark::mark(crate::mark::M::Taken, id, c as u64);
                 break Some(c);
             }
             if !g.queue.contains(&id) {
@@ -224,6 +225,7 @@ impl Sched {
             }
             self.maintain(&mut g);
             if let Some(c) = self.pick(&mut g, id) {
+                crate::mark::mark(crate::mark::M::Taken, id, c as u64);
                 break Some(c);
             }
             self.ask_handoff(&mut g, id, again);
@@ -234,6 +236,7 @@ impl Sched {
             };
             let w = self.cv.wait_timeout(g, wait).unwrap();
             g = w.0;
+            crate::mark::mark(crate::mark::M::Wake, id, w.1.timed_out() as u64);
             // a handoff nobody claimed within POLL (no thread of it was WAITING
             // then): asked again, since a thread that starts to wait is not woken
             again = w.1.timed_out();
@@ -413,6 +416,7 @@ impl Sched {
     /// The program whose turn it is gives the core up (isolation): the next turn may
     /// start PAD after `at`.
     fn give_up(&self, g: &mut St, at: Instant) {
+        crate::mark::mark(crate::mark::M::GiveUp, g.owner.unwrap_or(0), 0);
         if trace() {
             let (now, pad) = (Instant::now(), self.pad);
             let late = now.saturating_duration_since(at + pad);
@@ -490,8 +494,10 @@ impl Sched {
             if let Some(q) = first {
                 let stale = g.progs.get_mut(&q).is_some_and(|p| std::mem::take(&mut p.stale));
                 if g.last != Some(q) || stale {
+                    crate::mark::mark(crate::mark::M::Flush, q, 0);
                     (self.flush)(q);
                 }
+                crate::mark::mark(crate::mark::M::Owner, q, 0);
                 g.owner = Some(q);
                 g.last = Some(q);
                 g.turn_end = Some(now + self.slice);
@@ -559,6 +565,7 @@ impl Sched {
             let others = g.queue.iter()
                 .any(|q| *q != o && g.progs.get(q).is_some_and(|p| need(p, nctx) > 0 && self.can_go(g, p)));
             if others {
+                crate::mark::mark(crate::mark::M::Boundary, o, (now - end).as_nanos() as u64);
                 if trace() {
                     eprintln!("[sched] {:?} p{o}: boundary seen {} us after it", std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_micros() % 100_000_000,

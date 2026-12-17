@@ -62,6 +62,16 @@ The native manager reads and writes it in place in the DDR buffer:
 `WPU_PROFILE=1` makes the manager or daemon time each stage of every host call and
 log the means when a program ends, with the cost of one register read and write at
 start (docs/benchmarks.md, host-call cost).
+`WPU_MARKS=N` (for the daemon, in `/etc/default/wpu-mgrd`) makes the daemon and every
+client record each step of a switch and of a host call, time-stamped (with the core's
+counters where they matter), in N million 32-byte records in
+`/dev/shm/wpu-marks.PID`, with no lock or system call per mark (`mark.rs`); a client's
+sandbox then also allows `getcpu`. `tools/board/marks.py` follows a program's turns
+and host calls through them. The PYNQ kernel has no ftrace or kprobes, so the marks
+stand in for them. It does have the A53's PMU (perf_event, though not the perf tool):
+`tools/board/pmc.c` counts events in one thread, `samp.c` samples its PC, and
+`prof.py` sets two samples side by side by function (`r2.md` §10). The daemon names
+its threads `pN` (program N's first thread) and `pN.S` (its thread in slot S).
 
 ## Bitstream
 
@@ -260,7 +270,9 @@ with the paths the board no longer takes (memory through the mailbox).
   does with them. In `slots` a program keeps the core to the boundary even when its
   threads all wait, so not even its pauses show. A program that starts waits for the
   boundary (`r2.md` §10 has the measurements and the cost). `WPU_SCHED_TRACE` logs
-  the turns.
+  the turns. What the daemon does for one program takes no time that another's past
+  sets: the host-call and switch paths allocate nothing in steady state (D-090; the
+  heap, musl's, is every program's).
 - **Threads (R2, D-077, D-080):** a program that imports `wasi.thread-spawn` runs
   each thread in a context of its own, from an OS thread of the daemon, up to 32
   threads (`wpu-run --threads N`). A program asks for a context for each thread

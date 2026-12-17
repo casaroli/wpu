@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::image::Image;
 use crate::guest::{Fault, GuestMem};
-use crate::wpu::{Host, HostResult, Mem};
+use crate::wpu::{Host, HostResult, Mem, Results};
 
 pub const MODULE: &str = "wasi_snapshot_preview1";
 
@@ -139,7 +139,7 @@ impl Wasi {
     fn dispatch(&mut self, f: &str, a: &[u64], m: &mut dyn GuestMem) -> Result<HostResult, Fault> {
         if let Some(fs) = &mut self.fs {
             if let Some(r) = fs.dispatch(f, a, m)? {
-                return Ok(HostResult::Ok(vec![r]));
+                return Ok(HostResult::Ok(Results::from_slice(&[r])));
             }
         }
         let a32 = |i: usize| a.get(i).copied().unwrap_or(0) as u32;
@@ -307,7 +307,7 @@ impl Wasi {
             "proc_raise" => ENOSYS,
             _ => ENOSYS,
         };
-        Ok(HostResult::Ok(vec![r]))
+        Ok(HostResult::Ok(Results::from_slice(&[r])))
     }
 }
 
@@ -344,7 +344,7 @@ impl Wasi {
         *self.calls.entry(f).or_insert(0) += 1;
         match self.dispatch(f, args, mem) {
             Ok(r) => r,
-            Err(Fault) => HostResult::Ok(if f == "proc_exit" { vec![] } else { vec![EFAULT] }),
+            Err(Fault) => HostResult::Ok(Results::from_slice(if f == "proc_exit" { &[] } else { &[EFAULT] })),
         }
     }
 }

@@ -52,9 +52,18 @@ pub trait Transport: Send + Sync {
         }
         let mid = (data.len() - head) / 4 * 4;
         if mid > 0 {
-            let w: Vec<u32> = data[head..head + mid].chunks(4)
-                .map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
-            self.write_block(addr + head as u32, &w);
+            // a host call's few words from the stack: it allocates nothing (D-089)
+            let (mut st, mut heap) = ([0u32; 64], Vec::new());
+            let w = if mid / 4 <= st.len() {
+                &mut st[..mid / 4]
+            } else {
+                heap.resize(mid / 4, 0);
+                &mut heap[..]
+            };
+            for (w, c) in w.iter_mut().zip(data[head..head + mid].chunks(4)) {
+                *w = u32::from_le_bytes(c.try_into().unwrap());
+            }
+            self.write_block(addr + head as u32, w);
         }
         if head + mid < data.len() {
             part(addr + (head + mid) as u32, &data[head + mid..]);

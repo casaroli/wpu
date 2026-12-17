@@ -189,8 +189,9 @@ struct ClientHost {
     mb: Shared,
     slot: usize,
     memops: u64,
-    /// whether the client was last seen stopped
+    /// whether the client was last seen stopped, and when it was looked at
     stopped: bool,
+    seen: Option<std::time::Instant>,
     /// the thread is idle (D-087): parked in a wait for a tick, or in a host call that
     /// blocked; else it counts among its program's active threads (`Sched::active`)
     idle: bool,
@@ -221,7 +222,8 @@ impl Prog {
     /// A thread's host, the thread active from now on (`ClientHost::idle`).
     fn host(self: &Arc<Self>, slot: usize) -> ClientHost {
         self.sched.active(self.id, true);
-        ClientHost { prog: self.clone(), mb: self.mb.slot(slot), slot, memops: 0, stopped: false, idle: false }
+        ClientHost { prog: self.clone(), mb: self.mb.slot(slot), slot, memops: 0, stopped: false, seen: None,
+                     idle: false }
     }
 
     /// The client left, or the program ended.
@@ -242,7 +244,8 @@ impl Prog {
         }
         self.mb.announce(slot);
         let me = self.clone();
-        match std::thread::Builder::new().spawn(move || me.thread(slot, tid, arg, seed)) {
+        let name = format!("p{}.{slot}", self.id);   // top -H, ps -T
+        match std::thread::Builder::new().name(name).spawn(move || me.thread(slot, tid, arg, seed)) {
             Ok(h) => {
                 self.handles.lock().unwrap().push(h);
                 tid as i32
@@ -366,6 +369,10 @@ fn peer_pid(fd: RawFd) -> i32 {
 /// Is process `pid` stopped (by a signal, `T`, or a debugger, `t`)? While the client's
 /// socket is open its pid cannot have been reused: the socket is close-on-exec and
 /// the client does not fork.
+/// How often a thread looks whether its client is stopped (Ctrl-Z): its wait for a
+/// stop ticks every 100 ms (TICK), so a stop is seen within 150 ms (100 before).
+const PAUSE_POLL: Duration = Duration::from_millis(50);
+
 pub fn proc_stopped(pid: i32) -> bool {
     if pid <= 0 {
         return false;
@@ -444,6 +451,13 @@ impl Host for ClientHost {
         }
     }
     fn paused(&mut self) -> bool {
+        // /proc/PID/stat costs about 70 µs on the board: looked at once per PAUSE_POLL,
+        // not on every poke (a context whose wait a poke ended took that long to see
+        // its stop: a stale poke made one program's turns start later, D-089)
+        if self.seen.is_some_and(|t| t.elapsed() < PAUSE_POLL) {
+            return self.stopped;
+        }
+        self.seen = Some(std::time::Instant::now());
         let st = proc_stopped(self.prog.pid);
         if st != self.stopped {
             self.stopped = st;
@@ -640,6 +654,12 @@ fn serve_client(wpu: &Arc<Wpu>, sched: &Arc<Sched>, mut s: UnixStream, who: &str
     drop(b);
     let sock = s.as_raw_fd();
     let id = sched.register();
+    // the thread's name: the program (top -H, ps -T; its threads are p<id>.<slot>)
+    if let Ok(n) = std::ffi::CString::new(format!("p{id}")) {
+        unsafe { libc::prctl(libc::PR_SET_NAME, n.as_ptr()) };
+    }
+    crate::mark::mark(crate::mark::M::Prog, id,
+                      who.strip_prefix("pid ").and_then(|w| w.split(' ').next()).and_then(|p| p.parse().ok()).unwrap_or(0));
     let ctx = match sched.take(id, Some(sock), &|| false) {
         Ok(Some(c)) => c,
         Ok(None) => {
@@ -720,6 +740,7 @@ fn run(wpu: &Arc<Wpu>, sched: &Arc<Sched>, id: u64, img: Image, ctx: u32, max_pa
         let _ = p.group().iso.set((id, Arc::new(SchedTurn { sched: sched.clone(), id })));
     }
     let own = p.own_mem().is_some();
+    crate::mark::mark(crate::mark::M::Buf, id, p.own_mem().unwrap_or(u64::MAX));
     if own {
         sched.with_mem.fetch_add(1, Ordering::AcqRel);
     }

@@ -108,6 +108,7 @@ const PARK_REGS: [u32; 30] = [
 
 /// A program's context, saved in the manager's memory while another program uses the
 /// hardware context (D-072). Code and linear memory stay in DDR.
+#[derive(Default)]
 struct Parked {
     state: u32,
     regs: Vec<(u32, u32)>,
@@ -115,6 +116,12 @@ struct Parked {
     cstack: Vec<u64>,
     globals: Vec<u64>,
     table: Vec<u64>,
+}
+
+/// WPU_SWAP_CHECK is set: every park and unpark is checked and logged (read once).
+fn swap_check() -> bool {
+    static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *T.get_or_init(|| std::env::var_os("WPU_SWAP_CHECK").is_some())
 }
 
 /// WPU_MGR_TRACE is set: every host call is logged (read once, not per call).
@@ -213,9 +220,77 @@ enum Waited {
     Ended(Outcome),
 }
 
+/// Up to N values in place, more on the heap: a host call's arguments and results.
+/// A host call allocates nothing on its way through the manager: the daemon's heap is
+/// every program's, and the state other programs' allocations leave in it (musl's
+/// groups of slots, its one lock) set the time of a program's calls by 4 % (D-089).
+#[derive(Clone)]
+pub struct Vals<const N: usize> {
+    n: usize,
+    inl: [u64; N],
+    more: Vec<u64>,
+}
+
+/// A host call's results: at most 15 (HC[11:8]).
+pub type Results = Vals<16>;
+
+impl<const N: usize> Vals<N> {
+    /// `n` zeros
+    pub fn zeros(n: usize) -> Self {
+        Vals { n, inl: [0; N], more: if n > N { vec![0; n] } else { Vec::new() } }
+    }
+    pub fn from_slice(v: &[u64]) -> Self {
+        let mut s = Self::zeros(v.len());
+        s.copy_from_slice(v);
+        s
+    }
+}
+
+impl<const N: usize> std::ops::Deref for Vals<N> {
+    type Target = [u64];
+    fn deref(&self) -> &[u64] {
+        if self.n > N { &self.more } else { &self.inl[..self.n] }
+    }
+}
+
+impl<const N: usize> std::ops::DerefMut for Vals<N> {
+    fn deref_mut(&mut self) -> &mut [u64] {
+        if self.n > N { &mut self.more } else { &mut self.inl[..self.n] }
+    }
+}
+
+impl<const N: usize> std::fmt::Debug for Vals<N> {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        (**self).fmt(f)
+    }
+}
+
+// 64-bit slots as the WPU's 32-bit words, the low word first: this byte order's
+const _: () = assert!(cfg!(target_endian = "little"), "the manager runs on little-endian hosts");
+
+fn as_words(v: &[u64]) -> &[u32] {
+    // SAFETY: two u32 fill a u64, with an alignment no larger; any bits are a u32
+    unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), 2 * v.len()) }
+}
+
+fn as_words_mut(v: &mut [u64]) -> &mut [u32] {
+    // SAFETY: as `as_words`
+    unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr().cast(), 2 * v.len()) }
+}
+
+/// `n` words in `st` when they fit (a host call's few), else on the heap
+fn words<'a>(st: &'a mut [u32], heap: &'a mut Vec<u32>, n: usize) -> &'a mut [u32] {
+    if n <= st.len() {
+        &mut st[..n]
+    } else {
+        heap.resize(n, 0);
+        heap
+    }
+}
+
 /// A host function: arguments, the context's memory; results, or a stop.
 pub enum HostResult {
-    Ok(Vec<u64>),
+    Ok(Results),
     Exit(u32),
     Trap(u32),
     /// the host could not serve it (a worker died): the call fails in the manager
@@ -408,6 +483,7 @@ impl Wpu {
     /// again, and the poke stays until it does (`unpoke`). Without the interrupt, the
     /// thread sees it when its wait ends.
     pub fn poke(&self, ctx: u32) {
+        crate::mark::mark(crate::mark::M::Poke, ctx as u64, 0);
         self.pokes.fetch_or(1 << ctx, std::sync::atomic::Ordering::SeqCst);
         if let Some(i) = self.irq.get() {
             i.wake();
@@ -465,6 +541,9 @@ pub struct Program {
     own_mem: bool,
     /// swapped out (D-072): `ctx` is not this program's until `unpark`
     parked: Option<Parked>,
+    /// the last snapshot's buffers, for the next park: a turn's switch allocates
+    /// nothing (D-089, `Vals`)
+    spare: Option<Parked>,
     /// when it got its context
     since: Instant,
     pub swaps: u64,
@@ -625,7 +704,7 @@ impl Program {
         }
         let rbase = REG | CTX_REGS | ctx << 8;
         let mut p = Program { wpu: wpu.clone(), img, ctx, rbase, bases: [0; 6], sizes, code_key: None, own_mem: false,
-                              parked: None, since: Instant::now(), swaps: 0,
+                              parked: None, spare: None, since: Instant::now(), swaps: 0,
                               mem_max_pages: max_pages, generation: 0, granted: 0, dropped: Vec::new(), edropped: Vec::new(), rtypes: HashMap::new(), ptypes: HashMap::new(),
                               host_calls: 0, host_ns: 0, port_fallbacks: 0,
                               prof: std::env::var_os("WPU_PROFILE").map(|_| Box::new([(0, 0); PROF_N])),
@@ -860,8 +939,14 @@ impl Program {
         self.set(r::DEBUG, 0);
     }
 
+    /// The context ready for a new holder: a poke of it was for the last one (a
+    /// thread poked in a host call leaves its context poked; the next holder's first
+    /// wait would end at once, D-089). A release or handoff meant for the new holder
+    /// is not lost: its run loop asks `releasing` after each start, and a handoff is
+    /// asked again every POLL.
     fn stop_and_ready(&self) {
         self.wpu.with_swait(self.ctx, || stop_ctx(&*self.wpu.t, self.ctx));
+        self.wpu.unpoke(self.ctx);
     }
 
     /// WPU_MGR_TRACE: a thread's starts and stops with its context's registers.
@@ -910,18 +995,22 @@ impl Program {
             S_HOSTCALL | S_READY => st,
             _ => return Err(format!("context {}: cannot park in state {st}", self.ctx)),
         };
-        let regs: Vec<(u32, u32)> = PARK_REGS.iter().map(|&o| (o, self.reg(o))).collect();
+        // into the last snapshot's buffers, which are large enough after a turn or two
+        let mut pk = self.spare.take().unwrap_or_default();
+        pk.state = state;
+        pk.regs.clear();
+        pk.regs.extend(PARK_REGS.iter().map(|&o| (o, self.reg(o))));
+        let regs = &pk.regs;
         let get = |o: u32| regs.iter().find(|x| x.0 == o).map_or(0, |x| x.1) as usize;
         // a host call's arguments sit above SP, its results go there
         let top = get(r::SP) + if state == S_HOSTCALL { get(r::HC_NARGS).max(get(r::HC_NRES)) } else { 0 };
-        let pk = Parked {
-            state,
-            stack: self.rd64_block(self.region(P_STACK), top.min(self.sizes[P_STACK] as usize)),
-            cstack: self.rd64_block(self.region(P_CSTACK), get(r::CSP).min(self.sizes[P_CSTACK] as usize)),
-            globals: self.rd64_block(self.region(P_GLOBALS), get(r::N_GLOBALS).min(self.sizes[P_GLOBALS] as usize)),
-            table: self.rd64_block(self.region(P_TABLE), get(r::TABLE_LEN).min(self.sizes[P_TABLE] as usize)),
-            regs,
-        };
+        let n = [top, get(r::CSP), get(r::N_GLOBALS), get(r::TABLE_LEN)];
+        for (k, (v, i)) in [(&mut pk.stack, P_STACK), (&mut pk.cstack, P_CSTACK), (&mut pk.globals, P_GLOBALS),
+                            (&mut pk.table, P_TABLE)].into_iter().enumerate() {
+            v.clear();
+            v.resize(n[k].min(self.sizes[i] as usize), 0);
+            self.rd64_into(self.region(i), v);
+        }
         self.set(r::STATE, S_READY);
         self.set(r::CAP_LO, 0);
         self.set(r::CAP_HI, 0);
@@ -932,7 +1021,7 @@ impl Program {
                 sh.pools[i].free(self.bases[i], self.sizes[i]);
             }
         }
-        if std::env::var_os("WPU_SWAP_CHECK").is_some() {
+        if swap_check() {
             let g = |o: u32| pk.regs.iter().find(|x| x.0 == o).map_or(0, |x| x.1);
             eprintln!("[park] ctx {} state {} pc {:#x} sp {} csp {} stack {} table {} bases {:?}", self.ctx, pk.state,
                       g(r::PC), g(r::SP), g(r::CSP), pk.stack.len(), pk.table.len(), self.bases);
@@ -951,12 +1040,15 @@ impl Program {
         let pk = self.parked.take().ok_or("not parked")?;
         {
             let mut sh = self.wpu.sh.lock().unwrap();
-            let mut got = Vec::new();
+            let (mut got, mut ng) = ([(0, 0); 4], 0);
             for i in [P_STACK, P_CSTACK, P_GLOBALS, P_TABLE] {
                 match sh.pools[i].alloc(self.sizes[i]) {
-                    Some(b) => got.push((i, b)),
+                    Some(b) => {
+                        got[ng] = (i, b);
+                        ng += 1;
+                    }
                     None => {
-                        for &(k, b) in &got {
+                        for &(k, b) in &got[..ng] {
                             sh.pools[k].free(b, self.sizes[k]);
                         }
                         drop(sh);
@@ -965,7 +1057,7 @@ impl Program {
                     }
                 }
             }
-            for (i, b) in got {
+            for &(i, b) in &got[..ng] {
                 self.bases[i] = b;
             }
         }
@@ -990,9 +1082,10 @@ impl Program {
         }
         // MEM as saved: `go` raises it to the program's if a thread grew it meanwhile
         self.mem_seen = pk.regs.iter().find(|x| x.0 == r::MEM).map_or(0, |x| x.1);
-        if std::env::var_os("WPU_SWAP_CHECK").is_some() {
+        if swap_check() {
             self.swap_check(&pk);
         }
+        self.spare = Some(pk);
         self.generation = self.reg(r::GEN);
         self.since = Instant::now();
         self.tlog(format_args!("unparked"));
@@ -1059,7 +1152,9 @@ impl Program {
 
     /// Park and give the context back to the host (`idle`: `Host::give_back`).
     fn park_out(&mut self, host: &mut dyn Host, idle: bool) -> Result<(), String> {
+        crate::mark::mark(crate::mark::M::Park0, self.ctx as u64, 0);
         let c = self.park()?;
+        crate::mark::mark(crate::mark::M::Park1, c as u64, 0);
         host.give_back(c, idle);
         Ok(())
     }
@@ -1067,10 +1162,12 @@ impl Program {
     /// Get a context back (waiting for it) and unpark there; false: the owner left.
     fn park_in(&mut self, host: &mut dyn Host) -> Result<bool, String> {
         let Some(c) = host.take() else { return Ok(false) };
+        crate::mark::mark(crate::mark::M::Unpark0, c as u64, 0);
         if let Err(e) = self.unpark(c) {
             host.give_back(c, false);
             return Err(e);
         }
+        crate::mark::mark(crate::mark::M::Unpark1, c as u64, 0);
         Ok(true)
     }
 
@@ -1092,25 +1189,32 @@ impl Program {
         addr + unit * self.bases[i]
     }
     fn wr64_block(&self, base: u32, vals: &[u64]) {
-        let w: Vec<u32> = vals.iter().flat_map(|v| [*v as u32, (*v >> 32) as u32]).collect();
-        self.wpu.t.write_block(base, &w);
+        self.wpu.t.write_block(base, as_words(vals));
+    }
+    fn rd64_into(&self, base: u32, out: &mut [u64]) {
+        self.wpu.t.read_block(base, as_words_mut(out));
     }
     fn rd64_block(&self, base: u32, n: usize) -> Vec<u64> {
-        let mut w = vec![0u32; 2 * n];
-        self.wpu.t.read_block(base, &mut w);
-        (0..n).map(|i| w[2 * i] as u64 | (w[2 * i + 1] as u64) << 32).collect()
+        let mut v = vec![0; n];
+        self.rd64_into(base, &mut v);
+        v
     }
     /// A host call's n arguments at `slots`: when every parameter is 32-bit (most
     /// WASI calls), one read each instead of two.
-    fn read_args(&self, idx: u32, slots: u32, n: usize) -> Vec<u64> {
+    fn read_args(&self, idx: u32, slots: u32, n: usize) -> Vals<16> {
+        let mut a = Vals::zeros(n);
         match self.ptypes.get(&idx) {
             Some(pt) if pt.len() == n && pt.iter().all(|&t| vmask(t) == 0xFFFF_FFFF) => {
-                let mut w = vec![0u32; n];
-                self.wpu.t.read_low(slots, &mut w);
-                w.into_iter().map(u64::from).collect()
+                let (mut st, mut heap) = ([0u32; 16], Vec::new());
+                let w = words(&mut st, &mut heap, n);
+                self.wpu.t.read_low(slots, w);
+                for (x, w) in a.iter_mut().zip(w.iter()) {
+                    *x = *w as u64;
+                }
             }
-            _ => self.rd64_block(slots, n),
+            _ => self.rd64_into(slots, &mut a),
         }
+        a
     }
     fn fill_zero(&self, addr: u32, n: u32) {
         if n > 0 {
@@ -1180,7 +1284,9 @@ impl Program {
             loop {
                 let wait = if pausing || yielding || quick { HALT_WAIT } else { TICK };
                 quick = false;
-                if self.wpu.wait_stop(self.ctx, wait) {
+                let stopped = self.wpu.wait_stop(self.ctx, wait);
+                crate::mark::mark(crate::mark::M::WaitRet, self.ctx as u64, stopped as u64);
+                if stopped {
                     break;
                 }
                 self.wpu.unpoke(self.ctx);
@@ -1235,7 +1341,10 @@ impl Program {
                     continue;
                 }
                 if !pausing && !yielding {
-                    if host.paused() {
+                    crate::mark::mark(crate::mark::M::Paused0, self.ctx as u64, 0);
+                    let p = host.paused();
+                    crate::mark::mark(crate::mark::M::Paused1, self.ctx as u64, p as u64);
+                    if p {
                         self.set(r::CMD, CMD_HALT);
                         pausing = true;
                     } else if host.releasing() || self.since.elapsed() >= SLICE && host.siblings_wait() {
@@ -1254,6 +1363,10 @@ impl Program {
                 }
             }
             let st = self.reg(r::STATE);
+            crate::mark::mark(crate::mark::M::Stop, self.ctx as u64, st as u64);
+            if crate::mark::on() {
+                self.mark_ctr(crate::mark::M::StopCtr);
+            }
             self.tlog(format_args!("stop"));
             match st {
                 S_HALTED if halting => return Ok(Outcome::Halted),
@@ -1285,7 +1398,9 @@ impl Program {
                 // a wait with a timeout (R2): the manager keeps its deadline
                 S_WAITING => {
                     let sp = self.reg(r::SP);
-                    let ns = self.rd64_block(self.region(P_STACK) + 8 * (sp + 1), 1)[0] as i64;
+                    let mut ns = [0u64];
+                    self.rd64_into(self.region(P_STACK) + 8 * (sp + 1), &mut ns);
+                    let ns = ns[0] as i64;
                     let deadline = Instant::now() + Duration::from_nanos(ns.clamp(0, MAX_WAIT_NS) as u64);
                     let g = self.group().clone();
                     g.keep_timed(self.slot, self.reg(r::WAIT_PA), deadline);
@@ -1347,11 +1462,22 @@ impl Program {
 
     /// Start the context: `cmd` is INVOKE, RESUME or WAKE. Under `world` read, so no
     /// thread's memory.grow runs meanwhile, and with the program's memory size.
+    /// The context's and the core's counters, as a mark (WPU_MARKS)
+    fn mark_ctr(&self, m: crate::mark::M) {
+        let (cyc, ret) = (self.reg(r::CYC_LO) as u64, self.reg(r::RET_LO) as u64);
+        let (fills, sw) = (self.wpu.g(g::IC_FILLS) as u64, self.wpu.g(g::SWITCHES) as u64);
+        crate::mark::mark(m, cyc | ret << 32, fills | sw << 32);
+    }
+
     fn go(&mut self, cmd: u32) {
         let g = self.group().clone();
         let _w = g.world.read().unwrap();
         self.sync_mem(&g);
         self.tlog(format_args!("go {cmd:#x}"));
+        crate::mark::mark(crate::mark::M::Go, self.ctx as u64, cmd as u64);
+        if crate::mark::on() {
+            self.mark_ctr(crate::mark::M::GoCtr);
+        }
         self.set(r::CMD, cmd);
     }
 
@@ -1578,6 +1704,7 @@ impl Program {
     }
 
     fn hostcall(&mut self, host: &mut dyn Host) -> Result<Option<Outcome>, String> {
+        crate::mark::mark(crate::mark::M::Hc0, self.ctx as u64, 0);
         let t0 = Instant::now();
         self.host_calls += 1;
         let hc = self.reg(r::HC); // SP, counts, index and kind in one read (R2)
@@ -1663,7 +1790,14 @@ impl Program {
                 }
             };
         }
-        let rt = self.rtypes.get(&idx).cloned().unwrap_or_default();
+        // the results' masks (at most 15 results, HC[11:8]), on the stack (`Vals`)
+        let mut masks = [0u64; 16];
+        let nrt = self.rtypes.get(&idx).map_or(0, |t| {
+            for (m, t) in masks.iter_mut().zip(t) {
+                *m = vmask(*t);
+            }
+            t.len()
+        });
         let r = {
             let mut m = Mem::begin(self);
             let r = host.call(idx, &args, &mut m);
@@ -1671,6 +1805,7 @@ impl Program {
             m.end();
             (r, t)
         };
+        crate::mark::mark(crate::mark::M::Hc1, self.ctx as u64, idx as u64);
         let (r, t_done) = r;
         // the program's turn ended during the call, or this thread has had the context
         // for SLICE and a sibling waits: out of it now, as RUNNING would be (a program
@@ -1697,11 +1832,14 @@ impl Program {
         }
         match r {
             HostResult::Ok(v) => {
-                if v.len() != nres || nres != rt.len() {
+                if v.len() != nres || nres != nrt {
                     return Err(format!("host function {idx} returned {} values, expected {nres}", v.len()));
                 }
-                let v: Vec<u64> = v.iter().zip(&rt).map(|(x, t)| x & vmask(*t)).collect();
-                self.wr64_block(slots, &v);
+                let mut w = [0u64; 16];
+                for (i, x) in v.iter().enumerate() {
+                    w[i] = x & masks[i];
+                }
+                self.wr64_block(slots, &w[..nres]);
                 if self.prof.is_some() {
                     self.t_res = Some(self.prof_add(5, t_done));
                 }
@@ -1883,20 +2021,31 @@ impl<'a> Mem<'a> {
     fn read_(&mut self, addr: u32, n: usize) -> Result<Vec<u8>, Fault> {
         self.check(addr, n)?;
         let mut buf = vec![0u8; n];
+        self.read_into(addr, &mut buf)?;
+        Ok(buf)
+    }
+
+    /// Bytes of the program's memory into `out`; a few without allocating (`Vals`).
+    pub fn read_into(&mut self, addr: u32, out: &mut [u8]) -> Result<(), Fault> {
+        let n = out.len();
+        self.check(addr, n)?;
         if n == 0 {
-            return Ok(buf);
+            return Ok(());
         }
         if self.direct() {
-            self.p.wpu.t.ddr_read(self.p.bases[P_MEM] as u64 + addr as u64, &mut buf);
+            self.p.wpu.t.ddr_read(self.p.bases[P_MEM] as u64 + addr as u64, out);
         } else {
             let (lo, hi) = (addr & !3, (addr as u64 + n as u64 + 3) as u32 & !3);
-            let mut w = vec![0u32; ((hi - lo) / 4) as usize];
+            let (mut st, mut heap) = ([0u32; 66], Vec::new());
+            let w = words(&mut st, &mut heap, ((hi - lo) / 4) as usize);
             let _port = self.p.port_at_mem();
-            self.p.wpu.t.read_block(MEM + lo, &mut w);
-            let raw: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
-            buf.copy_from_slice(&raw[(addr - lo) as usize..(addr - lo) as usize + n]);
+            self.p.wpu.t.read_block(MEM + lo, w);
+            let s = (addr - lo) as usize;
+            for (i, o) in out.iter_mut().enumerate() {
+                *o = w[(s + i) / 4].to_le_bytes()[(s + i) % 4];
+            }
         }
-        Ok(buf)
+        Ok(())
     }
 
     fn write_(&mut self, addr: u32, data: &[u8]) -> Result<(), Fault> {
@@ -1931,10 +2080,16 @@ impl<'a> Mem<'a> {
         // exactly those bytes from DDR (the worker's stores completed before it
         // answered), with byte enables at the edges: the rest of a word may be another
         // thread's store, which a whole-word write would undo (D-079)
-        let mut buf = vec![0u8; n as usize];
-        self.p.wpu.t.ddr_read(self.p.bases[P_MEM] as u64 + addr as u64, &mut buf);
+        let (mut st, mut heap) = ([0u8; crate::mbox::WRITES_BYTES as usize], Vec::new());
+        let buf = if n as usize <= st.len() {
+            &mut st[..n as usize]
+        } else {
+            heap.resize(n as usize, 0);
+            &mut heap[..]
+        };
+        self.p.wpu.t.ddr_read(self.p.bases[P_MEM] as u64 + addr as u64, buf);
         let _port = self.p.port_at_mem();
-        self.p.wpu.t.write_bytes(MEM + addr, &buf);
+        self.p.wpu.t.write_bytes(MEM + addr, buf);
         Ok(())
     }
 

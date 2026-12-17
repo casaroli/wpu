@@ -270,6 +270,7 @@ fn map_memory(fd: i32) -> Option<(*mut u8, u64)> {
 
 /// Enter the sandbox (see the module comment); returns the preopened directory.
 fn sandbox(cwd: &Path) -> Result<i32, String> {
+    crate::mark::start(); // its file opened while it still can be
     if std::env::var_os("WPU_NO_SANDBOX").is_some() {
         let c = std::ffi::CString::new(cwd.as_os_str().as_encoded_bytes()).map_err(|_| "bad path")?;
         let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };

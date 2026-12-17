@@ -9,7 +9,7 @@ use crate::guest::GuestMem;
 use crate::mbox::{self, Shared};
 use crate::regs::trap;
 use crate::worker::{EMPTY_ROOT, Setup};
-use crate::wpu::{Host, HostResult, Mem};
+use crate::wpu::{Host, HostResult, Mem, Results};
 
 pub struct WorkerHost {
     child: Child,
@@ -96,11 +96,15 @@ pub fn call(mb: &Shared, has_slice: bool, memops: &mut u64, idx: u32, args: &[u6
     }
     let prof = mem.profiling();
     let (t_post, mut memop_ns) = (std::time::Instant::now(), 0u64);
+    crate::mark::mark(crate::mark::M::Post, idx as u64, 0);
     mb.post(mbox::CALL);
     loop {
         match mb.wait_tick(&[mbox::MEMOP, mbox::DONE], alive, 10, &mut || idle(mem)) {
             None => return None,
-            Some(mbox::DONE) => break,
+            Some(mbox::DONE) => {
+                crate::mark::mark(crate::mark::M::Done, idx as u64, 0);
+                break;
+            }
             Some(_) => {
                 // a memory request: within the call's memory, at most the data area
                 *memops += 1;
@@ -108,13 +112,7 @@ pub fn call(mb: &Shared, has_slice: bool, memops: &mut u64, idx: u32, args: &[u6
                 let m = mb.m();
                 let (a, n) = (m.m_addr, (m.m_len as usize).min(mbox::DATA));
                 let ok = if m.m_op == mbox::M_READ {
-                    match mem.read(a, n) {
-                        Ok(v) => {
-                            m.data[..n].copy_from_slice(&v);
-                            true
-                        }
-                        Err(_) => false,
-                    }
+                    mem.read_into(a, &mut m.data[..n]).is_ok()
                 } else {
                     mem.write(a, &m.data[..n]).is_ok()
                 };
@@ -143,7 +141,7 @@ pub fn call(mb: &Shared, has_slice: bool, memops: &mut u64, idx: u32, args: &[u6
         }
     }
     let r = match m.status {
-        mbox::R_OK => HostResult::Ok(m.results[..(m.nres as usize).min(mbox::MAX_RESULTS)].to_vec()),
+        mbox::R_OK => HostResult::Ok(Results::from_slice(&m.results[..(m.nres as usize).min(mbox::MAX_RESULTS)])),
         mbox::R_EXIT => HostResult::Exit(m.code),
         _ => HostResult::Trap(m.code),
     };

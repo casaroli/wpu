@@ -19,7 +19,10 @@
  *                                they start, how long they last (D-089, slots);
  *                                TURNS_RAW=1 prints each turn (length, last read,
  *                                start and end on the wall clock, µs mod 100 s)
- *   cacheprobe writes [SEC]      write 64 KiB to stdout over and over: a victim
+ *   cacheprobe rate [SEC]        read the clock for SEC s; the reads in each 100 ms
+ *   cacheprobe alt [MS [SEC]]    compute over every line for MS ms (1000), then write
+ *                                64 KiB chunks for MS ms, and again: a sender
+ *   cacheprobe writes [SEC [KIB]] write KIB KiB (64) to stdout over and over: a victim
  *                                that keeps the ARM side busy with host calls
  *
  * The prediction for one core (R2): `timer` sees the same for hits and misses, since
@@ -276,19 +279,51 @@ static void turns_mode(unsigned secs, unsigned gap_us) {
     unsigned long long off = (unsigned long long)rt.tv_sec * 1000000000ull + rt.tv_nsec - now_ns();
     if (getenv("TURNS_RAW"))   /* each whole turn: its length, its last read, start, end (us) */
         for (unsigned i = 1; i + 1 < n; i++)
-            printf("raw %.1f %.1f %llu %llu\n", (en[i] - st[i]) / 1e3, lr[i] / 1e3,
-                   (st[i] + off) / 1000 % 100000000, (en[i] + off) / 1000 % 100000000);
+            printf("raw %.1f %.1f %llu %llu %llu\n", (en[i] - st[i]) / 1e3, lr[i] / 1e3,
+                   (st[i] + off) / 1000 % 100000000, (en[i] + off) / 1000 % 100000000, rd[i]);
+}
+
+/* ---- alt: computing, then writing, by turns of MS ms: does a spy see which? */
+static void alt_mode(unsigned ms, unsigned secs) {
+    unsigned long long t0 = now_ns(), end = t0 + secs * 1000000000ull, period = ms * 1000000ull;
+    while (now_ns() < end) {
+        unsigned long long t = now_ns();
+        if ((t - t0) / period % 2 == 0) all_sets(0);
+        else {
+            fwrite(buf, 1, 65536, stdout);
+            fflush(stdout);
+        }
+    }
+}
+
+/* ---- rate: clock reads per 100 ms, over time */
+static void rate_mode(unsigned secs) {
+    unsigned nb = secs * 10;
+    unsigned *b = calloc(nb, sizeof *b);
+    unsigned long long t0 = now_ns();
+    for (;;) {
+        unsigned long long k = (now_ns() - t0) / 100000000ull;
+        if (k >= nb) break;
+        b[k]++;
+    }
+    printf("rate: clock reads per 100 ms\n");
+    for (unsigned i = 0; i < nb; i++) printf("%u%c", b[i], i % 10 == 9 ? '\n' : ' ');
+    free(b);
 }
 
 /* ---- writes: host calls that keep the ARM side busy */
-static void writes_mode(unsigned secs) {
+static void writes_mode(unsigned secs, unsigned kib) {
     unsigned long long end = now_ns() + secs * 1000000000ull, n = 0;
+    size_t len = (size_t)(kib ? kib : 64) * 1024;
+    /* a write larger than the buffer is one host call: a call that takes long */
+    char *b = len > 65536 ? calloc(1, len) : buf;
+    if (!b) return;
     while (now_ns() < end) {
-        fwrite(buf, 1, 65536, stdout);
+        fwrite(b, 1, len, stdout);
         fflush(stdout);
         n++;
     }
-    fprintf(stderr, "writes: %llu of 64 KiB in %u s\n", n, secs);
+    fprintf(stderr, "writes: %llu of %zu KiB in %u s\n", n, len / 1024, secs);
 }
 
 int main(int argc, char **argv) {
@@ -303,9 +338,11 @@ int main(int argc, char **argv) {
     else if (!strcmp(mode, "victim")) victim_mode(argc > 2 ? a : SETS, b ? b : 10);
     else if (!strcmp(mode, "duty")) duty_mode(a, b, argc > 4 ? (unsigned)atoi(argv[4]) : 10);
     else if (!strcmp(mode, "turns")) turns_mode(a ? a : 20, b ? b : 3000);
-    else if (!strcmp(mode, "writes")) writes_mode(a ? a : 10);
+    else if (!strcmp(mode, "writes")) writes_mode(a ? a : 10, b);
+    else if (!strcmp(mode, "rate")) rate_mode(a ? a : 10);
+    else if (!strcmp(mode, "alt")) alt_mode(a ? a : 1000, b ? b : 20);
     else {
-        fprintf(stderr, "usage: cacheprobe timer|clock|spy|victim|duty|turns|writes ...\n");
+        fprintf(stderr, "usage: cacheprobe timer|clock|spy|victim|duty|turns|writes|rate|alt ...\n");
         return 2;
     }
     return 0;

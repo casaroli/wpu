@@ -28,6 +28,7 @@ mod fs;
 mod guest;
 mod image;
 mod irq;
+mod mark;
 mod mbox;
 mod regs;
 mod sched;

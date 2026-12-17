@@ -335,6 +335,7 @@ pub fn serve(mb: &Shared, slice: Option<Slice>, w: &std::sync::Mutex<Wasi>, aliv
             return;
         }
         let t0 = std::time::Instant::now();
+        crate::mark::mark(crate::mark::M::CCall, mb.m().idx as u64, 0);
         let (idx, args, size, direct) = {
             let m = mb.m();
             (m.idx, m.args[..(m.nargs as usize).min(mbox::MAX_ARGS)].to_vec(), m.mem_size, m.direct != 0)
@@ -380,6 +381,7 @@ pub fn serve(mb: &Shared, slice: Option<Slice>, w: &std::sync::Mutex<Wasi>, aliv
             HostResult::Fail(_) => unreachable!(),
         }
         m.svc_ns = t0.elapsed().as_nanos().min(u32::MAX as u128) as u32;
+        crate::mark::mark(crate::mark::M::CDone, idx as u64, 0);
         mb.post(mbox::DONE);
     }
 }
@@ -537,6 +539,10 @@ fn seccomp() -> Result<(), String> {
 /// process (the daemon takes the client's pid for its own while the socket is open).
 #[cfg(target_arch = "aarch64")]
 pub fn seccomp_client() -> Result<(), String> {
+    // getcpu for the marks, only while they are on (`mark::start`, before this)
+    if crate::mark::start() {
+        return seccomp_with(&[73, 207, libc::SYS_getcpu as u32], true);
+    }
     seccomp_with(&[73, 207], true)
 }
 

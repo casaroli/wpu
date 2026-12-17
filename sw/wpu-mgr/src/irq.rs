@@ -104,7 +104,10 @@ impl Irq {
                 return false;
             }
             if Instant::now() >= spin_end {
-                return self.sleep(ctx, t0 + timeout, pokes);
+                crate::mark::mark(crate::mark::M::IrqSleep, ctx as u64, 0);
+                let s = self.sleep(ctx, t0 + timeout, pokes);
+                crate::mark::mark(crate::mark::M::IrqWake, ctx as u64, s as u64);
+                return s;
             }
         }
         true
