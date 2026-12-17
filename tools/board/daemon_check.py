@@ -15,7 +15,10 @@ The gate for software-only changes to the daemon and wpu-run; the simulation
      (C, wasi-libc) and Rust std threads, each alone, then together with more threads
      than contexts and an R1 program beside them;
    - memory: three programs asking for more memory than fits at once (the last
-     waits for a buffer).
+     waits for a buffer);
+   - rings: four lockbench ping-pong programs of 4 threads at once (20 threads on 8
+     contexts), each in a bounded time: a daemon that parks threads which wait
+     microseconds at a time makes them crawl (D-086: 58 s each, against under 1 s).
 3. Every output and status equal to the model's (threaded programs: the status
    each program computes from its own checks; pthreads: its exact output); the
    daemon's log: swaps happened, waits were kept, the stopped one was paused and
@@ -38,6 +41,9 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "sw"), str(ROOT / "tests" / "sw")]
 PROGS = ROOT / "build" / "board" / "wasi"
 OUT = ROOT / "build" / "board-daemon"
+# phase 7: ping-pong programs at once, each under RING_MAX_S of its own time (0.2 to
+# 0.8 s on VERSION 10 with D-086; 58 s when every waiting thread was parked at a tick)
+RINGS, RING_N, RING_MAX_S = 4, 20000, 5.0
 REMOTE = "/tmp/wpu-daemon-check"
 
 # a fixed environment, the same for the model and the board (env -i)
@@ -189,6 +195,9 @@ def board_script(cs, copies: int, nctx_hint: int, tcs) -> str:
     for k in range(3):
         lines.append(f"{run} /usr/local/bin/wpu-run --pages 1500 ./primes.wasm {STOP_N} < /dev/null "
                      f"> res/mem{k}-primes.txt 2> res/mem{k}-primes.err &")
+    lines += ["wait", f"# 7. rings (D-086): {RINGS} lockbench ping-pong programs of 4 threads at once"]
+    for k in range(RINGS):
+        lines.append(f"{run} ./lockbench.wasm pingpong 4 {RING_N} < /dev/null > res/ring{k}.txt 2> res/ring{k}.err &")
     lines += ["wait",
               'sudo journalctl -u wpu-mgrd --since "$since" --no-pager -o cat > res/daemon.log',
               "systemctl is-active wpu-mgrd > res/active.txt"]
@@ -220,6 +229,8 @@ def main() -> int:
         src = tw[prog] if prog in tw else wasm_of(prog)
         (stage / f"{prog}.wasm").write_bytes(src.read_bytes())
         (stage / f"{prog}.wasm").chmod(0o755)
+    (stage / "lockbench.wasm").write_bytes(wasm_of("lockbench").read_bytes())
+    (stage / "lockbench.wasm").chmod(0o755)
     (stage / "run.sh").write_text(board_script(cs, a.copies, 8, tcs))
     (stage / "one.sh").write_text(ONE.format(env=" ".join(f"{k}={shlex.quote(v)}" for k, v in ENV.items())))
     subprocess.run(["ssh", a.board, f"rm -rf {REMOTE} && mkdir -p {REMOTE}"], check=True)
@@ -278,6 +289,16 @@ def main() -> int:
         # the killed one: whatever it printed before the kill, a prefix
         if out.read_bytes() != ref and not ref.startswith(out.read_bytes()):
             bad.append(f"{out.stem}: output differs from primes {STOP_N} alone")
+
+    for k in range(RINGS):
+        n += 1
+        out = (res / f"ring{k}.txt").read_text(errors="replace")
+        err = (res / f"ring{k}.err").read_text(errors="replace")
+        secs = float(err.split("lockbench: ", 1)[1].split()[0]) if "lockbench: " in err else None
+        if "correct" not in out or secs is None:
+            bad.append(f"ring{k}: {out.strip()[-120:]} {err.strip()[-200:]}")
+        elif secs > RING_MAX_S:
+            bad.append(f"ring{k}: {secs:.1f} s, more than {RING_MAX_S} s (threads parked while they ring? D-086)")
 
     def has(pid: str, what: str) -> bool:
         return any(f"pid {pid} " in ln and what in ln for ln in log)
