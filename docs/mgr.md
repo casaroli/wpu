@@ -272,7 +272,7 @@ with the paths the board no longer takes (memory through the mailbox).
   does with them. In `slots` the live programs take turns in a fixed rotation: each
   program's turn comes round whether it wants the core or not (a clock thread,
   `slots`, ends and starts them), and its client serves its host calls only in its
-  turns, in steps, held at a gate in between (D-091, proposed), so neither its pauses
+  turns, in steps, held at a gate in between (D-091), so neither its pauses
   nor its long host calls show; a program that waits costs the others its turns. A
   program that starts waits for the boundary (`r2.md` §10 has the measurements and
   the cost). `WPU_SCHED_TRACE` logs

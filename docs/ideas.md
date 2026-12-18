@@ -38,7 +38,7 @@ own A53 for its clients (`taskset`; 4 A53s, so at most 4 domains); serve a call
 started in a turn only during the program's own turns (the client checks the turn
 between steps), which needs the client's work to be cut into steps.
 
-**Then (18 Dec):** the last one, with a fixed schedule, became D-091 (proposed;
+**Then (18 Dec):** the last one, with a fixed schedule, became D-091 (agreed;
 `r2.md` §10). SIGSTOP was out: the daemon runs as `wpu` and may not signal another
 user's client, and a stop of its own would mix with the user's Ctrl-Z. Beside the
 8 MiB writer the spy's turns are 100 ms every 210 ms again, and its reads a turn
