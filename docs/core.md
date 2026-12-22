@@ -259,7 +259,7 @@ one-word loads and stores**, from 1.10 (fib_iter -O2) to 2.52 (fib_iter -O0). M4
 needed about 10.8. Fast calls and returns: **1.41**, fib_rec -O2 1.23 (from 1.66). Loads and stores
 continuing in the pipeline: **1.26**, sha256 -O2 1.06, sha256 -O0 1.22.
 
-## 3. Host port and register map (VERSION 11)
+## 3. Host port and register map (VERSION 12)
 
 A 32-bit request/acknowledge bus. The host holds `h_valid` until `h_ready`; on the
 board the AXI-Lite shell wraps it (M3). Address bits [27:24] select the region:
@@ -500,9 +500,16 @@ switching, sharing the pools and the host port under load:
    HOSTCALL, its results still pushed), the switch's time the same beside a domain
    that touches the cache, spins or is halted. `slots_corpus`: the corpus in
    lockstep with slots on, the lanes in three domains (`WPU_SLOTS_LIMIT` records).
+   **VERSION 12** (`version12`, D-093): a context stopped in a host call, with values
+   on its stack and call stack, in a global and its table, saved by CMD_SAVE (the
+   image in DDR is its regions in order), refused for an image past the code area
+   (ENGINE's count unchanged), loaded by CMD_LOAD into a context whose regions lie
+   elsewhere, its call answered there with the same result, retired count and
+   signature as an unswapped run; then PORT_DOM dropping and flagging a write in
+   another domain's window and letting one land in its own.
    **Perf** (not in the default run's pass criteria): cycles per instruction of the
    demo programs, written to `build/sim/core/perf.json`.
-8. **Mutation check** (`make mutate`, `tools/mutate_core.py`): each of 73 safety
+8. **Mutation check** (`make mutate`, `tools/mutate_core.py`): each of 83 safety
    checks is removed in turn and must be caught by the check named for it: the
    random-image test (instruction checks, the fast-path overflow, and the fast-path
    guards: fetch-ahead and operand-read bounds, tos reload), the formal proof (the
@@ -527,8 +534,12 @@ switching, sharing the pools and the host port under load:
    loaded meanwhile, DOM written only while stopped, an immediate HALT only out of
    the core and not as the core loads it, caught by the proof; the context leaving
    at the pad, the switch emptying the caches and a resumed host call staying one,
-   caught by `version11`; the switch holding host accesses, caught by the proof), 73
-   in all;
+   caught by `version11`; the switch holding host accesses and a HALT of an answered
+   host call marking DBG, caught by the proof); VERSION 12 adds 9 (the engine's
+   context busy, never a WAITING one, its image out of the code area, the stack only
+   to its limit, words only where it may, after a fill's word in flight, and
+   PORT_DOM's drop, caught by the proof; the slot it saves and the high word it
+   writes, caught by `version12`), 83 in all;
    **hazards**, a directed test, runs the pairs random images rarely produce
    against the model.
 9. **Formal** (`make formal`, D-049). SymbiYosys with yosys-slang; RAMs replaced by
@@ -551,9 +562,16 @@ switching, sharing the pools and the host port under load:
    caches idle when a slot starts, a fill runs only in its domain's windows, no
    context of a fill's region is loaded while it runs, no host DDR access starts in a
    switch, and a context's domain
-   changes only by a host write while it is stopped (P6, P9). A cover task shows stores,
+   changes only by a host write while it is stopped (P6, P9); the save engine (VERSION
+   12) copies only between the regions its context had at the command and that
+   context's image, which lies in the window out of the code area, its context never
+   RUNNING, WAITING or in the core meanwhile nor its regions changed, words only in a
+   pad once the switch is done or in its context's domain's window, one user of the
+   memory cache's port b at a time; and with PORT_DOM set a host access to linear
+   memory starts only in that domain's window (P10). A cover task shows stores,
    preemption, two RUNNING contexts, a fill beside a guest, a wait that blocks, an
-   immediate HALT and a slot switch are reachable (the proof is not vacuous); `cover_r2` (two contexts) reaches a
+   immediate HALT, a slot switch, the engine saving and loading, and PORT_DOM dropping
+   an access are reachable (the proof is not vacuous); `cover_r2` (two contexts) reaches a
    notify that wakes a waiter, 24 cycles from reset. The covers use Bitwuzla, the
    proof Yices.
 

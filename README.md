@@ -16,26 +16,63 @@ and function table, and the core checks every access.
 
 This is a research prototype.
 
+## Why it is different
+
+- **No runtime, no JIT, no trusted compiler.** The core executes a direct encoding of
+  Wasm ([isa.md](docs/isa.md)), about 1.2 cycles per instruction, and makes every
+  check Wasm requires itself: bounds, types, stack and call depth, indirect calls.
+  A converter that produced a bad image would be stopped by the core's fence, a
+  second, independent check on every memory access.
+- **Isolation is proven, not promised.** SymbiYosys proves, by k-induction for every
+  reachable state, that a program touches only its own regions, cannot change its
+  own descriptor, wakes only waiters on its own memory, and, with the core's slots
+  on, runs only in its own time ([core.md](docs/core.md) §5). Mutants of the RTL
+  that break a check must each be caught by the proof or a test
+  (`tools/mutate_core.py`).
+- **Every program checked against a reference model, instruction by instruction.**
+  The simulated core runs in lockstep with the Python model (one commit-log line per
+  retired instruction, per context); the model agrees with Wasmtime and the official
+  spec tests.
+- **Threads in hardware.** Atomics, `wait` and `notify` run in the core: a
+  contended hand-off between threads costs 1.3 µs, against 13 to 15 µs between OS
+  threads under WAMR on the board's A53s, using 0.02 s of ARM CPU instead of up to
+  3 s ([r2.md](docs/r2.md) §8).
+- **Programs that share the core cannot see each other through it.** The core runs
+  one program's domain at a time, in slots it times itself to the cycle, and
+  empties both caches in a fixed pad between them; a save engine swaps contexts
+  without the manager's timing showing. A cache-probing spy sees the same thing
+  beside an idle program, one that fills the whole cache, and one that computes in
+  bursts ([r2.md](docs/r2.md) §10).
+- **Debuggable like a CPU.** Halt, single-step, hardware breakpoints and
+  watchpoints per context, while the other programs keep running; every outside
+  input is a logged host call, so a run can be replayed and stepped backwards
+  ([debugging.md](docs/debugging.md)).
+
 ## Where we are
 
-**Release R1 is done** (December 2026):
+**R1 and R2 are done** (December 2026), and so is isolation on a shared core:
 
-- Unmodified C and Rust programs (WASI preview 1) run on the WPU as `./prog.wasm`.
-- 8 programs run at once in hardware, and up to 16 are live with swapping.
+- Unmodified C and Rust programs (WASI preview 1) run on the WPU as `./prog.wasm`,
+  threaded ones too (`-pthread`, Rust `std::thread`, wasi-threads).
+- 8 hardware contexts, and up to 16 live programs with swapping; threads of one
+  program share its memory and nothing else does.
 - A program that misbehaves is stopped by the hardware. Isolation is proven
   formally and tested with hostile programs.
 - One core at 100 MHz runs about 80 million Wasm instructions per second while
   using almost no CPU on the ARM side.
+- With the core's slots (VERSION 12, the default), four 4-thread programs at once
+  on 8 contexts take 0.39 to 0.80 s each, and the spy above learns nothing.
 
-**Next: R2, threads.** Then the component model (R3), several cores (R4) and a
-faster clock (R5). See [the roadmap](docs/roadmap.md).
+**Next: the component model with WASI 0.2/0.3 (R3).** Then several cores (R4), a
+faster clock (R5) and the WPU on AWS F2 instances (R6). See
+[the roadmap](docs/roadmap.md).
 
 ## Start here
 
 | If you want to... | Read |
 |---|---|
-| see it work (a 15-minute demo against Wasmtime and WAMR) | [docs/demo.md](docs/demo.md) |
-| understand how it works, with diagrams | [docs/r1.md](docs/r1.md) |
+| see it work (a 15-minute demo against Wasmtime and WAMR, threads included) | [docs/demo.md](docs/demo.md) |
+| understand how it works, with diagrams | [docs/r1.md](docs/r1.md), then threads and isolation in [docs/r2.md](docs/r2.md) |
 | know what comes next | [docs/roadmap.md](docs/roadmap.md) |
 | know why something is the way it is | [docs/decisions.md](docs/decisions.md) |
 
@@ -76,7 +113,8 @@ Everything is driven by the `Makefile`. The main targets:
 | Command | What it does | Time |
 |---|---|---|
 | `make test-sw` | converter and model against Wasmtime, the official spec tests | minutes |
-| `make test-rtl` | simulation of the hardware, in lockstep with the model, and of the manager and daemon on it | ~2.5 hours |
+| `make test-rtl` | simulation of the hardware, in lockstep with the model, and of the manager and daemon on it | ~6 hours |
+| `make mutate` | break the RTL's checks one at a time; the proof or a test must catch each | hours |
 | `make formal` | the formal isolation proofs | minutes |
 | `make wpu` | build the FPGA bitstream with Vivado | ~1 hour |
 | `make board-mgrd` | install the daemon on the board: `./prog.wasm` works | 1 minute |
@@ -97,14 +135,14 @@ setup: [docs/toolchain.md](docs/toolchain.md). The board: an Ultra96-v2 with PYN
 |---|---|
 | [demo.md](docs/demo.md) | The demo: the WPU against Wasmtime and WAMR, step by step |
 | [r1.md](docs/r1.md) | R1 explained: the parts, how a program runs, isolation, verification |
-| [roadmap.md](docs/roadmap.md) | Where we are and where we are going |
-| [r2.md](docs/r2.md) | R2 (threads): the design |
+| [roadmap.md](docs/roadmap.md) | Where we are and where we are going (R3 to R6) |
+| [r2.md](docs/r2.md) | R2 (threads): the design, the builds and what was measured; isolation between programs on a shared core (§10) |
 | [ideas.md](docs/ideas.md) | Ideas and explorations: questions explored, not decisions or plans |
 | [decisions.md](docs/decisions.md) | Every design decision, with its reasons |
-| [core.md](docs/core.md) | The core's hardware in detail: pools, contexts, pipeline, caches, registers, proofs |
+| [core.md](docs/core.md) | The core's hardware in detail: pools, contexts, pipeline, caches, slots, the save engine, registers, proofs |
 | [isa.md](docs/isa.md) | The WPU instruction set |
 | [converter.md](docs/converter.md) | The converter and the image format |
-| [mgr.md](docs/mgr.md) | The native manager, the daemon and `wpu-run` |
+| [mgr.md](docs/mgr.md) | The native manager, the daemon and `wpu-run`: threads, swapping, isolation modes |
 | [wasi.md](docs/wasi.md) | WASI on the WPU |
 | [debugging.md](docs/debugging.md) | Halting, stepping, breakpoints, replay and reverse stepping |
 | [benchmarks.md](docs/benchmarks.md) | Every measurement, with dates and builds |

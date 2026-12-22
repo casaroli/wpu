@@ -3,7 +3,7 @@
 Every measurement, with its date and build (each section is dated). The
 demo's numbers are in [demo.md](demo.md).
 
-## At a glance (R1, 14 Dec 2026)
+## At a glance (R1, 14 Dec 2026; threads and isolation added 22 Dec)
 
 The current numbers, with the section each comes from. The WPU runs at 100 MHz and
 the A53 cores at 1.2 GHz.
@@ -19,6 +19,10 @@ the A53 cores at 1.2 GHz.
 | Float operations | 4,000 f64 operations in 1.6 ms in hardware (614 ms through the manager) | [the float unit](#r1-the-float-unit-on-the-board-2026-12-13-build-0eb06366-100-mhz) |
 | Integer division | 68 cycles (one bit per cycle); multiplication 8 | `core.md` |
 | ARM CPU used while a program runs on the WPU | `spin.wasm` for 4 s: 10 ms (wpu-run), 0 ms (daemon) | [D-069](#d-069-progwasm-through-wpu-mgrd-build-0x0d12be80-14-dec) |
+| Threads: a contended hand-off (ping-pong, wait/notify) | 1.3 µs a hop on the WPU, 13 to 15 µs under WAMR on the A53s; 0.02 s of ARM CPU against 0.7 to 3.1 s | [r2.md §8](r2.md#8-measured-on-the-board-phase-4) |
+| Threads: pthreads, 4 workers on one mutex, 200,000 items | WPU 0.47 s using 0.03 s of CPU; WAMR 0.64 s using 2.14 s | [demo.md](demo.md) §5 |
+| Isolation: four 4-thread programs at once on 8 contexts, in the core's slots | 0.39 to 0.80 s each (37 s before the save engine) | [r2.md §10](r2.md), VERSION 12 |
+| Isolation: two busy programs at once, 10 s | 54,000 passes each in the core's slots, 10,000 without isolation (the cache thrashes), 107,000 alone | [r2.md §10](r2.md), VERSION 12 |
 
 The speed comparisons run through the Python manager, which loads code into the
 core's on-chip code pool. With code in DDR behind the instruction cache (D-067, as

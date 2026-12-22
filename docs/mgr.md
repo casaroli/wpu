@@ -264,12 +264,25 @@ with the paths the board no longer takes (memory through the mailbox).
   waiting for stdin give their contexts away, and Ctrl-Z parks a program while
   others wait. With `WPU_SWAP_CHECK` set the daemon reads back every swap-in and
   logs any difference (the simulation test does).
-- **Isolation (D-089):** `--isolate slots` (the default since 17 Dec 2026) or `turns`
-  (`off` shares the core; the service reads `WPU_MGRD_ARGS` from
-  `/etc/default/wpu-mgrd`) runs one program at a time, its threads on every context; both caches are emptied and the notify filter
+- **Isolation in the core's slots (D-092, D-093; VERSION 11 and 12):** `--isolate
+  slots`, the default. Each live program is a domain (1 to 15) in the core's own
+  schedule; the core runs only the slot's domain, in slots of `--slot-len` cycles
+  (100 ms by default) on a grid it keeps itself, and switches in a fixed pad (the
+  context leaves, both caches are emptied), so every slot starts on its cycle
+  whatever the last program did. Programs stay resident in their contexts while
+  their threads fit an equal share; when the program whose slot is next needs
+  more, the current one gives its contexts back as its gate shuts, its threads
+  parking by the save engine (CMD_SAVE into an image of the program's own) in its
+  own window, and the next one's threads load in the pad or its own window. Its
+  client serves host calls only in its slots, held at a gate (D-091), and the bytes
+  a worker wrote go through the port with its domain (PORT_DOM), so they never land
+  in another domain's slot. `r2.md` §10 has the measurements.
+- **Isolation by the manager (D-089, D-091):** `--isolate soft-slots` (the default
+  from 17 to 21 Dec 2026) or `turns` (`off` shares the core; the service reads
+  `WPU_MGRD_ARGS` from `/etc/default/wpu-mgrd`) runs one program at a time, its threads on every context; both caches are emptied and the notify filter
   handed over when another program gets the core, and turns start 5 ms after a
   100 ms boundary, so a program cannot tell from the cache or the clock what another
-  does with them. In `slots` the live programs take turns in a fixed rotation: each
+  does with them. In `soft-slots` the live programs take turns in a fixed rotation: each
   program's turn comes round whether it wants the core or not (a clock thread,
   `slots`, ends and starts them), and its client serves its host calls only in its
   turns, in steps, held at a gate in between (D-091), so neither its pauses

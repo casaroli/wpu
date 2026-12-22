@@ -4,6 +4,11 @@ Unmodified programs built for `wasm32-wasip1` run on the WPU: an ordinary C prog
 built with wasi-sdk at default flags, and an ordinary Rust program built with cargo.
 The same path works on the reference model, on the simulated core and on the board.
 
+Since R2, threaded programs too: C with `-pthread` and Rust `std::thread`, built for
+`wasm32-wasip1-threads`, through `wasi.thread-spawn` (wasi-threads). Each thread
+runs in a hardware context of its own on the program's shared memory, with atomics
+and wait/notify in the core ([r2.md](r2.md), [mgr.md](mgr.md)).
+
 ## How a WASI call runs
 
 With `./prog.wasm` (D-069) the program's own process, `wpu-run`, serves its WASI

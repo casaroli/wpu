@@ -1,14 +1,18 @@
 # WPU roadmap: where we are, where we are going
 
-Updated 14 Dec 2026, after R1. The order of work is agreed in D-055 (DDR, then core
+Updated 22 Dec 2026, after R2 and the isolation between programs on a shared core. The order of work is agreed in D-055 (DDR, then core
 features, then parallel cores, then the clock) and cut into releases, each ending in
 something a user can run (D-061). Every decision is in [decisions.md](decisions.md).
 
 ## 1. Where we are
 
-**R1 is done.** Unmodified C and Rust programs (WASI preview 1) run on the WPU as
-`./prog.wasm`, isolated by the hardware, many at once, while the ARM cores stay free.
-How it works: [r1.md](r1.md). The demo: [demo.md](demo.md).
+**R1 and R2 are done.** Unmodified C and Rust programs (WASI preview 1), threaded
+ones included, run on the WPU as `./prog.wasm`, isolated by the hardware, many at
+once, while the ARM cores stay free. Since 22 Dec programs that share the core also
+cannot see each other through it: the core runs one program's domain at a time in
+slots it times itself, empties the caches between them, and swaps contexts with a
+save engine (VERSION 12). How it works: [r1.md](r1.md), [r2.md](r2.md). The demo:
+[demo.md](demo.md).
 
 ```mermaid
 timeline
@@ -27,6 +31,14 @@ timeline
   14 Dec : ./prog.wasm through wpu-mgrd
          : Ctrl-Z, a buffer per program, swapping
          : daemon without root, host calls 26 to 16 us
+  15 Dec : R2 atomics, wait and notify in the core
+         : wasi-threads, pthreads and Rust std thread
+  16-17 Dec : VERSION 10, PARK, the notify filter
+          : threads take turns as a program
+  17-18 Dec : isolation, one program at a time
+            : a fixed rotation, clients gated to their turns
+  21-22 Dec : VERSION 11, domains and slots in the core
+            : VERSION 12, the save engine, PORT_DOM
 ```
 
 | Milestone | What it gave | Status |
@@ -38,8 +50,9 @@ timeline
 | M4 | Eight hardware contexts, eight tenants at once, formal proofs of isolation | done |
 | M5 | Speed: from ~10.8 to ~1.2 cycles per instruction | done |
 | **R1** | Memory in DDR, profile v1, floats, WASI p1, native manager, `./prog.wasm`, swapping | **done** |
-| R2 | Threads on one core | **next** |
-| R3 | Component model, WASI 0.2/0.3, signals | planned |
+| **R2** | Threads on one core: atomics, wait/notify, wasi-threads (VERSION 9, 10) | **done** |
+| — | Isolation between programs on a shared core: slots in the core, the save engine (D-089 to D-093, VERSION 11, 12) | **done** (simulation re-run under way) |
+| R3 | Component model, WASI 0.2/0.3, signals | **next** |
 | R4 | Several cores | planned |
 | R5 | Clock: 250–300 MHz | planned |
 | R6 | AWS EC2 F2 instances (D-094) | planned |
@@ -48,7 +61,7 @@ timeline
 
 | Release | Contents | Usable when |
 |---|---|---|
-| **R2** | Threads on one core: shared memory, atomics, wait/notify, wasi-threads (§5.1). In the same RTL build: the host call handed over in one read (§3) | Threaded programs (`-pthread`, `wasm32-wasip1-threads`) run, still deterministic and replayable |
+| R2 (done) | Threads on one core: shared memory, atomics, wait/notify, wasi-threads (§5.1). In the same RTL build: the host call handed over in one read (§3) | Threaded programs (`-pthread`, `wasm32-wasip1-threads`) run, still deterministic and replayable |
 | **R3** | Component model + WASI 0.2/0.3; calls between components in software, measured (§5.2); signals to programs (D-071) | Components run, each core module in its own hardware context |
 | **R4** | Cores in parallel, hardware calls between components, atomics across cores, designed together (§5.3) | Real parallelism: tenants, threads and components on several cores |
 | **R5** | Clock speed: a deeper pipeline, 250–300 MHz (§5.4) | One program runs 2.5–3× faster |
