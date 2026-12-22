@@ -153,3 +153,7 @@ setup: [docs/toolchain.md](docs/toolchain.md). The board: an Ultra96-v2 with PYN
 
 > Naming: "WPU" is also used by Kim et al. (ASP-DAC 2026) for a single-tenant
 > pipelined Wasm core; see [prior-art.md](docs/research/prior-art.md).
+
+## Licence
+
+Apache License 2.0: see [LICENSE](LICENSE).

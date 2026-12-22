@@ -73,9 +73,10 @@ placement. Closing timing once, on the finished design, is cheaper than after ev
 feature. Until R5, each feature's logic stays shallow between registers, and every
 Vivado run records its timing slack.
 
-**Before R4 and R5:** the WPU is measured against a small RISC-V core (Ibex) running
+**Before R4 and R5:** the WPU was measured against a small RISC-V core (Ibex) running
 Wasm interpreters on the same FPGA, per cycle, per call and per LUT
-([benchmarks.md](benchmarks.md)); R4 and R5 are planned in detail from those numbers.
+([benchmarks.md](benchmarks.md#the-wpu-against-a-small-risc-v-core-on-the-same-fpga-15-dec-2026));
+R4 and R5 are planned in detail from those numbers.
 
 **Cores and the speed of one program:** one program (or one thread) runs on one
 core. More cores raise throughput, not the speed of one program. That comes from

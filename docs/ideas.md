@@ -195,7 +195,7 @@ microcontroller's only processor?
 - Speed close to native: per cycle, the WPU running Wasm is level with Ibex `small`
   running native C (fib_rec(25): 3.76 M against 3.57 M cycles; crc32: 88 k against
   86 k; Ibex `maxperf` is about 30 % faster on fib_rec). Interpreters on Ibex need
-  10–35× more cycles than the WPU ([benchmarks.md](benchmarks.md)).
+  10–35× more cycles than the WPU ([benchmarks.md](benchmarks.md#the-wpu-against-a-small-risc-v-core-on-the-same-fpga-15-dec-2026)).
 - Every task isolated, drivers included: a microkernel without an MMU. Today's
   microcontroller options (Tock OS, Zephyr user mode) isolate with an MPU: few
   regions, reprogrammed on every switch.

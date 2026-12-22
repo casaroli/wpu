@@ -75,8 +75,8 @@ Every runtime must return the same result as the native build, or the run fails.
 
 ## Results on the R1 build (2026-12-15, BUILD 0x0115fcca)
 
-The first full run on the R1 bitstream (`make board-bench`, for the RISC-V comparison).
-Every WPU cycle count is identical to the end of
+The first full run on the R1 bitstream (`make board-bench`, for the RISC-V comparison
+[below](#the-wpu-against-a-small-risc-v-core-on-the-same-fpga-15-dec-2026)). Every WPU cycle count is identical to the end of
 step 3 (BUILD 053ed61a, below): the core is deterministic, and nothing since changed
 its timing on these programs. The software runtimes are within a few per cent of
 then. All 10 benchmarks: every runtime returns the same result. Raw data:
@@ -288,6 +288,183 @@ records that did not fit before ("code too large for the device", "initial memor
 large") now run. 1.50 cycles per instruction over the corpus (1.46 before, on the
 smaller set); `fib_rec(27)` 1.233 cycles per instruction alone and 1.529 with 8 at once,
 the same as before. Vivado (`JOBS=1`, alone) left 1.4 GB of the host's 15 GB free.
+
+## The WPU against a small RISC-V core, on the same FPGA (15 Dec 2026)
+
+**Question:** for the same Wasm programs, with isolation, how much work per second
+per LUT does the WPU do compared with a microcontroller-class RISC-V core running a
+Wasm interpreter?
+
+**The RISC-V side:** lowRISC's Ibex (RV32IMC), the core CHERIoT is built on, in two
+configurations: `small` (2 stages, slow multiplier) and `maxperf` (single-cycle
+multiplier, branch target ALU, writeback stage). Memory with one-cycle access, as a
+microcontroller's SRAM: the best case for the RISC-V core.
+
+**Runtimes on Ibex:**
+- native C (no isolation: the floor);
+- WAMR classic and fast interpreters (the same version as the board benchmarks);
+- Wasm3 (the interpreter most used on microcontrollers);
+- WAMR AOT with software bounds checks, if it builds (isolation through a compiler).
+
+**Programs:** the four M5 benchmarks (fib_rec, crc32, sha256, sort), at -O2 and -O0,
+the same `.wasm` files as on the board.
+
+**Measured:**
+- cycles for the timed call, from Ibex's cycle counter in a Verilator simulation of
+  the RTL;
+- area (LUTs, registers, block RAM, DSP) and maximum clock, from Vivado
+  out-of-context synthesis and implementation on the Ultra96's part
+  (xczu3eg-sbva484-1), for each Ibex configuration and for the WPU core alone with
+  1 and 8 contexts;
+- memory per tenant: RAM an interpreter instance needs beyond the module's own
+  linear memory, against the WPU's per-context state.
+
+**Derived:** time per call (cycles ÷ maximum clock), and work per second per LUT, as
+a ratio against the WPU. Power from Vivado's estimate is rough; it is noted, not
+used to decide.
+
+**How to rerun:** `make riscv-compare` (Ibex in Verilator: every runtime and program,
+and a check that all results agree), `make riscv-area` (Vivado, one design at a
+time), then `tools/riscv/report.py` prints the tables below. The WPU's cycles come
+from `make board-bench` on the R1 build (BUILD 0x0115fcca, benchmarks.md).
+
+### Results (15 Dec 2026)
+
+All 80 runs on Ibex return the same results as the WPU and the A53. WAMR AOT was not
+run: it needs `wamrc`, and so an LLVM build. Native C bounds it (see "Per LUT").
+
+**Cycles for the timed call** (Ibex `small`; in brackets, how many times the WPU's cycles)
+
+| Benchmark | Wasm instructions | WPU | native C | WAMR classic | WAMR fast | Wasm3 |
+|---|---|---|---|---|---|---|
+| fib_rec(25) -O2 | 3.06 M | 3.76 M | 3.57 M (0.95×) | 130.57 M (35×) | 102.63 M (27×) | 60.42 M (16×) |
+| fib_rec(25) -O0 | 8.01 M | 10.80 M | — | 421.48 M (39×) | 260.87 M (24×) | 154.90 M (14×) |
+| fib_iter(93) -O2 | 415 | 450 | 1.3 k (3×) | 14.6 k (32×) | 8.8 k (19×) | 5.8 k (13×) |
+| fib_iter(93) -O0 | 2.9 k | 6.9 k | — | 110.0 k (16×) | 79.7 k (11×) | 67.2 k (9.7×) |
+| crc32 4 KiB -O2 | 77.9 k | 88.1 k | 86.2 k (0.98×) | 3.06 M (35×) | 1.43 M (16×) | 863.2 k (9.8×) |
+| crc32 4 KiB -O0 | 254.0 k | 303.2 k | — | 9.59 M (32×) | 4.56 M (15×) | 3.30 M (11×) |
+| sha256 4 KiB -O2 | 551.0 k | 585.3 k | 370.0 k (0.63×) | 15.69 M (27×) | 8.99 M (15×) | 6.52 M (11×) |
+| sha256 4 KiB -O0 | 1.60 M | 1.95 M | — | 52.78 M (27×) | 32.53 M (17×) | 23.92 M (12×) |
+| sort 2048 -O2 | 742.4 k | 862.1 k | 368.7 k (0.43×) | 23.48 M (27×) | 11.35 M (13×) | 8.33 M (9.7×) |
+| sort 2048 -O0 | 1.45 M | 1.99 M | — | 55.08 M (28×) | 37.05 M (19×) | 26.68 M (13×) |
+
+**Cycles against the WPU, geometric mean over the benchmarks** (above 1: the WPU needs fewer cycles)
+
+| Ibex | native C | WAMR classic | WAMR fast | Wasm3 |
+|---|---|---|---|---|
+| `small`, Wasm -O2 | 0.94 | 30.96 | 17.72 | 11.70 |
+| `small`, Wasm -O0 | — | 27.12 | 16.70 | 12.00 |
+| `maxperf`, Wasm -O2 | 0.78 | 24.91 | 12.88 | 8.81 |
+| `maxperf`, Wasm -O0 | — | 22.25 | 12.63 | 8.71 |
+
+**The same interpreters on the A53** (board, 1.2 GHz; A53 cycles against the WPU's, geometric mean)
+
+| Wasm | WAMR classic | WAMR fast | Wasm3 | native (A53) |
+|---|---|---|---|---|
+| -O2 | 15.82 | 7.09 | 6.53 | 0.44 |
+| -O0 | 12.85 | 5.30 | 5.18 | — |
+
+**Memory on the RISC-V core** (bytes; heap: what one instance takes after instantiation, of which 64 KiB linear memory and a 64 KiB Wasm stack as on the board)
+
+| Runtime | firmware code (text) | heap per instance |
+|---|---|---|
+| native C | 46,150 | — |
+| WAMR classic | 147,078 | 134,152 |
+| WAMR fast | 160,026 | 135,192 |
+| Wasm3 | 181,712 | 206,008 |
+
+**Area and maximum clock, each core alone** (Vivado 2025.1, out of context, xczu3eg-sbva484-1)
+
+| Design | LUTs | registers | block RAM (36 Kb) | DSP | maximum clock | dynamic power (estimate) |
+|---|---|---|---|---|---|---|
+| WPU core, 8 contexts (as on the board) | 27,399 | 12,394 | 69.5 | 19 | 117 MHz | 0.632 W |
+| WPU core, 1 context | 20,177 | 5,668 | 39.5 | 19 | 133 MHz | 0.240 W |
+| Ibex `small` | 2,712 | 947 | 0 | 1 | 211 MHz | 0.041 W |
+| Ibex `maxperf` | 3,071 | 1,034 | 0 | 4 | 165 MHz | 0.051 W |
+| Ibex `maxperf` + CHERIoT | 7,879 | 1,813 | 0 | 4 | 116 MHz | 0.106 W |
+
+Where the WPU's LUTs go, with 8 contexts (Vivado's hierarchy; approximate, because
+synthesis merges logic across modules): float unit 6.7 k, code cache 6.1 k, value
+stack 6.0 k, memory cache 2.8 k, call stack 1.4 k, the rest of the core (decode,
+execute, contexts, fuel, debug) 3.8 k. Its block RAM holds the stacks, globals,
+tables and both caches. The 1-context design keeps the core's default pool sizes
+(4,096 stack slots, a 1 MiB memory window), so the difference between the two rows
+is contexts and pools together: about 1,000 LUTs and 4 block RAMs per context.
+
+**Time per call, each core at its own maximum clock** (geometric mean over the benchmarks; how many times longer than the WPU core with 8 contexts, 117 MHz)
+
+| RISC-V core | Wasm | native C | WAMR classic | WAMR fast | Wasm3 |
+|---|---|---|---|---|---|
+| Ibex `small` (211 MHz) | -O2 | 0.52 | 17.18 | 9.83 | 6.49 |
+| Ibex `small` (211 MHz) | -O0 | — | 15.05 | 9.26 | 6.66 |
+| Ibex `maxperf` (165 MHz) | -O2 | 0.55 | 17.65 | 9.13 | 6.24 |
+| Ibex `maxperf` (165 MHz) | -O0 | — | 15.77 | 8.95 | 6.17 |
+
+**Work per second per LUT: the WPU core against a RISC-V core** (geometric mean over the benchmarks; each core at its own maximum clock; above 1: the WPU does more per LUT)
+
+| WPU core | RISC-V core | Wasm | native C | WAMR classic | WAMR fast | Wasm3 |
+|---|---|---|---|---|---|---|
+| 8 contexts | Ibex `small` | -O2 | 0.05 | 1.70 | 0.97 | 0.64 |
+| 8 contexts | Ibex `small` | -O0 | — | 1.49 | 0.92 | 0.66 |
+| 8 contexts | Ibex `maxperf` | -O2 | 0.06 | 1.98 | 1.02 | 0.70 |
+| 8 contexts | Ibex `maxperf` | -O0 | — | 1.77 | 1.00 | 0.69 |
+| 8 contexts | Ibex CHERIoT (estimate) | -O2 | 0.23 | — | — | — |
+| 1 context | Ibex `small` | -O2 | 0.08 | 2.63 | 1.51 | 0.99 |
+| 1 context | Ibex `small` | -O0 | — | 2.30 | 1.42 | 1.02 |
+| 1 context | Ibex `maxperf` | -O2 | 0.10 | 3.06 | 1.58 | 1.08 |
+| 1 context | Ibex `maxperf` | -O0 | — | 2.73 | 1.55 | 1.07 |
+| 1 context | Ibex CHERIoT (estimate) | -O2 | 0.35 | — | — | — |
+
+**What the numbers say:**
+- **Per cycle,** the WPU is close to native C on a small core: native needs 0.94×
+  the WPU's cycles on `small` and 0.78× on `maxperf`. Interpreters need 9–31× (the
+  geometric means), more than on the A53 (5–16×): an interpreter loses more on a
+  simple core.
+- **Per call,** at each core's maximum clock, the WPU is 6–18× faster than Ibex with
+  an interpreter, and native C on Ibex is about 2× faster than the WPU. The WPU's
+  clock is its weak point: 117 MHz against 165–211 MHz. Its critical path runs from
+  the top-of-stack register to the code RAM's enable (27 logic levels, 10 of them
+  carry chains); that is R5's work.
+- **Per LUT,** the WPU is 7–10× the size of Ibex. It does more work per LUT than WAMR
+  classic (1.5–3.1×), about the same as WAMR fast (0.9–1.6×), and the same or less
+  than Wasm3 (0.64–1.08). Native C does 10–20× the WPU's work per LUT; so WAMR AOT,
+  with its bounds checks, would have to be over 10× slower than native C to fall
+  behind the WPU.
+- **Against CHERIoT** running C, with hardware compartments, the estimate is that
+  CHERIoT does about 3–4× the WPU's work per LUT.
+- **How small a WPU could be,** as arithmetic only (not built): one context without
+  the float unit and the two caches (memory as one-cycle SRAM, as Ibex has here)
+  would be roughly 10 k LUTs, about 2× Wasm3's work per LUT at today's clock.
+  Against CHERIoT running C it would be about 0.7×, and about 1.3–1.5× at R5's
+  clock target (250–300 MHz), if pipelining adds little area.
+- **Memory, not counted above.** An interpreter adds 100–136 KB of code over native
+  C, and its instance needs 3–75 KB beyond the linear memory and the Wasm stack
+  (which the WPU also needs). The WPU needs no runtime code on the device: the
+  converter is untrusted and can run anywhere. In a microcontroller, SRAM and flash
+  take much of the die, so this matters against interpreters, not against CHERIoT,
+  which needs neither. Turning it into area needs ASIC numbers, not FPGA ones.
+
+**Caveats:**
+- Ibex gets one-cycle memory for code, data and stack, the best case. The WPU's
+  cycles are from the board, with code and linear memory in DDR behind its caches.
+- The WPU's area includes its float unit, caches, contexts, debug (breakpoints,
+  watchpoints) and its on-chip memories; Ibex's includes no memory, bus or
+  peripherals. Block RAM is listed, not counted per LUT.
+- The maximum clocks come from implementation at a 250 MHz target (from the worst
+  negative slack). At that target Vivado replicates logic: the 8-context core uses
+  27.4 k LUTs here, against 26.5 k for the whole WPU block on the board at 100 MHz.
+- The 1-context design is taken to run in the same cycles as the board's 8-context
+  build (one program alone does).
+- The `maxperf` firmware is built for rv32imc, so it does not use Zcb or Zcmp
+  (they make code smaller; their effect on cycles was not measured).
+- fib_iter(93) is a few hundred cycles, mostly the call; native C on rv32 needs 3×
+  the WPU's cycles there because i64 takes two registers.
+- The CHERIoT row: area and clock are measured (mainline Ibex with
+  `BaseIsaRV32IorCHERIoT`, without tag memory). Its cycles are `maxperf`'s for
+  rv32imc native C, because CHERIoT code needs its own toolchain. Real CHERIoT code
+  takes somewhat more cycles, so the estimate flatters CHERIoT.
+- Native C has no isolation, except on CHERIoT.
+- Power is Vivado's vectorless estimate: noted, not used.
 
 ## Scheduling quantum (2026-12-13, BUILD d68646b0, `tools/board/quantum.py`)
 
