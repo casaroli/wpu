@@ -298,3 +298,15 @@ The classic interpreter, yes; the fast one, no. At 100 MHz the WPU is 1.2–1.4�
 faster than WAMR classic on the A53 at 1.2 GHz, and 1.2–2.3× slower than WAMR fast
 and Wasm3 ([benchmarks.md](benchmarks.md)). Per clock cycle it does 5–17× more Wasm
 work than either interpreter.
+
+## WASIX and WALI in R3, selectable per program? (22 Dec 2026)
+
+Should R3 add WASIX and WALI, and let each program pick its interface?
+It could: a program's imports name the interface it targets, so the daemon could
+pick the host layer from them, with a policy of allowed interfaces and the
+capability bitmap per function as now; WASIX would be a shim over the preview 1 host
+layer now that R2 has threads (fork the hard part, which the save engine and a
+copied memory buffer would help), WALI only behind a per-syscall allowlist, off by
+default. **Answer:** WASI first, as it is the more standardized; R3 stays
+the component model with WASI 0.2/0.3, and D-056 stands (WASIX and WALI not
+planned).
