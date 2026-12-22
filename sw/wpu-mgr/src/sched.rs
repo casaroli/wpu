@@ -149,6 +149,9 @@ struct St {
     gates: HashMap<u64, Box<dyn Fn(bool) + Send>>,
     /// Hw: the program whose gate is open
     open: Option<u64>,
+    /// Hw: the program whose slot is next or now (from the last one's gate shutting
+    /// to its own): it may take every context (D-093)
+    next_turn: Option<u64>,
 }
 
 pub struct Sched {
@@ -198,7 +201,8 @@ impl Sched {
         Sched {
             st: Mutex::new(St { ctx: vec![Ctx::Free; nctx as usize], progs: HashMap::new(), queue: VecDeque::new(),
                                 next: 1, alive: 0, owner: None, last: None, start_at: None, turn_end: None,
-                                ring: VecDeque::new(), gates: HashMap::new(), open: None }),
+                                ring: VecDeque::new(), gates: HashMap::new(), open: None,
+                                next_turn: None }),
             cv: Condvar::new(), max_alive, with_mem: Default::default(), poke, slice, tick, iso, flush,
             pad: PAD, hw: None,
         }
@@ -221,9 +225,13 @@ impl Sched {
 
     /// Hw: contexts program `id` may hold: an equal share of them for each live
     /// program, the first in the rotation taking the rest (it depends on how many are
-    /// live and its place among them, nothing else).
+    /// live and its place among them, nothing else); all of them for the program whose
+    /// slot is next or now (D-093: it takes them from the others at the gate, `turn_over`).
     fn quota(&self, g: &St, id: u64) -> usize {
         let (nctx, n) = (g.ctx.len(), g.ring.len().max(1));
+        if g.next_turn == Some(id) {
+            return nctx;
+        }
         let i = g.ring.iter().position(|&q| q == id).unwrap_or(n);
         nctx / n + usize::from(i < nctx % n)
     }
@@ -265,13 +273,21 @@ impl Sched {
                 None
             };
             if who != g.open {
-                if let Some(o) = g.open {
+                let shut = g.open;
+                if let Some(o) = shut {
                     self.gate(&g, o, false);
                 }
                 if let Some(w) = who {
                     self.gate(&g, w, true);
+                    if g.next_turn != Some(w) {
+                        g.next_turn = Some(w); // the first slot, or one after a program left
+                    }
                 }
                 g.open = who;
+                if let Some(o) = shut
+                    && who.is_none() {
+                    self.turn_over(&mut g, o);
+                }
             }
             drop(g);
             // the next edge: the gate shuts, or the next slot's window opens (the
@@ -283,6 +299,47 @@ impl Sched {
 
     fn lock(&self) -> MutexGuard<'_, St> {
         self.st.lock().unwrap()
+    }
+
+    /// Hw (D-093): program `a`'s gate shut, its slot's run window ends in GATE_EARLY.
+    /// The next program in the rotation may take every context from now on; if it
+    /// needs more than are free or on their way back, programs give theirs back, `a`
+    /// first (its slot comes round last), then the ones before it, until it has
+    /// enough. Their threads park now, in `a`'s window and the pad, never in the next
+    /// program's; the next program's threads take the contexts (loading in the pad or
+    /// its own window).
+    fn turn_over(&self, g: &mut St, a: u64) {
+        let n = g.ring.len();
+        let Some(i) = g.ring.iter().position(|&q| q == a) else { return };
+        let b = g.ring[(i + 1) % n];
+        g.next_turn = Some(b);
+        if b == a {
+            return;
+        }
+        let nctx = g.ctx.len();
+        let want = g.progs.get(&b).map_or(0, |p| need(p, nctx));
+        let mut have = g.ctx.iter().filter(|x| **x == Ctx::Free).count()
+            + g.progs.values().filter(|p| p.releasing).map(|p| p.held).sum::<usize>();
+        for k in 0..n {
+            if have >= want {
+                break;
+            }
+            let q = g.ring[(i + n - k) % n];
+            if q == b {
+                continue;
+            }
+            let Some(p) = g.progs.get(&q) else { continue };
+            if p.releasing || p.held + p.reserved == 0 {
+                continue;
+            }
+            have += p.held + p.reserved;
+            if trace() {
+                eprintln!("[sched] p{q}: gives its contexts to p{b} (it needs {want})");
+            }
+            self.release(g, q);
+        }
+        self.maintain(g);
+        self.cv.notify_all();
     }
 
     pub fn isolation(&self) -> Isolation {
@@ -774,9 +831,12 @@ impl Sched {
         }
         let now = Instant::now();
         while let Some(c) = g.ctx.iter().position(|x| *x == Ctx::Free) {
-            let Some(id) = g.queue.iter().copied().find(|q| g.progs.get(q).is_some_and(|p| {
+            // the program whose slot is next first (D-093), then the queue's order
+            let ok = |q: &u64| g.progs.get(q).is_some_and(|p| {
                 !p.new && need(p, nctx) > 0 && p.held + p.reserved < self.quota(g, *q)
-            })) else { break };
+            });
+            let first = g.next_turn.filter(|q| g.queue.contains(q) && ok(q));
+            let Some(id) = first.or_else(|| g.queue.iter().copied().find(ok)) else { break };
             let p = g.progs.get_mut(&id).unwrap();
             if p.held + p.reserved == 0 {
                 p.turn = Some(now);
@@ -991,6 +1051,9 @@ impl Sched {
         if g.open == Some(id) {
             g.open = None;
         }
+        if g.next_turn == Some(id) {
+            g.next_turn = None;
+        }
         let gate = g.gates.remove(&id);
         if g.alive == 0 {
             idle();
@@ -1107,6 +1170,36 @@ mod tests {
 
     /// Hw with more programs than contexts: the ones waiting join as the live ones
     /// leave.
+    #[test]
+    fn hw_slots_turn_over() {
+        // D-093: two programs of three threads on four contexts hold two each; when A's
+        // gate shuts, B (next) needs a third: A gives its contexts back, B takes one
+        let fake = Arc::new(FakeSlots(Mutex::new(Vec::new())));
+        let s = Arc::new(Sched::with_times(4, 4, Box::new(|_| {}), SLICE, TICK, Isolation::Hw,
+                                           Box::new(|_| panic!("no flush in Hw"))).with_hw(fake.clone(), 1000, 100));
+        let (a, b) = (s.register(), s.register());
+        for _ in 0..3 {
+            s.active(a, true);
+            s.active(b, true);
+        }
+        let (a1, a2, b1, b2) = (take(&s, a), take(&s, a), take(&s, b), take(&s, b));
+        let s2 = s.clone();
+        let h = std::thread::spawn(move || take(&s2, b));
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(!h.is_finished(), "B has its share");
+        {
+            let mut g = s.lock();
+            s.turn_over(&mut g, a);
+            assert_eq!(g.next_turn, Some(b));
+        }
+        assert!(s.releasing(a), "A gives its contexts back");
+        s.give_back(a, a1);
+        s.give_back(a, a2);
+        let b3 = h.join().unwrap();
+        assert!(![b1, b2].contains(&b3) && [a1, a2].contains(&b3), "B takes one of A's");
+        assert!(!s.releasing(a));
+    }
+
     #[test]
     fn hw_slots_waiting_join() {
         let fake = Arc::new(FakeSlots(Mutex::new(Vec::new())));

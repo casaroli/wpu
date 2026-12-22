@@ -656,21 +656,7 @@ async def code_offset(dut):
     await run_jobs([body])
 
 
-@cocotb.test()
-async def swap_context(dut):
-    """Context swapping (D-072): a program stopped in a host call, with values live on
-    its stack and call stack, in a global, in memory and in its table, is saved
-    (registers and the used parts of its pool regions) and restored into another
-    context whose regions lie elsewhere in the pools; STATE = HOSTCALL and the HC
-    registers restore the pending call, which the host then answers there. The result,
-    retired count and commit signature match an unswapped run. Then PORT_BASE: the
-    host port's linear-memory region shows the window from PORT_BASE."""
-    import wasmtime
-    from tests.common.simcore import run_jobs
-    from wpu.convert import convert
-    from wpu.device import CMD_RESUME, MEM, S_DONE, S_HOSTCALL, S_READY, Program, Wpu
-    t, _ = await _setup(dut)
-    img = convert(wasmtime.wat2wasm("""
+SWAP_WAT = """
       (module (import "env" "h" (func $h (param i32 i32) (result i32)))
         (type $t (func (param i32) (result i32)))
         (global $g (mut i32) (i32.const 7))
@@ -685,7 +671,24 @@ async def swap_context(dut):
           (i32.add (i32.mul (local.get 0) (i32.const 1000))
             (i32.add (call $inner (local.get 0))
               (i32.add (i32.load (i32.const 64))
-                (call_indirect (type $t) (local.get 0) (i32.const 1)))))))"""))
+                (call_indirect (type $t) (local.get 0) (i32.const 1)))))))"""
+
+
+@cocotb.test()
+async def swap_context(dut):
+    """Context swapping (D-072): a program stopped in a host call, with values live on
+    its stack and call stack, in a global, in memory and in its table, is saved
+    (registers and the used parts of its pool regions) and restored into another
+    context whose regions lie elsewhere in the pools; STATE = HOSTCALL and the HC
+    registers restore the pending call, which the host then answers there. The result,
+    retired count and commit signature match an unswapped run. Then PORT_BASE: the
+    host port's linear-memory region shows the window from PORT_BASE."""
+    import wasmtime
+    from tests.common.simcore import run_jobs
+    from wpu.convert import convert
+    from wpu.device import CMD_RESUME, MEM, S_DONE, S_HOSTCALL, S_READY, Program, Wpu
+    t, _ = await _setup(dut)
+    img = convert(wasmtime.wat2wasm(SWAP_WAT))
     h = {"env.h": lambda a: [a[0] * a[1] + 1]}
     want = 5 * 1000 + (5 * 3 + 1 + 12) + 5 + 105
     kept = ("PC", "FP", "NLOC", "SP", "CSP", "RET_LO", "RET_HI", "SIG_LO", "SIG_HI",
@@ -1347,7 +1350,7 @@ async def version11(dut):
 
     def body():
         wpu = Wpu(t)
-        assert wpu.g("VERSION") == 11
+        assert wpu.g("VERSION") >= 11
         h = {"env.h": lambda a: [a[0] * 2 & M32]}
         A = Program(wpu, img, ctx=0, imports=h)
         B = Program(wpu, img, ctx=1, imports=h)
@@ -1494,6 +1497,134 @@ async def version11(dut):
                   f"start to caches idle) by phase and domain: "
                   + "; ".join(f"{k[0] or 'fills'} d{k[1]} {min(v)}..{max(v)}" for k, v in sorted(by.items()))
                   + f"; SW_MAX {sw_max}; {mon['cycles']} cycles watched")
+
+
+@cocotb.test()
+async def version12(dut):
+    """VERSION 12 (D-093). The save engine: a context stopped in a host call, with
+    values live on its stack and call stack, in a global and in its table, is saved
+    by CMD_SAVE into its image in DDR (the regions one after the other, as many slots
+    as its registers say) and loaded by CMD_LOAD into another context whose regions
+    lie elsewhere; the call is answered there and the run matches an unswapped one.
+    The engine refuses a context that is RUNNING and an image past the code area, and
+    the context is busy while it copies (formal: P10). Then PORT_DOM: with slots
+    on, a host access to linear memory outside the domain's run window is dropped and
+    flagged; inside it, it lands."""
+    import wasmtime
+    from tests.common.simcore import run_jobs
+    from wpu.convert import convert
+    from wpu.device import (CMD_LOAD, CMD_RESUME, CMD_SAVE, MEM, S_DONE, S_HOSTCALL,
+                            S_READY, Program, Wpu)
+    t, _ = await _setup(dut)
+    img = convert(wasmtime.wat2wasm(SWAP_WAT))
+    h = {"env.h": lambda a: [a[0] * a[1] + 1]}
+    want = 5 * 1000 + (5 * 3 + 1 + 12) + 5 + 105
+    kept = ("PC", "FP", "NLOC", "SP", "CSP", "RET_LO", "RET_HI", "SIG_LO", "SIG_HI",
+            "CYC_LO", "CYC_HI", "TABLE_LEN", "HC_KIND", "HC_IDX", "HC_NARGS", "HC_NRES")
+
+    def body():
+        wpu = Wpu(t)
+        assert wpu.g("VERSION") == 12
+        ref = Program(wpu, img, imports=dict(h), ctx=3)
+        assert ref.invoke("f", 5) == [want]
+        ref_sig, ref_ret = ref.dev.reg64("SIG"), ref.dev.reg64("RET")
+
+        p = Program(wpu, img, imports=dict(h), ctx=2)
+        q = Program(wpu, img, imports=dict(h), ctx=6)
+        d, e = p.dev, q.dev
+        assert d.reg("STACK_BASE") != e.reg("STACK_BASE"), "the regions must differ"
+        im = wpu.pools["MEM_MAX"].alloc(4096)
+        d.set("IMG", im + 5)
+        assert d.reg("IMG") == im, "IMG is 8-byte aligned"
+        p.start("f", 5)
+        assert t.wait_stop(2, 1.0) and d.state == S_HOSTCALL
+        regs = {k: d.reg(k) for k in kept}
+        sp, nargs, csp = regs["SP"], regs["HC_NARGS"], regs["CSP"]
+        ng, nt = d.reg("N_GLOBALS"), regs["TABLE_LEN"]
+        stack = d.rd64_block(d.STACK, sp + nargs)
+        cstack = d.rd64_block(d.CSTACK, csp)
+        glob = d.rd64_block(d.GLOBALS, ng)
+        table = d.rd64_block(d.TABLE, nt)
+        assert stack[sp:sp + nargs] == [5, 3]
+        n = len(stack) + len(cstack) + len(glob) + len(table)
+        # an image that would reach past the code area: refused
+        top = wpu.caps["MEM_MAX"]
+        c0 = wpu.g("ENGINE") >> 16
+        d.set("IMG", top - 8 * n + 8)
+        d.set("CMD", CMD_SAVE)
+        assert wpu.g("ENGINE") == c0 << 16, "refused: not busy, no copy counted"
+        # the save (the context's registers are not written while it copies: the
+        # formal proof's p10_desc and h_ctx_busy, not this test)
+        d.set("IMG", im)
+        d.set("CMD", CMD_SAVE)
+        for _ in range(1000):
+            if wpu.g("ENGINE") & 1 == 0:
+                break
+        else:
+            raise AssertionError("the save does not end")
+        assert wpu.g("ENGINE") >> 16 == c0 + 1, "one copy counted"
+        image = d.rd64_block(MEM + im, n)
+        assert image == stack + cstack + glob + table, "the image is the regions, in order"
+        # the old context is someone else's now
+        d.set("STATE", S_READY)
+        d.wr64_block(d.STACK, [0xDEAD] * (sp + nargs))
+        d.wr64_block(d.CSTACK, [0] * csp)
+        # registers into context 6, then its regions by the engine
+        e.set("CODE_BASE", d.reg("CODE_BASE")); e.set("CODE_LEN", d.reg("CODE_LEN"))
+        e.set("MEM_BASE", d.reg("MEM_BASE")); e.set("MEM", d.reg("MEM"))
+        e.wr64_block(e.STACK, [0x5A5A] * (sp + nargs))
+        e.wr64_block(e.GLOBALS, [0] * ng)
+        for k in kept:
+            e.set(k, regs[k])
+        e.set("IMG", im)
+        e.set("CMD", CMD_LOAD)
+        for _ in range(1000):
+            if wpu.g("ENGINE") & 1 == 0:
+                break
+        else:
+            raise AssertionError("the load does not end")
+        assert e.rd64_block(e.STACK, sp + nargs) == stack
+        assert e.rd64_block(e.CSTACK, csp) == cstack
+        assert e.rd64_block(e.GLOBALS, ng) == glob
+        assert e.rd64_block(e.TABLE, nt) == table
+        e.set("STATE", S_HOSTCALL)
+        e.wr64(e.STACK, sp, 5 * 3 + 1)
+        e.gen = e.reg("GEN")
+        e.command(CMD_RESUME)
+        assert t.wait_stop(6, 1.0) and e.state == S_DONE, e.state
+        assert e.rd64(e.STACK, 0) == want
+        assert (e.reg64("SIG"), e.reg64("RET")) == (ref_sig, ref_ret), "not the same execution"
+        assert wpu.g("ICACHE") >> 16 == 0 and wpu.g("MCACHE") >> 16 == 0, "AXI errors"
+        _fence_clear(wpu)
+
+        # PORT_DOM: slots on, one domain (1) in a long window
+        a = im + 64
+        t.write(MEM + a, 0x11111111)
+        wpu.gset("SLOT_LEN", 200000)
+        wpu.gset("SLOT_PAD", 2000)
+        wpu.gset("SCHED_N", 1)
+        wpu.gset("SCHED0", 1)
+        wpu.gset("SLOTS", 1)
+        for _ in range(1000):
+            if wpu.g("SLOTS") & 2:
+                break
+        else:
+            raise AssertionError("domain 1 does not run")
+        wpu.gset("PORT_DOM", 2)
+        assert wpu.g("PORT_DOM") == 2
+        t.write(MEM + a, 0x22222222)            # another domain's window: dropped
+        assert t.read(MEM + a) == 0
+        assert wpu.g("PORT_DOM") == 2 | 1 << 8, "the miss is flagged"
+        wpu.gset("PORT_DOM", 1)
+        assert wpu.g("PORT_DOM") == 1, "a write clears the flag"
+        t.write(MEM + a, 0x33333333)            # its own window: lands
+        assert t.read(MEM + a) == 0x33333333 and wpu.g("PORT_DOM") == 1
+        wpu.gset("PORT_DOM", 0)
+        wpu.gset("SLOTS", 0)
+        t.write(MEM + a, 0x44444444)
+        assert t.read(MEM + a) == 0x44444444
+        dut._log.info(f"version12: image of {n} slots saved and loaded; PORT_DOM drops and lands")
+    await run_jobs([body])
 
 
 @cocotb.test()

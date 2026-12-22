@@ -287,7 +287,7 @@ port between two of the fill's words.
 | Offset | Register | | Offset | Register |
 |---|---|---|---|---|
 | 0x000 | ID `0x57505531` ("WPU1") | | 0x030 | QUANTUM (instructions per slice, rw) |
-| 0x004 | VERSION (11 = domains and the core's slots, D-089, D-092; 10 = R2 complete: PARK, grow by region, the notify filter, D-081; 9 = atomics, WAITING, wait/notify, D-075, D-076; 8 = R1) | | 0x034 | CUR (context in the core) |
+| 0x004 | VERSION (12 = the save engine and PORT_DOM, D-093; 11 = domains and the core's slots, D-089, D-092; 10 = R2 complete: PARK, grow by region, the notify filter, D-081; 9 = atomics, WAITING, wait/notify, D-075, D-076; 8 = R1) | | 0x034 | CUR (context in the core) |
 | 0x008 | NCTX | | 0x038/03C | STATES0/1: 4 bits per context |
 | 0x00C | BUILD (git hash of the bitstream) | | 0x040 | FENCE (accesses the fence blocked; must stay 0) |
 | 0x010–0x024 | CODE/STACK/CSTACK/GLOBALS/TABLE/MEM_MAX (pool sizes; MEM_MAX: DDR window below the code area) | | 0x044 | SWITCHES |
@@ -300,11 +300,12 @@ port between two of the fill's words.
 | 0x070 | CODE_OFF: the code area's offset in the window (rw, 64-byte aligned; set to the window's top by a DDR_SIZE write) | | 0x074 | PORT_BASE: where the host port's linear-memory region starts in the window (rw, 64-byte aligned, reset 0) |
 | 0x078 | SWAIT: bit c = context c's notifies also stop to the host when waiters may be left, on any address (the manager's fallback when the filter is full, D-076; rw, reset 0) | | 0x07C | NKW: kept-wait addresses in the notify filter (8) |
 | 0x080 + 4·i | KW i (i < NKW): the notify filter (VERSION 10): bit 0 valid, [MEM_AW-1:2] a physical address in the window (as WAIT_PA) where the manager keeps waits; rw, reset 0 | | | |
-| 0x0C0 | SLOTS (VERSION 11): write [0] on (1: the grid starts, the switch first) or off; read [0] on, [1] the slot's domain runs (its run window, the switch done), [7:4] the slot's domain, [11:8] its index in the schedule | | 0x0C4 | SLOT_LEN: cycles per slot (rw; taken at the next slot) |
+| 0x0C0 | SLOTS (VERSION 11): write [0] on (1: the grid starts, the switch first) or off; read [0] on, [1] the slot's domain runs (its run window, the switch done), [2] (VERSION 12) a pad whose switch is done, [7:4] the slot's domain, [11:8] its index in the schedule | | 0x0C4 | SLOT_LEN: cycles per slot (rw; taken at the next slot) |
 | 0x0C8 | SLOT_PAD: the slot's last cycles, the switch's (rw; taken at the next slot) | | 0x0CC | SCHED_N: slots in a round, 1 to 16 (rw, clamped) |
 | 0x0D0/0D4 | SCHED0/1: the schedule, a domain (4 bits) per slot, slot 0 in [3:0] of SCHED0 (rw; read at each slot's start) | | 0x0D8/0DC | SLOT_AT lo/hi: CYCLES at the slot's start |
 | 0x0E0 | SLOT_LATE: slots that started late, the switch not done when they were due (must stay 0; write clears) | | 0x0E4 | SW_MAX: the longest switch, in cycles from the pad's start to both caches idle (write clears) |
-| | DDR_BASE, DDR_SIZE, CODE_OFF ignore writes while a context is RUNNING or in the core, or a fill runs | | | |
+| 0x0E8 | PORT_DOM (VERSION 12): [3:0] a domain (0 none, reset): with slots on, a host access to linear memory that would start outside that domain's run window is dropped (a read gives 0, a write is lost) and sets [8]; an access already in the cache ends; any write clears [8] | | 0x0EC | ENGINE (VERSION 12, read): [0] the save engine is busy, [7:4] its context, [31:16] copies finished (a command it ignored leaves them as they were) |
+| | DDR_BASE, DDR_SIZE, CODE_OFF ignore writes while a context is RUNNING or in the core, or a fill or the save engine runs | | | |
 | 0x100 + 16·i | breakpoint i: CTRL (bit 0 enable, [11:8] context), +4 PC | | 0x180 + 16·i | watchpoint i: CTRL (bit 0 loads, bit 1 stores, [11:8] context), +4 LO, +8 HI (inclusive bytes) |
 
 **Context registers** at `0x1000 + 0x100·c`:
@@ -330,9 +331,10 @@ port between two of the fill's words.
 | | | | 0x0E0 | GEN (generation) |
 | | | | 0x0E4 | DOM (VERSION 11): the context's domain, 4 bits (reset 0); written as the other registers, while it is not RUNNING or in the core |
 | | | | 0x0E8 | FILL_LEFT (VERSION 11, read): bytes left of the context's fill |
+| | | | 0x0EC | IMG (VERSION 12): the context's image for the save engine, a window offset (8-byte aligned; reset 0); written as DOM |
 
 Writes to a context's registers (and commands other than HALT) are ignored while
-it is RUNNING or in the core, but GROW, which the core takes in any state (it waits
+it is RUNNING or in the core, or (VERSION 12) while the save engine copies it, but GROW, which the core takes in any state (it waits
 out a cycle in which the core may load a context); while a context is WAITING, its
 INVOKE and STATE writes are ignored too (only a notify, WAKE or PARK ends a wait);
 reads always work (a running context's values are from its last switch). Every
@@ -354,6 +356,7 @@ WAITING 7 (R2).
 | 3 HALT | Stop after the current instruction (→ HALTED); works without the debug capability. Since VERSION 11 at once for a RUNNING context that is not in the core and not loading (→ HALTED; one RUNNING since a RESUME from HOSTCALL goes back to HOSTCALL, its results still to push, with DBG HALT: a host call proper stops with DBG 0, so the manager does not answer it twice, and a RESUME pushes the results), so the manager can stop a context outside its domain's slots |
 | 4 FILL | Zero FILL_LEN bytes of the context's linear memory from FILL_ADDR (must lie within MEM), one word per cycle in the background; acknowledged at once. The manager uses it at instantiation, for `memory.grow` and when a context is released. Since VERSION 11 each context has a fill of its own: ignored while the context's own runs (FILL_LEFT ≠ 0); no context whose MEM_BASE is a filling region's is loaded meanwhile (they wait, nothing else does); with slots on a fill runs only in the run windows of the domain its context had at the FILL, so one domain's fill never holds another's (the engine takes a word of the lowest context's fill of the slot's domain) |
 | 5 WAKE | Only with the current GEN in [31:16], from WAITING: the context runs on after its wait (a timeout: the manager first writes 2 over the result at stack[SP−1]; a notify the manager finishes: the result stays 0) |
+| 7 SAVE, 8 LOAD | VERSION 12 (D-093). The save engine copies the context's pool regions to its image (IMG, in DDR) or back: the stack's slots 0 to SP + the larger of HC_NARGS and HC_NRES (a host call's arguments and results above SP), the call stack's 0 to CSP, all N_GLOBALS globals and TABLE_LEN table entries, each at most its limit, in that order, a slot as two words, low first; LOAD takes as many as the context's registers say then (the manager restores them first). One copy at a time (ENGINE), of a context that is neither RUNNING nor WAITING nor in the core, and only if the image lies in the window out of the code area (below it, or above it as linear memory may); ignored otherwise. The context is busy until the copy ends (its registers and commands are ignored). The engine goes through the memory cache's port b, after the host's accesses and before the fill's words, a word every two cycles or so; with slots on it takes words only while slots are off, in a pad once the switch is done, or in the run window of its context's domain, so it never takes another domain's time. A slot's domain starts only once no host or engine word is in the cache and the write buffer is drained |
 | 6 PARK | VERSION 10. Only with the current GEN in [31:16], from WAITING, and only if a notify on the wait's address reaches the host from then on (the address in the filter, KW, or the context's SWAIT bit set): HALTED, with WAIT_PA and WAIT_INFO kept; RESUME continues after the wait, in this context or, restored, another. Decided against a notify in the same cycle (the notify waits it out), so STATE read after it says which came first: HALTED, parked; WAITING, the address is not covered; anything else, woken |
 
 **Domains and slots** (VERSION 11, D-089, D-092). Each context has a domain (DOM).
@@ -379,7 +382,11 @@ every slot on its grid; the daemon sets that (`wpu-mgrd --slot-pad` raises it). 
 host's accesses are otherwise not slotted (pools,
 registers; a linear-memory access through the port fills lines in whichever slot it
 comes): the manager keeps another domain's to DDR and its pools, and empties the
-cache after its own direct writes with MCACHE [1].
+cache after its own direct writes with MCACHE [1]. Since VERSION 12 it may name the
+domain of a port access to linear memory (PORT_DOM): the access then happens only in
+that domain's run window and is dropped otherwise, so the manager updates a program's
+lines in place (bytes a worker wrote in DDR) without emptying the cache, and never
+brings them into another domain's slot.
 
 **Fuel.** With CTRL.fuel the context traps FUEL when FUEL reaches 0; with CTRL.yield
 as well it stops PREEMPTED instead, and the manager may add fuel and RESUME.

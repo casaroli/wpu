@@ -115,6 +115,8 @@ const PARK_REGS: [u32; 30] = [
 struct Parked {
     state: u32,
     regs: Vec<(u32, u32)>,
+    /// the regions are in the program's image (the save engine, VERSION 12), not below
+    in_image: bool,
     stack: Vec<u64>,
     cstack: Vec<u64>,
     globals: Vec<u64>,
@@ -177,6 +179,8 @@ pub struct Wpu {
     /// per context: the futex its driving thread waits on in a host call (the
     /// mailbox's state word), which a poke wakes too; 0: none
     wakers: Mutex<Vec<usize>>,
+    /// the save engine (VERSION 12, D-093): one copy at a time
+    engine: Mutex<()>,
 }
 
 /// The notify filter, kept by the manager: the addresses where it keeps waits, and
@@ -378,7 +382,48 @@ impl Wpu {
                  port: Mutex::new(()), swait: Mutex::new(0),
                  kw: Mutex::new(Kw { waits: Vec::new(), regs: vec![None; nkw as usize], shown: 0,
                                      quota: nkw as usize }),
-                 pokes: Default::default(), wakers: Mutex::new(vec![0; nctx as usize]) })
+                 pokes: Default::default(), wakers: Mutex::new(vec![0; nctx as usize]),
+                 engine: Mutex::new(()) })
+    }
+
+    /// The save engine (VERSION 12, D-093): copy context `ctx`'s pool regions into the
+    /// image at window offset `img` (CMD_SAVE) or back (CMD_LOAD), as many slots as its
+    /// registers say, and return when done; false if the core refused the copy (the
+    /// image would not fit in the window out of the code area). With the core's slots
+    /// the engine moves words only in a pad once the switch is done, or in the run
+    /// window of the context's domain `dom`: the copy starts only then (it waits
+    /// without the engine), so one that must wait never holds up another that may go.
+    pub fn engine_copy(&self, ctx: u32, img: u64, cmd: u32, dom: u8) -> bool {
+        let may = || {
+            let s = self.t.read(REG | g::SLOTS);
+            s & 1 == 0 || s & 4 != 0 || (s & 2 != 0 && (s >> 4 & 15) as u8 == dom)
+        };
+        let t0 = Instant::now();
+        let _e = loop {
+            if may() {
+                let e = self.engine.lock().unwrap();
+                if may() {
+                    break e;
+                }
+            }
+            if t0.elapsed() > Duration::from_micros(200) {
+                std::thread::sleep(Duration::from_micros(50));
+            }
+        };
+        let rb = REG | CTX_REGS | ctx << 8;
+        let c0 = self.t.read(REG | g::ENGINE) >> 16;
+        self.t.write(rb | r::IMG, img as u32);
+        self.t.write(rb | r::CMD, cmd);
+        let t0 = Instant::now();
+        loop {
+            let e = self.t.read(REG | g::ENGINE);
+            if e & 1 == 0 {
+                return e >> 16 != c0;
+            }
+            if t0.elapsed() > Duration::from_micros(200) {
+                std::thread::sleep(Duration::from_micros(50));
+            }
+        }
     }
 
     /// A kept wait's address into the notify filter (VERSION 10), shared by every wait
@@ -638,6 +683,10 @@ pub struct Program {
     /// the last snapshot's buffers, for the next park: a turn's switch allocates
     /// nothing (D-089, `Vals`)
     spare: Option<Parked>,
+    /// where the save engine keeps the context's regions while it is parked (VERSION
+    /// 12): (window offset, a buffer of its own from the transport, else a region of
+    /// the window's memory pool of `img_bytes`); made at the first park
+    image: Option<(u64, bool)>,
     /// when it got its context
     since: Instant,
     pub swaps: u64,
@@ -801,7 +850,7 @@ impl Program {
         }
         let rbase = REG | CTX_REGS | ctx << 8;
         let mut p = Program { wpu: wpu.clone(), img, ctx, rbase, bases: [0; 6], sizes, code_key: None, own_mem: false,
-                              parked: None, spare: None, since: Instant::now(), swaps: 0,
+                              parked: None, spare: None, image: None, since: Instant::now(), swaps: 0,
                               mem_max_pages: max_pages, generation: 0, granted: 0, dropped: Vec::new(), edropped: Vec::new(), rtypes: HashMap::new(), ptypes: HashMap::new(),
                               host_calls: 0, host_ns: 0, port_fallbacks: 0,
                               prof: std::env::var_os("WPU_PROFILE").map(|_| Box::new([(0, 0); PROF_N])),
@@ -973,6 +1022,7 @@ impl Program {
     }
 
     fn release(&mut self) {
+        self.free_image();
         if let Some(g) = &self.group {
             g.hold(self.slot, None);
         }
@@ -1106,11 +1156,16 @@ impl Program {
         // a host call's arguments sit above SP, its results go there
         let top = get(r::SP) + if state == S_HOSTCALL { get(r::HC_NARGS).max(get(r::HC_NRES)) } else { 0 };
         let n = [top, get(r::CSP), get(r::N_GLOBALS), get(r::TABLE_LEN)];
+        // the regions: by the save engine into the program's image (VERSION 12), or
+        // through the port into the manager's memory if it has no image
+        pk.in_image = self.image_at().is_some_and(|img| self.wpu.engine_copy(self.ctx, img, CMD_SAVE, self.dom));
         for (k, (v, i)) in [(&mut pk.stack, P_STACK), (&mut pk.cstack, P_CSTACK), (&mut pk.globals, P_GLOBALS),
                             (&mut pk.table, P_TABLE)].into_iter().enumerate() {
             v.clear();
-            v.resize(n[k].min(self.sizes[i] as usize), 0);
-            self.rd64_into(self.region(i), v);
+            if !pk.in_image {
+                v.resize(n[k].min(self.sizes[i] as usize), 0);
+                self.rd64_into(self.region(i), v);
+            }
         }
         self.set(r::STATE, S_READY);
         self.set(r::CAP_LO, 0);
@@ -1175,10 +1230,25 @@ impl Program {
         for &(o, v) in &pk.regs {
             self.set(o, v);
         }
-        self.wr64_block(self.region(P_STACK), &pk.stack);
-        self.wr64_block(self.region(P_CSTACK), &pk.cstack);
-        self.wr64_block(self.region(P_GLOBALS), &pk.globals);
-        self.wr64_block(self.region(P_TABLE), &pk.table);
+        // the regions: from the image by the engine, as many slots as the registers
+        // just restored say (as at the save); else (no image) through the port
+        let mut pk = pk;
+        if pk.in_image {
+            let img = self.image.map_or(0, |x| x.0);
+            if !self.wpu.engine_copy(ctx, img, CMD_LOAD, self.dom) {
+                // the core refused (it cannot, for the image the save used): the same
+                // slots through the port, read from the image in DDR
+                let [s, c, gl, tb] = self.image_regions();
+                (pk.stack, pk.cstack, pk.globals, pk.table) = (s, c, gl, tb);
+                pk.in_image = false;
+            }
+        }
+        if !pk.in_image {
+            self.wr64_block(self.region(P_STACK), &pk.stack);
+            self.wr64_block(self.region(P_CSTACK), &pk.cstack);
+            self.wr64_block(self.region(P_GLOBALS), &pk.globals);
+            self.wr64_block(self.region(P_TABLE), &pk.table);
+        }
         if pk.state != S_READY {
             self.set(r::STATE, pk.state);
         }
@@ -1232,6 +1302,54 @@ impl Program {
     }
 
     /// Tests: read back what `unpark` restored and report every difference.
+    /// Bytes of the program's image: every slot its regions may hold (VERSION 12).
+    fn img_bytes(&self) -> u64 {
+        8 * [P_STACK, P_CSTACK, P_GLOBALS, P_TABLE].iter().map(|&i| self.sizes[i] as u64).sum::<u64>()
+    }
+
+    /// The program's image for the save engine, made at its first park: a buffer of its
+    /// own (the board), else a region of the window's memory pool; None if there is no
+    /// room (its regions then go through the port).
+    fn image_at(&mut self) -> Option<u64> {
+        if self.image.is_none() {
+            let n = self.img_bytes();
+            self.image = match self.wpu.t.alloc_mem(n) {
+                Some(Ok(off)) => Some((off, true)),
+                Some(Err(_)) => None,
+                None => self.wpu.sh.lock().unwrap().pools[P_MEM].alloc(n as u32).map(|b| (b as u64, false)),
+            };
+        }
+        self.image.map(|x| x.0)
+    }
+
+    fn free_image(&mut self) {
+        if let Some((off, own)) = self.image.take() {
+            if own {
+                self.wpu.t.free_mem(off);
+            } else {
+                let n = self.img_bytes() as u32;
+                self.wpu.sh.lock().unwrap().pools[P_MEM].free(off as u32, n);
+            }
+        }
+    }
+
+    /// The regions the image holds, read from DDR: as many slots of each as the
+    /// context's registers say (the engine's rule, `CMD_SAVE` in docs/core.md), once
+    /// the cache's write buffer has drained.
+    fn image_regions(&self) -> [Vec<u64>; 4] {
+        let t = &self.wpu.t;
+        while t.read(REG | g::MCACHE) & 1 == 0 {}
+        let top = (self.reg(r::SP) + self.reg(r::HC_NARGS).max(self.reg(r::HC_NRES))).min(self.reg(r::STACK_LIM));
+        let n = [top, self.reg(r::CSP).min(self.reg(r::CSTACK_LIM)), self.reg(r::N_GLOBALS), self.reg(r::TABLE_LEN)];
+        let mut off = self.image.map_or(0, |x| x.0);
+        n.map(|k| {
+            let mut b = vec![0u8; 8 * k as usize];
+            t.ddr_read(off, &mut b);
+            off += b.len() as u64;
+            b.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect()
+        })
+    }
+
     fn swap_check(&self, pk: &Parked) {
         let mut bad = Vec::new();
         for &(o, v) in &pk.regs {
@@ -1240,7 +1358,12 @@ impl Program {
                 bad.push(format!("reg {o:#x}: {got:#x} != {v:#x}"));
             }
         }
-        for (i, want) in [(P_STACK, &pk.stack), (P_CSTACK, &pk.cstack), (P_GLOBALS, &pk.globals), (P_TABLE, &pk.table)] {
+        let img = pk.in_image.then(|| self.image_regions());
+        let regions = match &img {
+            Some([s, c, gl, tb]) => [s, c, gl, tb],
+            None => [&pk.stack, &pk.cstack, &pk.globals, &pk.table],
+        };
+        for (i, want) in [P_STACK, P_CSTACK, P_GLOBALS, P_TABLE].into_iter().zip(regions) {
             let got = self.rd64_block(self.region(i), want.len());
             if let Some(k) = (0..want.len()).find(|&k| got[k] != want[k]) {
                 bad.push(format!("{} [{k}]: {:#x} != {:#x}", POOLS[i], got[k], want[k]));
@@ -2224,7 +2347,7 @@ impl<'a> Mem<'a> {
         if n == 0 {
             return Ok(());
         }
-        if self.aside || self.hw.is_some() {
+        if self.aside {
             self.dirty = true;
             return Ok(());
         }
@@ -2240,7 +2363,20 @@ impl<'a> Mem<'a> {
         };
         self.p.wpu.t.ddr_read(self.p.bases[P_MEM] as u64 + addr as u64, buf);
         let _port = self.p.port_at_mem();
-        self.p.wpu.t.write_bytes(MEM + addr, buf);
+        let t = &self.p.wpu.t;
+        if let Some(d) = self.hw {
+            // the core's slots (VERSION 12, PORT_DOM): the bytes land only in the
+            // program's own run window, never bringing its lines into another domain's
+            // slot; if any was dropped, the cache is emptied in its slot instead
+            t.write(REG | g::PORT_DOM, d as u32);
+            t.write_bytes(MEM + addr, buf);
+            if t.read(REG | g::PORT_DOM) & 0x100 != 0 {
+                self.dirty = true;
+            }
+            t.write(REG | g::PORT_DOM, 0);
+            return Ok(());
+        }
+        t.write_bytes(MEM + addr, buf);
         Ok(())
     }
 

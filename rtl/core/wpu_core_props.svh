@@ -43,6 +43,14 @@
 //     host write while it is neither RUNNING nor in the core. A context in the core is
 //     RUNNING but in the cycle it leaves (the host's HALT of one out of the core never
 //     reaches one in it).
+//  P10 the save engine and PORT_DOM (VERSION 12, D-093): the engine copies only
+//     between the regions its context had at the command and that context's image
+//     [IMG, IMG + its size), which lies in the window out of the code area; its context
+//     is never RUNNING, WAITING or in the core meanwhile, nor its regions changed; with
+//     slots on it starts a word only in the pad once the switch is done or in its
+//     context's domain's run window; the memory cache's port b has one user at a time.
+//     With PORT_DOM set and slots on, a host access to linear memory starts only in
+//     that domain's run window.
 
     logic f_past = 1'b0;
     always_ff @(posedge clk) f_past <= 1'b1;
@@ -305,13 +313,88 @@
         end
         // the switch's length depends on no one's traffic: no host DDR access starts
         // in it (one already in the cache ends)
-        if (sl_on && !sl_go && !sl_flushed && mm_b_en && !f_use) begin
+        if (sl_on && !sl_go && !sl_flushed && mm_b_en && !f_use && !e_use) begin
             p9_host_held: assert (hm_on);
+        end
+        if (sl_on && !sl_go && !sl_flushed && e_use) begin
+            p9_engine_held: assert (e_mhold);
         end
     end
     always_ff @(posedge clk) if (f_past && rst_n && $past(rst_n)) begin
         if ($past(sl_on) && sl_on && sl_dom != $past(sl_dom)) begin
             p9_switch: assert ($past(sl_flushed) && !$past(loaded));
+        end
+    end
+
+    // ---- P10 -----------------------------------------------------------------------
+    desc_t f_edesc;                               // the engine's context's, at the command
+    always_ff @(posedge clk) if (e_start) f_edesc <= sanitize(bank(hctx));
+    desc_t f_ecur;
+    assign f_ecur = sanitize(bank(e_ctx));
+    // slots of the regions before the current one, and the image's offset now
+    logic [35:0] f_epre, f_eoff, f_etot;
+    always_comb begin
+        f_epre = '0;
+        for (int p = 0; p < 4; p++) if (2'(p) < e_pool) f_epre = f_epre + 36'(e_n[p]);
+        f_etot = 36'(e_n[0]) + 36'(e_n[1]) + 36'(e_n[2]) + 36'(e_n[3]);
+        f_eoff = ((f_epre + 36'(e_i)) << 3) + ((e_st == E_W1 || e_st == E_R1) ? 36'd4 : 36'd0) +
+                 ((e_ld && e_st == E_P) ? 36'd8 : 36'd0);
+    end
+    always_comb if (rst_n && f_past) begin
+        inv_e_one:  assert (!(e_mhold && f_hold) && !(e_mhold && hm_on) && !(f_hold && hm_on));
+        if (e_mhold) begin
+            inv_e_hold: assert (e_on && e_mreq);
+        end
+        if (e_on) begin
+            inv_e_ctx:  assert (32'(e_ctx) < NCTX);
+            inv_e_st:   assert (e_st <= E_R1 && (e_ld ? (e_st != E_L && e_st != E_W0 && e_st != E_W1)
+                                                      : (e_st != E_R0 && e_st != E_R1)));
+            inv_e_i:    assert (e_st == E_NEXT ? e_i <= e_n[e_pool] : e_i < e_n[e_pool]);
+            inv_e_n:    assert (e_n[0] <= 32'(f_edesc.stack_limit) && e_n[1] <= 32'(f_edesc.cstack_limit) &&
+                                e_n[2] <= f_edesc.n_globals && e_n[3] <= f_edesc.table_len);
+            inv_e_base: assert (e_sb == f_edesc.stack_base && e_cb == f_edesc.cstack_base &&
+                                e_gb == f_edesc.globals_base && e_tb == f_edesc.table_base);
+            // (in the address's width: an image may end at the window's top)
+            inv_e_addr: assert (e_addr == MEM_AW'(36'(e_lo) + f_eoff) && 36'(e_lo) + f_eoff <= 36'(e_hi));
+            inv_e_hi:   assert (36'(e_hi) == 36'(e_lo) + (f_etot << 3));
+            p10_image:  assert (e_hi <= lo_top ||
+                                (34'(e_lo) >= 34'(code_off) + 34'(CODE_SZ) && e_hi <= win_top));
+            // the context stays out of the core, its regions as they were
+            p10_out:    assert (st_b[e_ctx] != S_RUNNING && st_b[e_ctx] != S_WAITING &&
+                                !(loaded && cur == e_ctx));
+            p10_desc:   assert (f_ecur.stack_base == f_edesc.stack_base &&
+                                f_ecur.stack_limit == f_edesc.stack_limit &&
+                                f_ecur.cstack_base == f_edesc.cstack_base &&
+                                f_ecur.cstack_limit == f_edesc.cstack_limit &&
+                                f_ecur.globals_base == f_edesc.globals_base &&
+                                f_ecur.n_globals == f_edesc.n_globals &&
+                                f_ecur.table_base == f_edesc.table_base &&
+                                f_ecur.table_len == f_edesc.table_len);
+        end
+        // its words: inside the image; with slots on, only where it may
+        if (e_use) begin
+            p10_ddr: assert (33'(e_addr) >= e_lo && 34'(e_addr) + 34'd4 <= 34'(e_hi));
+        end
+        if (sl_on && e_use && !e_mhold) begin
+            p10_slot: assert ((!sl_go && sl_flushed) || (sl_go && sl_dom == dom_b[e_ctx]));
+        end
+        // its slots: inside the context's regions
+        if (e_pgrant) begin
+            case (e_pool)
+                2'd0: p10_stack:   assert (34'(stk_b_addr) >= 34'(f_edesc.stack_base) &&
+                                           34'(stk_b_addr) < 34'(f_edesc.stack_base) + 34'(f_edesc.stack_limit));
+                2'd1: p10_cstack:  assert (34'(cs_b_addr) >= 34'(f_edesc.cstack_base) &&
+                                           34'(cs_b_addr) < 34'(f_edesc.cstack_base) + 34'(f_edesc.cstack_limit));
+                2'd2: p10_globals: assert (34'(gl_b_addr) >= 34'(f_edesc.globals_base) &&
+                                           34'(gl_b_addr) < 34'(f_edesc.globals_base) + 34'(f_edesc.n_globals));
+                default: p10_table: assert (34'(tb_b_addr) >= 34'(f_edesc.table_base) &&
+                                            34'(tb_b_addr) < 34'(f_edesc.table_base) + 34'(f_edesc.table_len));
+            endcase
+        end
+        // PORT_DOM: a host access to linear memory starts only in its domain's window
+        if (sl_on && port_dom != 0 && hs == 2'd1 && hq_region == 4'h8 && mm_b_en && !f_use &&
+            !e_use && !hm_on) begin
+            p10_port_dom: assert (sl_go && sl_dom == port_dom);
         end
     end
 
@@ -333,5 +416,8 @@
         c_wait:   cover (st_b[0] == S_WAITING && !wt_tm[0]);         // a wait that blocks
         c_slot:   cover (sl_on && sl_go && loaded && sl_dom != 0);  // a domain's slot (VERSION 11)
         c_halt:   cover (h_halt_go);                                // HALT out of the core
+        c_save:   cover (e_use && !e_ld && e_pool == 2'd1);          // the engine saves a call stack (VERSION 12)
+        c_load:   cover (e_pgrant && e_ld && e_pool == 2'd0);        // and loads a stack slot
+        c_pd:     cover (pd_miss);                                   // PORT_DOM drops an access
     end
 `endif
