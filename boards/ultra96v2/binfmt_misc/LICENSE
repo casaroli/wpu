@@ -1,8 +1,8 @@
-binfmt_misc.c and internal.h are Linux v5.15.19's fs/binfmt_misc.c and
-fs/internal.h, unchanged, under the Linux kernel's licence: GPL-2.0-only
+binfmt_misc.c is Linux v5.15.19's fs/binfmt_misc.c, unchanged, under the
+Linux kernel's licence: GPL-2.0-only
 (SPDX-License-Identifier: GPL-2.0-only). See
 https://www.kernel.org/doc/html/latest/process/license-rules.html and
 https://spdx.org/licenses/GPL-2.0-only.html.
 
-The Makefile in this directory is part of the WPU project, under the
+The Makefile and internal.h (a stand-in for fs/internal.h) are part of the WPU project, under the
 Apache License 2.0 (the LICENSE file at the top of the repository).

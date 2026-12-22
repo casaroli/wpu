@@ -157,6 +157,6 @@ setup: [docs/toolchain.md](docs/toolchain.md). The board: an Ultra96-v2 with PYN
 ## Licence
 
 Apache License 2.0: see [LICENSE](LICENSE). The exception is
-`boards/ultra96v2/binfmt_misc/` (`binfmt_misc.c`, `internal.h`): Linux v5.15.19's
-own files, unchanged, built as a module for the board's kernel, under the Linux
-kernel's licence, GPL-2.0-only.
+`boards/ultra96v2/binfmt_misc/binfmt_misc.c`: Linux v5.15.19's own file, unchanged,
+built as a module for the board's kernel, under the Linux kernel's licence,
+GPL-2.0-only.
