@@ -565,7 +565,9 @@ pub fn main(wpu: Arc<Wpu>, mut a: Vec<String>) -> Result<u8, String> {
                   target >> 16, t0.elapsed().as_millis(), cma_free().unwrap_or(0) >> 20);
         got.len() as u64 * target
     } else {
-        mem_pool
+        // the images of programs swapped out (VERSION 12) come out of the same pool:
+        // set them aside first, or the last program's share would not fit
+        mem_pool - wpu.reserve_images(alive)
     };
     let share = ((avail / alive as u64 / 65536) as u32).clamp(1, 65536);
     notify_ready();

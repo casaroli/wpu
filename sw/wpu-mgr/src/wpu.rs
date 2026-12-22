@@ -20,6 +20,11 @@ use crate::threads::Group;
 use crate::transport::Transport;
 
 pub const PAGE: u64 = 65536;
+/// Window bytes set aside per live program for its save-engine image when images come
+/// from the window (`Wpu::reserve_images`): the default limits' stack and call stack
+/// (D-088) and 4,096 slots for globals and the table, 8 bytes a slot, in whole
+/// pages. A larger image does not fit there and goes through the port.
+pub const IMAGE_RESERVE: u64 = (8 * (4096 + 512 + 4096) as u64).div_ceil(PAGE) * PAGE;
 const POOLS: [&str; 6] = ["CODE_MAX", "STACK_MAX", "CSTACK_MAX", "GLOBALS_MAX", "TABLE_MAX", "MEM_MAX"];
 const P_CODE: usize = 0;
 const P_STACK: usize = 1;
@@ -76,6 +81,12 @@ impl Pool {
 
 struct Shared {
     pools: Vec<Pool>,
+    /// the save engine's images when they come from the window (no buffers of their
+    /// own): an area at the top of the memory pool, set aside by `reserve_images`, so
+    /// an image never takes a program's memory nor splits a hole a program left
+    images: Pool,
+    /// the images area's offset in the window
+    images_at: u32,
     /// code regions shared by contexts running the same code: code -> (base, users)
     code: HashMap<Arc<[u8]>, (u32, u32)>,
 }
@@ -378,12 +389,27 @@ impl Wpu {
         let pools = caps.iter().enumerate()
             .map(|(i, &s)| Pool { size: s, align: match i { P_CODE => 4, P_MEM => PAGE as u32, _ => 1 }, used: vec![] })
             .collect();
-        Ok(Wpu { nctx, caps, t, sh: Mutex::new(Shared { pools, code: HashMap::new() }), irq: Default::default(),
+        Ok(Wpu { nctx, caps, t, sh: Mutex::new(Shared { pools, images: Pool { size: 0, align: PAGE as u32, used: vec![] },
+                                                     images_at: 0, code: HashMap::new() }), irq: Default::default(),
                  port: Mutex::new(()), swait: Mutex::new(0),
                  kw: Mutex::new(Kw { waits: Vec::new(), regs: vec![None; nkw as usize], shown: 0,
                                      quota: nkw as usize }),
                  pokes: Default::default(), wakers: Mutex::new(vec![0; nctx as usize]),
                  engine: Mutex::new(()) })
+    }
+
+    /// Set aside `n` images of `IMAGE_RESERVE` bytes at the top of the memory pool,
+    /// for programs whose images come from the window (no buffers of their own). The
+    /// daemon calls it before it divides the pool into its programs' shares; without
+    /// it, images go through the port. Returns the bytes taken.
+    pub fn reserve_images(&self, n: u32) -> u64 {
+        let mut sh = self.sh.lock().unwrap();
+        let want = (n as u64 * IMAGE_RESERVE).min(sh.pools[P_MEM].size as u64 / 2) as u32 & !(PAGE as u32 - 1);
+        let top = sh.pools[P_MEM].size - want;
+        sh.pools[P_MEM].size = top;
+        sh.images = Pool { size: want, align: PAGE as u32, used: vec![] };
+        sh.images_at = top;
+        want as u64
     }
 
     /// The save engine (VERSION 12, D-093): copy context `ctx`'s pool regions into the
@@ -1316,7 +1342,11 @@ impl Program {
             self.image = match self.wpu.t.alloc_mem(n) {
                 Some(Ok(off)) => Some((off, true)),
                 Some(Err(_)) => None,
-                None => self.wpu.sh.lock().unwrap().pools[P_MEM].alloc(n as u32).map(|b| (b as u64, false)),
+                None => {
+                    let mut sh = self.wpu.sh.lock().unwrap();
+                    let at = sh.images_at;
+                    sh.images.alloc(n as u32).map(|b| ((at + b) as u64, false))
+                }
             };
         }
         self.image.map(|x| x.0)
@@ -1328,7 +1358,9 @@ impl Program {
                 self.wpu.t.free_mem(off);
             } else {
                 let n = self.img_bytes() as u32;
-                self.wpu.sh.lock().unwrap().pools[P_MEM].free(off as u32, n);
+                let mut sh = self.wpu.sh.lock().unwrap();
+                let at = sh.images_at;
+                sh.images.free(off as u32 - at, n);
             }
         }
     }
