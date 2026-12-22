@@ -188,7 +188,9 @@ module wpu_mcache #(
     assign a_rdata = a_res ? p_rd : a_q;
     assign b_rdata = p_rd;
     assign b_done  = resolve && p_host;
-    assign idle    = cs == C_RUN && !p_v && drained && !b_taken;
+    // (not while an invalidate is asked for or waits to start: VERSION 11's switch
+    // waits for idle after asking)
+    assign idle    = cs == C_RUN && !p_v && drained && !b_taken && !inv_pend && !inv_req;
 
     // line fill: AXI read of the 64-byte line of p
     wire [32:0] ar_off = 33'({p_addr[WA-1:4], 6'd0});

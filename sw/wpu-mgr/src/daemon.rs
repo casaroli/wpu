@@ -479,7 +479,9 @@ pub fn main(wpu: Arc<Wpu>, mut a: Vec<String>) -> Result<u8, String> {
     let mut nctx = wpu.nctx;
     let mut alive: Option<u32> = None;
     let mut user = Some(USER.to_string());
-    let mut iso = crate::sched::Isolation::Slots;   // the default (D-089)
+    let mut iso = crate::sched::Isolation::Hw;   // the default (D-089): the core's slots
+    let mut slot_pad = slot_pad_min();
+    let mut slot_len: Option<u32> = None;
     while let Some(f) = a.first().cloned() {
         a.remove(0);
         let mut val = || if a.is_empty() { Err(format!("{f} needs a value")) } else { Ok(a.remove(0)) };
@@ -493,9 +495,12 @@ pub fn main(wpu: Arc<Wpu>, mut a: Vec<String>) -> Result<u8, String> {
             "--isolate" => iso = match val()?.as_str() {
                 "off" => crate::sched::Isolation::Off,
                 "turns" => crate::sched::Isolation::Turns,
-                "slots" => crate::sched::Isolation::Slots,
-                _ => return Err("--isolate off|turns|slots".into()),
+                "slots" => crate::sched::Isolation::Hw,
+                "soft-slots" => crate::sched::Isolation::Slots,
+                _ => return Err("--isolate off|turns|slots|soft-slots".into()),
             },
+            "--slot-pad" => slot_pad = val()?.parse::<u32>().map_err(|_| "--slot-pad CYCLES")?.max(slot_pad_min()),
+            "--slot-len" => slot_len = Some(val()?.parse::<u32>().map_err(|_| "--slot-len CYCLES")?.max(1000)),
             _ => return Err(format!("daemon: unknown option {f}")),
         }
     }
@@ -565,11 +570,29 @@ pub fn main(wpu: Arc<Wpu>, mut a: Vec<String>) -> Result<u8, String> {
     let share = ((avail / alive as u64 / 65536) as u32).clamp(1, 65536);
     notify_ready();
     let (w, w2) = (wpu.clone(), wpu.clone());
-    let sched = Arc::new(Sched::new(nctx, alive as usize, Box::new(move |c| w.poke(c)), iso,
-                                    Box::new(move |id| {
-                                        w2.flush_caches();
-                                        w2.kw_show(id);
-                                    })));
+    let mut sched = Sched::new(nctx, alive as usize, Box::new(move |c| w.poke(c)), iso,
+                               Box::new(move |id| {
+                                   w2.flush_caches();
+                                   w2.kw_show(id);
+                               }));
+    // the core's slots (VERSION 11): SLICE each, the switch in the last `slot_pad`
+    // cycles; nobody's until a program is live
+    let slot_len = slot_len.unwrap_or((crate::wpu::SLICE.as_nanos() / 10) as u32);
+    if iso == crate::sched::Isolation::Hw && slot_len < 2 * slot_pad {
+        return Err(format!("--slot-len {slot_len}: a slot needs twice its pad ({slot_pad} cycles) at least"));
+    }
+    if iso == crate::sched::Isolation::Hw {
+        wpu.slots_on(slot_len, slot_pad, &[]);
+        wpu.t.slotted();
+        sched = sched.with_hw(Arc::new(CoreSlots(wpu.clone())), slot_len as u64, slot_pad as u64);
+    }
+    let sched = Arc::new(sched);
+    if iso == crate::sched::Isolation::Hw {
+        // the gates open and shut with the core's slots (D-091)
+        let s = sched.clone();
+        std::thread::Builder::new().name("slots".into()).spawn(move || s.clock_hw())
+            .map_err(|e| format!("start the slot clock: {e}"))?;
+    }
     if iso == crate::sched::Isolation::Slots {
         // turns end and start on time though no thread waits for a context (D-091)
         let s = sched.clone();
@@ -584,8 +607,12 @@ pub fn main(wpu: Arc<Wpu>, mut a: Vec<String>) -> Result<u8, String> {
               match iso {
                   crate::sched::Isolation::Off => "",
                   crate::sched::Isolation::Turns => ", programs isolated in turns",
-                  crate::sched::Isolation::Slots => ", programs isolated in fixed slots",
+                  crate::sched::Isolation::Slots => ", programs isolated in fixed slots (the manager's)",
+                  crate::sched::Isolation::Hw => ", programs isolated in the core's slots",
               });
+    if iso == crate::sched::Isolation::Hw {
+        eprintln!("wpu-mgrd: slots of {slot_len} cycles, the switch in the last {slot_pad}");
+    }
     for c in l.incoming() {
         let Ok(s) = c else { continue };
         let (wpu, sched) = (wpu.clone(), sched.clone());
@@ -708,12 +735,42 @@ impl crate::wpu::Turn for SchedTurn {
     fn defer_flush(&self) -> bool {
         self.sched.defer_flush(self.id)
     }
+    fn dom(&self) -> Option<u8> {
+        self.sched.dom(self.id)
+    }
+}
+
+/// The switch's bound beyond the longest instruction (VERSION 11, core.md §3): both
+/// caches' walks (1,027 cycles), the write buffer, a miss and one host access; the
+/// longest measured in simulation was 1,864 (the first, with the host's writes
+/// buffered).
+const SWITCH_REST: u32 = 4096;
+
+/// The pad a slot needs so that no slot starts late: the longest instruction is a
+/// call zeroing its locals, one a cycle, up to the context's stack limit; then the
+/// rest. `--slot-pad` may raise it, not lower it.
+fn slot_pad_min() -> u32 {
+    Limits::default().stack_slots + SWITCH_REST
+}
+
+/// The core's slots (VERSION 11) for the scheduler.
+struct CoreSlots(Arc<Wpu>);
+
+impl crate::sched::HwSlots for CoreSlots {
+    fn sched(&self, doms: &[u8]) {
+        // each live program keeps up to its share of the notify filter
+        self.0.kw_share(doms.len());
+        self.0.slots_sched(doms);
+    }
+    fn now(&self) -> (u8, bool, u64, u64) {
+        self.0.slot_now()
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn run(wpu: &Arc<Wpu>, sched: &Arc<Sched>, id: u64, img: Image, ctx: u32, max_pages: u32, threads: usize,
        s: &mut UnixStream, who: &str) -> (Result<(), String>, Option<u32>) {
-    let lim = Limits { max_pages: max_pages.min(65536), ..Limits::default() };
+    let lim = Limits { max_pages: max_pages.min(65536), dom: sched.dom(id).unwrap_or(0), ..Limits::default() };
     let mut grants: Vec<u32> = Wasi::imports_of(&img).iter().map(|x| x.0).collect();
     // threads (R2): thread-spawn is the daemon's own
     let threaded = crate::wpu::spawn_import(&img).filter(|_| img.export_func(THREAD_START).is_some());
@@ -774,7 +831,7 @@ fn run_program(wpu: &Arc<Wpu>, sched: &Arc<Sched>, id: u64, p: &mut Program, s: 
     let (mb, mbfd) = Shared::create_n("wpu-mailbox", nslots)?;
     let mbfd = unsafe { std::os::fd::OwnedFd::from_raw_fd(mbfd) };
     // Slots: the client serves the program's host calls in its turns only (D-091)
-    if sched.isolation() == crate::sched::Isolation::Slots {
+    if sched.isolation().gated() {
         let gate = crate::mbox::Gate::map(mbfd.as_raw_fd())?;
         sched.set_gate(id, Box::new(move |open| gate.set(open)));
     }

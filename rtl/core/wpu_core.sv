@@ -14,6 +14,12 @@
 // - Round-robin scheduler over contexts in state RUNNING, preempting after QUANTUM
 //   instructions. A context stopped for any reason (done, trap, host call, halt, fuel
 //   yield) leaves the core at once, so the others keep running.
+// - Slots (VERSION 11, D-089): with SLOTS on, time is cut into slots of SLOT_LEN
+//   cycles on a fixed grid, each given to a domain (DOM, a group of contexts) by a
+//   schedule the host writes ahead. Only the slot's domain runs; in the last
+//   SLOT_PAD cycles of a slot the context in the core leaves at its next instruction,
+//   both caches are emptied and DDR made current, and the next domain starts on the
+//   grid, whatever the last one did (SLOT_LATE counts a switch the pad did not hold).
 // - Every RAM is a pool shared by the contexts. A context's region is [base,
 //   base + limit) of each pool. Every core access goes through a FENCE: the access is
 //   made only if its offset is below the limit, at base + offset, and the active
@@ -131,6 +137,17 @@ module wpu_core
         G_DDR_BASE = 12'h050, G_DDR_SIZE = 12'h054, G_MCACHE = 12'h058, G_MEM_WIN = 12'h05C,
         G_ICACHE = 12'h060, G_IC_FILLS = 12'h064, G_IRQ_EN = 12'h068, G_IRQ_PEND = 12'h06C,
         G_CODE_OFF = 12'h070, G_PORT_BASE = 12'h074, G_SWAIT = 12'h078, G_NKW = 12'h07C;
+    // slots (VERSION 11, D-089): SLOTS [0] on (rw), and read: [1] a domain runs, [7:4]
+    // the slot's domain, [11:8] its index in the schedule; SLOT_LEN, SLOT_PAD (cycles,
+    // rw); SCHED_N (slots in a round, 1..16, rw) and SCHED0/1 (slot i's domain in bits
+    // [4i+3:4i] of SCHED0 for i < 8, SCHED1 for the rest; rw); SLOT_AT (CYCLES when the
+    // current slot's grid started); SLOT_LATE (slots that started after their grid
+    // start: the pad was too short); SW_MAX (the longest switch, from the pad's start
+    // to both caches idle). The schedule, SLOT_LEN and SLOT_PAD are read at each slot's
+    // start, so the host changes them ahead of time, never a slot under way.
+    localparam logic [11:0] G_SLOTS = 12'h0C0, G_SLOT_LEN = 12'h0C4, G_SLOT_PAD = 12'h0C8,
+        G_SCHED_N = 12'h0CC, G_SCHED0 = 12'h0D0, G_SCHED1 = 12'h0D4, G_SLOT_AT_LO = 12'h0D8,
+        G_SLOT_AT_HI = 12'h0DC, G_SLOT_LATE = 12'h0E0, G_SW_MAX = 12'h0E4;
     // the notify filter (VERSION 10): kept-wait address i at 0x080 + 4*i (bit 0 valid,
     // [MEM_AW-1:2] a physical address in the window, as WAIT_PA)
     localparam logic [11:0] G_KW = 12'h080;
@@ -165,11 +182,15 @@ module wpu_core
         R_CODE_BASE = 8'hC0, R_STACK_BASE = 8'hC4, R_CSTACK_BASE = 8'hC8,
         R_GLOBALS_BASE = 8'hCC, R_TABLE_BASE = 8'hD0, R_MEM_BASE = 8'hD4,
         R_DEBUG = 8'hD8, R_DBG = 8'hDC, R_GEN = 8'hE0,
-        R_WAIT_PA = 8'hB0, R_WAIT_INFO = 8'hB4, R_HC = 8'hB8, R_GROW = 8'hBC;
+        R_WAIT_PA = 8'hB0, R_WAIT_INFO = 8'hB4, R_HC = 8'hB8, R_GROW = 8'hBC,
+        R_DOM = 8'hE4,                  // the context's domain (VERSION 11, D-089)
+        R_FILL_LEFT = 8'hE8;            // bytes left of the context's fill (VERSION 11)
     // Commands (CMD register of a context; bits [31:16] = GEN for RESUME and WAKE):
     //   INVOKE: call ENTRY with the arguments the host placed on the stack.
     //   RESUME: continue after HALTED / PREEMPTED, or complete a host call.
-    //   HALT:   stop after the current instruction.
+    //   HALT:   stop after the current instruction; a RUNNING context out of the core
+    //           stops at once (VERSION 11): HALTED, or HOSTCALL again if a host call it
+    //           was resumed from has not completed yet (its results stay on its stack)
     //   FILL:   zero FILL_LEN bytes of the context's linear memory from FILL_ADDR.
     //   WAKE:   a WAITING context runs again (the manager's wakeups and timeouts)
     //   PARK:   a WAITING context goes to HALTED, its wait kept in WAIT_PA and WAIT_INFO
@@ -261,8 +282,43 @@ module wpu_core
     // global
     logic [63:0]    cycles;
     logic [31:0]    quantum, q_cnt, fence_cnt, switches;
-    logic [MEM_AW-1:0] f_addr;      // fill engine (physical)
-    logic [31:0]    f_len;
+    // Fills (VERSION 11), one per context: the next word (physical), the bytes left,
+    // and the region and domain the context had at the FILL. No context whose linear
+    // memory starts at a filling region's base is loaded meanwhile; with slots on a
+    // fill writes only in its domain's run windows, so one domain's fill never holds
+    // another's (the engine takes the lowest context of the slot's domain with one
+    // pending); nothing else waits for a fill.
+    logic [MEM_AW-1:0] fx_addr [NCTX];
+    logic [31:0]       fx_len  [NCTX];
+    logic [MEM_AW-1:0] fx_base [NCTX];
+    logic [3:0]        fx_dom  [NCTX];
+    logic [CW-1:0]  f_sel;          // the context whose fill word is in the memory cache
+    logic           f_hold;         // a word of a fill is in the memory cache
+    // FILL_BUSY: the bytes left of every fill
+    logic [31:0] f_left;
+    always_comb begin
+        f_left = '0;
+        for (int c = 0; c < NCTX; c++) f_left = f_left + fx_len[c];
+    end
+    logic           hm_on;          // a host DDR access is in the memory cache
+    // slots (VERSION 11, D-089)
+    logic [3:0]     dom_b [NCTX];   // each context's domain (DOM)
+    logic           sl_on;          // SLOTS[0]
+    logic [31:0]    sl_len_r, sl_pad_r;   // as written
+    logic [31:0]    sl_len, sl_runw;      // the current slot's: its length, its run window
+    logic [31:0]    sl_t;           // cycles since the current slot's grid start
+    logic [63:0]    sl_at;          // CYCLES then
+    logic [4:0]     sched_n;
+    logic [3:0]     sched [16];
+    logic [3:0]     sl_idx, sl_dom; // the slot's index in the schedule, its domain
+    logic           sl_run;         // the slot's domain has started (its switch is done)
+    logic           sl_due;         // the grid has reached the next slot's start
+    logic           sl_first;       // just switched on: the first slot's grid starts with it
+    logic           sl_inv;         // the switch has emptied the caches; waiting for idle
+    logic           sl_flushed;     // the switch is done: nothing loaded, caches empty
+    logic [31:0]    sl_late, sw_t, sw_max;
+    // a domain may run: slots off, or the slot's run window, its switch done
+    wire            sl_go = sl_run && sl_t < sl_runw;
     logic           bp_en  [NBP];
     logic [3:0]     bp_ctx [NBP];
     logic [31:0]    bp_pc  [NBP];
@@ -445,6 +501,7 @@ module wpu_core
     logic            tb_b_en;   logic [7:0] tb_b_we;   logic [TABLE_AW-1:0] tb_b_addr;
     logic            mm_b_en;   logic [3:0] mm_b_we;   logic [MEM_AW-3:0] mm_b_addr;
     logic [31:0]     b_wdata32, mm_b_rdata;
+    logic [31:0]     mm_b_wdata;        // the memory cache's port b: the host's word or the fill's zero
     logic [63:0]     stk_b_rdata, cs_b_rdata, gl_b_rdata, tb_b_rdata;
 
     // code: the code area of the DDR window behind the instruction cache (D-067); a
@@ -494,7 +551,7 @@ module wpu_core
     wpu_mcache #(.MEM_AW(MEM_AW), .CACHE_AW(CACHE_AW)) u_mem (.clk, .rst_n,
         .a_en(mm_a_en), .a_we(ma_we), .a_addr(mm_phys[MEM_AW-1:2]), .a_wdata(ma_wdata),
         .a_rdata(mm_rdata), .a_stall(m_stall),
-        .b_req(mm_b_en), .b_we(mm_b_we), .b_addr(mm_b_addr), .b_wdata(b_wdata32),
+        .b_req(mm_b_en), .b_we(mm_b_we), .b_addr(mm_b_addr), .b_wdata(mm_b_wdata),
         .b_done(mm_b_done), .b_rdata(mm_b_rdata),
         .ddr_base, .ddr_size, .inv_req(mc_inv), .idle(mc_idle), .drained(mc_drained),
         .axi_err(mc_err),
@@ -511,7 +568,9 @@ module wpu_core
     // live: RUNNING, or WAITING for a notify (a timed wait is the manager's, a stop)
     always_comb for (int c = 0; c < NCTX; c++)
         o_run[c] = st_b[c] == S_RUNNING || (st_b[c] == S_WAITING && !wt_tm[c]);
-    assign layout_ok = !loaded && o_run == '0 && f_len == 0;
+    logic [NCTX-1:0] f_pend;        // contexts with a fill pending
+    always_comb for (int c = 0; c < NCTX; c++) f_pend[c] = fx_len[c] != 0;
+    assign layout_ok = !loaded && o_run == '0 && f_pend == '0;
     // Stop interrupt (D-069): a context leaving RUNNING sets its IRQ_PEND bit; the host
     // clears bits by writing 1s; the line is high while an enabled bit is pending.
     logic [NCTX-1:0] run_q, irq_en, irq_pend;
@@ -708,7 +767,18 @@ module wpu_core
     wire [32:0] ea_w = {ea[32:2], 2'b00} + {29'd0, mi, 2'b00};   // word mi of the access
 
     // ------------------------------------------------------------ scheduler
-    // next context in state RUNNING after `cur`, round-robin (cur itself last)
+    // A context may be loaded: RUNNING; with slots on, of the slot's domain while it
+    // runs (VERSION 11); and its linear memory is not being filled (a fill of its
+    // region, at instantiation or memory.grow, ends before it runs).
+    logic [NCTX-1:0] can_run, f_blk;
+    always_comb for (int c = 0; c < NCTX; c++) begin
+        f_blk[c] = 0;
+        for (int k = 0; k < NCTX; k++)
+            if (fx_len[k] != 0 && fx_base[k] == mb_base[c]) f_blk[c] = 1;
+        can_run[c] = st_b[c] == S_RUNNING && (!sl_on || (sl_go && dom_b[c] == sl_dom)) &&
+                     !f_blk[c];
+    end
+    // next context that may run after `cur`, round-robin (cur itself last)
     logic          nxt_v;
     logic [CW-1:0] nxt;
     always_comb begin
@@ -718,15 +788,18 @@ module wpu_core
             logic [CW:0] j;
             j = (CW+1)'(cur) + (CW+1)'(i);
             if (j >= (CW+1)'(NCTX)) j = j - (CW+1)'(NCTX);
-            if (st_b[CW'(j)] == S_RUNNING) begin nxt_v = 1; nxt = CW'(j); end
+            if (can_run[CW'(j)]) begin nxt_v = 1; nxt = CW'(j); end
         end
     end
     logic others_running;
     always_comb begin
         others_running = 0;
         for (int c = 0; c < NCTX; c++)
-            if (st_b[c] == S_RUNNING && CW'(c) != cur) others_running = 1;
+            if (can_run[c] && CW'(c) != cur) others_running = 1;
     end
+    // the slot's pad has started (or the first slot not yet): the context in the core
+    // leaves at its next instruction, as at the end of a quantum
+    wire sl_stop = sl_on && !sl_go;
 
     // hardware breakpoints and watchpoints of the active context
     logic       bp_hit;
@@ -918,6 +991,8 @@ module wpu_core
             R_DEBUG:        return {31'd0, y.debug_en};
             R_DBG:          return {24'd0, x.dbg};
             R_GEN:          return {16'd0, gen_b[c]};
+            R_DOM:          return {28'd0, dom_b[c]};
+            R_FILL_LEFT:    return fx_len[c];
             // what a WAITING context waits on, or a notify stopped to the host
             // (HC_NOTIFY) notifies: an offset in the DDR window
             R_WAIT_PA:      return 32'(wt_pa[c]);
@@ -932,7 +1007,19 @@ module wpu_core
         for (int c = 0; c < NCTX; c++) states[4*c +: 4] = {1'b0, st_b[c]};
         case (o)
             G_ID:          return 32'h5750_5531;          // "WPU1"
-            G_VERSION:     return 32'd10;  // R2: PARK, grow by region, the notify filter, D-081
+            G_VERSION:     return 32'd11;  // slots and domains (D-089); 10: PARK, grow, KW, D-081
+            G_SLOTS:       return {20'd0, sl_idx, sl_dom, 2'd0, sl_on && sl_go, sl_on};
+            G_SLOT_LEN:    return sl_len_r;
+            G_SLOT_PAD:    return sl_pad_r;
+            G_SCHED_N:     return 32'(sched_n);
+            G_SCHED0:      return {sched[7], sched[6], sched[5], sched[4],
+                                   sched[3], sched[2], sched[1], sched[0]};
+            G_SCHED1:      return {sched[15], sched[14], sched[13], sched[12],
+                                   sched[11], sched[10], sched[9], sched[8]};
+            G_SLOT_AT_LO:  return sl_at[31:0];
+            G_SLOT_AT_HI:  return sl_at[63:32];
+            G_SLOT_LATE:   return sl_late;
+            G_SW_MAX:      return sw_max;
             G_NKW:         return 32'(NKW);
             G_SWAIT:       return 32'(swait);
             G_NCTX:        return 32'(NCTX);
@@ -961,7 +1048,7 @@ module wpu_core
             G_STATES1:     return states[63:32];
             G_FENCE:       return fence_cnt;
             G_SWITCHES:    return switches;
-            G_FILL_BUSY:   return f_len;
+            G_FILL_BUSY:   return f_left;
             G_NDBG:        return {16'(NWP), 16'(NBP)};
             default: begin
                 for (int i = 0; i < NBP; i++) begin
@@ -989,7 +1076,7 @@ module wpu_core
     // ------------------------------------------------------------ wait and notify (D-076)
     // The host's CMD_WAKE: a WAITING context runs again (timeouts, the manager's wakeups)
     wire h_wake = h_new && h_we && h_isctx && h_ctx_ok && us != U_SWITCH &&
-                  h_off == R_CMD && h_wdata[7:0] == CMD_WAKE && f_len == 0 &&
+                  h_off == R_CMD && h_wdata[7:0] == CMD_WAKE &&
                   !h_ctx_busy && h_wdata[31:16] == gen_b[hctx] && st_b[hctx] == S_WAITING;
     // The host's CMD_PARK (VERSION 10, D-080): a WAITING context goes to HALTED, with
     // its wait (WAIT_PA, WAIT_INFO) as it was, if a notify on its address will reach
@@ -1019,8 +1106,8 @@ module wpu_core
     // Notify (U_NTF): the untimed waiters on n_pa (n_m) and the timed ones (n_tm).
     // While the host writes one of n_m, notify waits a cycle (n_hold): the host and the
     // core never change one context's state in the same cycle, and the oldest waiter
-    // is never passed over (nor the only one missed). It also waits while a fill runs:
-    // a woken waiter, like INVOKE, RESUME and WAKE, starts only after every fill.
+    // is never passed over (nor the only one missed). (A woken waiter whose memory is
+    // being filled is not loaded until the fill ends: can_run.)
     logic [NCTX-1:0] n_m, n_tm;
     logic [CW-1:0]   n_oi;                  // the oldest of n_m
     logic            n_hold;
@@ -1033,7 +1120,6 @@ module wpu_core
             n_tm[c] = here && wt_tm[c];
             if (n_m[c] && h_new && h_we && h_isctx && h_ctx_ok && hctx == CW'(c)) n_hold = 1;
         end
-        if (f_len != 0 && n_m != '0) n_hold = 1;
         n_oi = '0;
         for (int c = NCTX - 1; c >= 0; c--) begin
             logic older;
@@ -1050,6 +1136,17 @@ module wpu_core
         for (int i = 0; i < NKW; i++) if (kw_v[i] && kw_pa[i] == n_pa) n_kw = 1;
     end
 
+    // HALT of a RUNNING context out of the core (VERSION 11): it stops at once, where it
+    // left the core (a context of another domain may not be loaded for a while). One
+    // resumed from a host call that has not completed goes back to HOSTCALL (its
+    // results are still on its stack: RESUME completes the call again); one INVOKEd
+    // but not started halts at its entry, as before. Not in a cycle the core may load it.
+    wire h_halt_now = h_new && h_we && h_isctx && h_ctx_ok && h_off == R_CMD &&
+                      h_wdata[7:0] == CMD_HALT && st_b[hctx] == S_RUNNING &&
+                      !(loaded && cur == hctx) && rs_b[hctx] != RS_INVOKE;
+    wire h_halt_wait = (us == U_SWITCH || us == U_IDLE) && nxt_v && nxt == hctx;
+    wire h_halt_go = h_halt_now && !h_halt_wait && us != U_SWITCH;
+
     // the bank write ports: one each
     logic          abank_we;
     logic [CW-1:0] abank_wa;
@@ -1060,6 +1157,12 @@ module wpu_core
             abank_we = 1; abank_wa = cur; abank_wd = a_sv;
         end else if (h_arch_wr) begin
             abank_we = 1; abank_wa = hctx; abank_wd = arch_write(abank[hctx], h_off, h_wdata);
+        end else if (h_halt_go) begin
+            // DBG HALT: also for one that goes back to HOSTCALL (its results still to
+            // push), which a host call proper stops with DBG 0: so the manager tells
+            // the call it answered from a new one (VERSION 11)
+            abank_we = 1; abank_wa = hctx; abank_wd = abank[hctx];
+            abank_wd.dbg = {4'd0, DBG_HALT};
         end
     end
     always_ff @(posedge clk) if (abank_we) abank[abank_wa] <= abank_wd;
@@ -1068,6 +1171,11 @@ module wpu_core
     desc_t h_dw;
     assign h_dw = desc_write(hd, h_off, h_wdata);
     always_ff @(posedge clk) if (h_desc_wr) dbank[hctx] <= h_dw;
+    // DOM (VERSION 11): written as the descriptor is, while the context is neither
+    // RUNNING nor in the core
+    always_ff @(posedge clk)
+        if (!rst_n) for (int c = 0; c < NCTX; c++) dom_b[c] <= '0;
+        else if (h_ctx_wr && h_off == R_DOM) dom_b[hctx] <= h_wdata[3:0];
     always_ff @(posedge clk) begin
         if (h_desc_wr) begin
             mb_base[hctx]  <= h_dw.mem_base;
@@ -1413,9 +1521,31 @@ module wpu_core
         end
     end
 
-    // host side: the pending host RAM access, or the fill engine on linear memory
+    // host side: the pending host RAM access, or the fill engine on linear memory. The
+    // fill writes while it may (f_ok: slots off, or its domain's run window), and lets
+    // a host access to DDR go first between its words; a word started is finished.
+    // the fill the engine may take a word of now: the lowest context with one pending,
+    // of the slot's domain in its run window (slots off: of any)
+    logic          f_ok;
+    logic [CW-1:0] f_pick;
+    always_comb begin
+        f_ok = 0; f_pick = '0;
+        for (int c = NCTX - 1; c >= 0; c--)
+            if (fx_len[c] != 0 && (!sl_on || (sl_go && fx_dom[c] == sl_dom))) begin
+                f_ok = 1; f_pick = CW'(c);
+            end
+    end
+    wire h_mm  = hs == 2'd1 && (hq_region == 4'h8 || hq_region == 4'h1);
+    // the switch (VERSION 11): from the pad until both caches are idle no host DDR
+    // access starts (one in flight ends), so the switch's length depends on no one's
+    // traffic: the context's last instruction, one host access, the walks
+    wire sl_sw = sl_on && !sl_go && !sl_flushed;
+    wire h_mm_go = hm_on || !sl_sw;
+    wire f_use = f_hold || (f_ok && !h_mm);
+    wire [CW-1:0] f_cur = f_hold ? f_sel : f_pick;   // the fill whose word it is
     always_comb begin
         b_wdata32 = hq_wdata;
+        mm_b_wdata = hq_wdata;
         stk_b_en = 0;  stk_b_we = '0;  stk_b_addr = hq_addr[STACK_AW+2:3];
         cs_b_en = 0;   cs_b_we = '0;   cs_b_addr = hq_addr[CSTACK_AW+2:3];
         gl_b_en = 0;   gl_b_we = '0;   gl_b_addr = hq_addr[GLOBALS_AW+2:3];
@@ -1425,11 +1555,14 @@ module wpu_core
         // code region: the code area at the top of the window
         if (hq_region == 4'h1) mm_b_addr = (MEM_AW-2)'(code_off >> 2) + (MEM_AW-2)'(hq_addr[CODE_AW-1:2]);
         ic_inv_req = hs == 2'd3;
-        if (f_len != 0) begin
-            mm_b_en = 1; mm_b_we = 4'hF; mm_b_addr = f_addr[MEM_AW-1:2]; b_wdata32 = '0;
-        end else if (hs == 2'd1) begin
+        // the pools have ports of their own: a host access to them never waits for the
+        // fill (VERSION 11); one to DDR takes the cache's port b between its words
+        if (f_use) begin
+            mm_b_en = 1; mm_b_we = 4'hF; mm_b_addr = fx_addr[f_cur][MEM_AW-1:2]; mm_b_wdata = '0;
+        end
+        if (hs == 2'd1) begin
             case (hq_region)
-                4'h1: begin mm_b_en = 1;  mm_b_we = {4{hq_we}}; end
+                4'h1: if (!f_use && h_mm_go) begin mm_b_en = 1;  mm_b_we = {4{hq_we}}; end
                 4'h2: if (!stk_w_en) begin
                     stk_b_en = 1; stk_b_we = hq_we ? (hq_addr[2] ? 8'hF0 : 8'h0F) : 8'h00;
                 end
@@ -1438,7 +1571,7 @@ module wpu_core
                 4'h5: begin tb_b_en = 1;  tb_b_we = hq_we ? (hq_addr[2] ? 8'hF0 : 8'h0F) : 8'h00; end
                 // linear memory: the host's byte enables, so a manager writing a few
                 // bytes never rewrites the others (another thread may store them, R2)
-                4'h8: begin mm_b_en = 1;  mm_b_we = hq_we ? hq_be : 4'h0; end
+                4'h8: if (!f_use && h_mm_go) begin mm_b_en = 1;  mm_b_we = hq_we ? hq_be : 4'h0; end
                 default: ;
             endcase
         end
@@ -1559,6 +1692,10 @@ module wpu_core
             stop(S_HALTED, {4'd0, DBG_STEP});
         end else if (stop_on && a.retired + 1 == d.stop_at) begin
             stop(S_HALTED, {4'd0, DBG_STOP});
+        end else if (sl_stop) begin
+            // the slot's pad (VERSION 11): out of the core, still RUNNING
+            rs_b[cur] <= RS_F0;
+            us <= U_SWITCH;
         end else if (quantum != 0 && (q_cnt + 1 >= quantum || a_yld) && others_running) begin
             // preempted by the scheduler: the quantum is used up, or (D-081) an atomic
             // read-modify-write or compare-exchange left memory unchanged: the thread
@@ -1687,7 +1824,7 @@ module wpu_core
                         a.hc_idx   <= b[5:0];
                         a.hc_nargs <= w[31:16];
                         a.hc_nres  <= w[15:12];
-                        stop(S_HOSTCALL, a.dbg);
+                        stop(S_HOSTCALL, 8'd0);
                     end
                 end
                 default: ;
@@ -1740,7 +1877,15 @@ module wpu_core
             end
             cur <= '0; loaded <= 0; skip_bp <= 0;
             cycles <= '0; quantum <= 32'd64; q_cnt <= '0; fence_cnt <= '0; switches <= '0;
-            f_addr <= '0; f_len <= '0;
+            for (int c = 0; c < NCTX; c++) begin
+                fx_addr[c] <= '0; fx_len[c] <= '0; fx_base[c] <= '0; fx_dom[c] <= '0;
+            end
+            f_sel <= '0; f_hold <= 0; hm_on <= 0;
+            sl_on <= 0; sl_len_r <= '0; sl_pad_r <= '0; sl_len <= '0; sl_runw <= '0;
+            sl_t <= '0; sl_at <= '0; sched_n <= 5'd1; sl_idx <= '0; sl_dom <= '0;
+            sl_run <= 0; sl_due <= 0; sl_first <= 0; sl_inv <= 0; sl_flushed <= 0;
+            sl_late <= '0; sw_t <= '0; sw_max <= '0;
+            for (int i = 0; i < 16; i++) sched[i] <= '0;
             ddr_base <= '0; ddr_size <= '0; win_top <= '0; code_off <= '0; mc_inv <= 0;
             port_base <= '0;
             next_pc <= '0;
@@ -1760,9 +1905,45 @@ module wpu_core
 
             // ------------------------------------------------ fill engine
             mc_inv <= 0;
-            if (f_len != 0 && mm_b_done) begin          // one word per cache write
-                f_addr <= f_addr + MEM_AW'(4);
-                f_len  <= f_len - 32'd4;
+            f_hold <= f_use && !mm_b_done;
+            if (f_use) f_sel <= f_cur;
+            hm_on  <= h_mm && !f_use && h_mm_go && !mm_b_done;
+            if (f_use && mm_b_done) begin               // one word per cache write
+                fx_addr[f_cur] <= fx_addr[f_cur] + MEM_AW'(4);
+                fx_len[f_cur]  <= fx_len[f_cur] - 32'd4;
+            end
+
+            // ------------------------------------------------ slots (VERSION 11)
+            if (sl_on) begin
+                sl_t <= sl_t + 32'd1;
+                if (sl_run && sl_t >= sl_runw) sl_run <= 0;     // the pad starts
+                // the switch: the context in the core leaves at its next instruction
+                // (sl_stop), then both caches are emptied and DDR made current
+                if (!sl_go && !sl_flushed) begin
+                    sw_t <= sw_t + 32'd1;
+                    if (!loaded && !sl_inv) begin
+                        mc_inv <= 1; sl_inv <= 1;
+                    end else if (sl_inv && mc_idle && ic_idle) begin
+                        sl_inv <= 0; sl_flushed <= 1;
+                        if (sw_t > sw_max) sw_max <= sw_t;
+                    end
+                end
+                // the next slot: its domain starts once the switch is done, on the
+                // grid when the pad held it (else it counts in SLOT_LATE)
+                if (sl_due && sl_flushed) begin
+                    sl_due <= 0; sl_flushed <= 0; sl_run <= 1; sw_t <= '0;
+                    sl_idx <= 4'(5'(sl_idx) + 5'd1 >= sched_n ? 5'd0 : 5'(sl_idx) + 5'd1);
+                    sl_dom <= sched[5'(sl_idx) + 5'd1 >= sched_n ? 4'd0 : sl_idx + 4'd1];
+                    if (sl_first) begin
+                        sl_first <= 0; sl_t <= 32'd1; sl_at <= cycles;
+                    end else if (sl_t != 0) sl_late <= sl_late + 32'd1;
+                end
+                // the grid: slot after slot of SLOT_LEN cycles
+                if (!sl_first && sl_t + 32'd1 >= sl_len) begin
+                    sl_t <= '0; sl_at <= cycles + 64'd1; sl_due <= 1;
+                    sl_len <= sl_len_r;
+                    sl_runw <= sl_len_r > sl_pad_r ? sl_len_r - sl_pad_r : 32'd0;
+                end
             end
 
             // ------------------------------------------------ host port
@@ -1787,9 +1968,40 @@ module wpu_core
                         if (h_addr[11:0] == G_CODE_OFF && layout_ok)
                             code_off <= (33'({h_wdata[31:6], 6'd0}) > WIN_MAX - CODE_SZ)
                                         ? WIN_MAX - CODE_SZ : 33'({h_wdata[31:6], 6'd0});
-                        if (h_addr[11:0] == G_MCACHE && h_wdata[0]) mc_inv <= 1;
+                        // [1] (VERSION 11): only in the run window of domain [7:4] (with
+                        // slots on): the manager empties the caches after writing a
+                        // program's memory in DDR, never in another domain's slot (the
+                        // switch before the program's next slot empties them anyway)
+                        if (h_addr[11:0] == G_MCACHE && h_wdata[0] &&
+                            (!h_wdata[1] || !sl_on || (sl_go && sl_dom == h_wdata[7:4])))
+                            mc_inv <= 1;
                         if (h_addr[11:0] == G_PORT_BASE) port_base <= {h_wdata[MEM_AW-1:6], 6'd0};
                         if (h_addr[11:0] == G_SWAIT) swait <= NCTX'(h_wdata);
+                        // slots (VERSION 11): switched on, the first slot starts after
+                        // a switch (whatever was in the core leaves, the caches are
+                        // emptied) with the schedule's first domain
+                        if (h_addr[11:0] == G_SLOTS) begin
+                            if (h_wdata[0] && !sl_on) begin
+                                sl_on <= 1; sl_run <= 0; sl_due <= 1; sl_first <= 1;
+                                sl_inv <= 0; sl_flushed <= 0; sw_t <= '0; sl_t <= '0;
+                                sl_idx <= 4'(sched_n - 5'd1);
+                                sl_len <= sl_len_r;
+                                sl_runw <= sl_len_r > sl_pad_r ? sl_len_r - sl_pad_r : 32'd0;
+                            end else if (!h_wdata[0]) begin
+                                sl_on <= 0; sl_run <= 0; sl_due <= 0; sl_inv <= 0;
+                                sl_flushed <= 0;
+                            end
+                        end
+                        if (h_addr[11:0] == G_SLOT_LEN) sl_len_r <= h_wdata;
+                        if (h_addr[11:0] == G_SLOT_PAD) sl_pad_r <= h_wdata;
+                        if (h_addr[11:0] == G_SCHED_N)
+                            sched_n <= h_wdata == 0 ? 5'd1 : h_wdata > 16 ? 5'd16 : 5'(h_wdata);
+                        if (h_addr[11:0] == G_SCHED0)
+                            for (int i = 0; i < 8; i++) sched[i] <= h_wdata[4*i +: 4];
+                        if (h_addr[11:0] == G_SCHED1)
+                            for (int i = 0; i < 8; i++) sched[8 + i] <= h_wdata[4*i +: 4];
+                        if (h_addr[11:0] == G_SLOT_LATE) sl_late <= '0;
+                        if (h_addr[11:0] == G_SW_MAX) sw_max <= '0;
                         for (int i = 0; i < NKW; i++)
                             if (h_addr[11:0] == G_KW + 12'(4 * i)) begin
                                 kw_v[i]  <= h_wdata[0];
@@ -1827,21 +2039,22 @@ module wpu_core
                         h_ready <= 1;
                         if (h_off == R_CMD) begin
                             case (h_wdata[7:0])
-                                CMD_HALT: if (st_b[hctx] == S_RUNNING) halt_b[hctx] <= 1;
-                                // a context starts only after every fill has finished:
-                                // its own fill (load, memory.grow) must not overwrite
-                                // what it stores
-                                // (not while WAITING: only a notify, WAKE or
-                                // PARK ends a wait)
-                                CMD_INVOKE: if (f_len != 0) h_ready <= 0;
-                                else if (!h_ctx_busy && st_b[hctx] != S_WAITING) begin
+                                CMD_HALT: if (h_halt_now) begin
+                                    if (h_halt_wait) h_ready <= 0;   // it may load now
+                                    else if (rs_b[hctx] == RS_HCR) begin
+                                        st_b[hctx] <= S_HOSTCALL; rs_b[hctx] <= RS_F0;
+                                    end else st_b[hctx] <= S_HALTED;
+                                end else if (st_b[hctx] == S_RUNNING) halt_b[hctx] <= 1;
+                                // (a context whose memory is being filled is not loaded
+                                // until the fill ends: can_run; not while WAITING: only
+                                // a notify, WAKE or PARK ends a wait)
+                                CMD_INVOKE: if (!h_ctx_busy && st_b[hctx] != S_WAITING) begin
                                     st_b[hctx]   <= S_RUNNING;
                                     rs_b[hctx]   <= RS_INVOKE;
                                     halt_b[hctx] <= 0;
                                     gen_b[hctx]  <= gen_b[hctx] + 1'b1;
                                 end
-                                CMD_RESUME: if (f_len != 0) h_ready <= 0;
-                                else if (!h_ctx_busy && h_wdata[31:16] == gen_b[hctx]) begin
+                                CMD_RESUME: if (!h_ctx_busy && h_wdata[31:16] == gen_b[hctx]) begin
                                     if (st_b[hctx] == S_HALTED || st_b[hctx] == S_PREEMPTED) begin
                                         st_b[hctx] <= S_RUNNING; rs_b[hctx] <= RS_F0SKIP;
                                         halt_b[hctx] <= 0;
@@ -1851,9 +2064,8 @@ module wpu_core
                                     end
                                 end
                                 // a WAITING context runs again (h_wake: GEN and state
-                                // checked); waits for fills like RESUME
-                                CMD_WAKE: if (f_len != 0) h_ready <= 0;
-                                else if (h_wake) begin
+                                // checked)
+                                CMD_WAKE: if (h_wake) begin
                                     st_b[hctx] <= S_RUNNING; rs_b[hctx] <= RS_F0;
                                 end
                                 // a WAITING context out of the core's waits (h_park: GEN
@@ -1862,16 +2074,20 @@ module wpu_core
                                 CMD_PARK: if (h_park) begin
                                     st_b[hctx] <= S_HALTED; rs_b[hctx] <= RS_F0;
                                 end
-                                CMD_FILL: if (!h_ctx_busy) begin
-                                    if (f_len != 0) h_ready <= 0;           // engine busy: wait
+                                // ignored while the context's own fill runs (VERSION
+                                // 11: the host waits for its FILL_LEFT 0 first); a fill
+                                // paused outside its domain's slots holds nobody's
+                                CMD_FILL: if (!h_ctx_busy && fx_len[hctx] == 0) begin
                                     // whole words only, even if the bank holds garbage
                                     // (it is not reset)
-                                    else if (34'({hd.fill_addr[31:2], 2'b00}) +
-                                             34'({hd.fill_len[31:2], 2'b00}) <=
-                                             34'(hd_s.mem_bytes)) begin
-                                        f_addr <= hd_s.mem_base +
-                                                  MEM_AW'({hd.fill_addr[31:2], 2'b00});
-                                        f_len  <= {hd.fill_len[31:2], 2'b00};
+                                    if (34'({hd.fill_addr[31:2], 2'b00}) +
+                                        34'({hd.fill_len[31:2], 2'b00}) <=
+                                        34'(hd_s.mem_bytes)) begin
+                                        fx_addr[hctx] <= hd_s.mem_base +
+                                                         MEM_AW'({hd.fill_addr[31:2], 2'b00});
+                                        fx_len[hctx]  <= {hd.fill_len[31:2], 2'b00};
+                                        fx_base[hctx] <= hd_s.mem_base;
+                                        fx_dom[hctx]  <= dom_b[hctx];
                                     end
                                 end
                                 default: ;
@@ -1894,13 +2110,13 @@ module wpu_core
                         end
                         // arch/desc registers: written through the bank ports above
                     end
-                end else if (f_len == 0) begin            // pools: wait for a fill to end
+                end else begin                            // pools and DDR
                     hq_we <= h_we; hq_addr <= h_addr; hq_wdata <= h_wdata; hq_be <= h_be;
                     hs <= 2'd1;
                 end
             end else if (hs == 2'd1) begin
                 if (hq_region == 4'h8 || hq_region == 4'h1) begin  // DDR: through the cache
-                    if (mm_b_done) begin
+                    if (mm_b_done && !f_use) begin        // (between the fill's words)
                         h_rdata <= mm_b_rdata;
                         // a code write: then drop the line from the instruction cache
                         if (hq_region == 4'h1 && hq_we) hs <= 2'd3;
@@ -2134,7 +2350,7 @@ module wpu_core
                                         a.hc_idx   <= 0;
                                         a.hc_nargs <= 16'd1;
                                         a.hc_nres  <= 4'd1;
-                                        stop(S_HOSTCALL, a.dbg);
+                                        stop(S_HOSTCALL, 8'd0);
                                     end
                                     default: trap(TRAP_ILLEGAL_OP);
                                 endcase
@@ -2268,7 +2484,7 @@ module wpu_core
                         a.hc_nres  <= 4'd1;
                         a.wkn      <= n_woken;
                         wt_pa[cur] <= n_pa;
-                        stop(S_HOSTCALL, a.dbg);
+                        stop(S_HOSTCALL, 8'd0);
                     end else begin
                         a_res <= 64'(n_woken);
                         us    <= U_APUSH;
@@ -2410,6 +2626,22 @@ module wpu_core
     end
 
 `ifdef WPU_TRACE
+    // ------------------------------------------------------------ slow switches (simulation)
+    // A switch over 1,100 cycles: how long the context took to leave, and what the
+    // core was doing when the pad began.
+    ustate_t     pad_us;
+    logic [31:0] pad_w0;
+    logic [31:0] unload_t;
+    always_ff @(posedge clk) if (rst_n && sl_on) begin
+        if (sl_run && sl_t >= sl_runw) begin
+            pad_us <= us; pad_w0 <= w0;
+        end
+        if (!sl_go && !sl_flushed && !loaded && !sl_inv) unload_t <= sw_t;
+        if (!sl_go && !sl_flushed && sl_inv && mc_idle && ic_idle && sw_t > 32'd1100)
+            $display("SLOWSWITCH %0d cycles: left after %0d, us %s w0 %08h hm_on %0d",
+                     sw_t, unload_t, pad_us.name(), pad_w0, hm_on);
+    end
+
     // ------------------------------------------------------------ commit log (simulation)
     // The model's format with the context in front:
     //   @<ctx> <retired> <pc> <MNEMONIC> sp=<sp> tos=<hex|-> [M[<ea>]/<size>=<value>]

@@ -22,6 +22,7 @@ then invalidate) runs here as on the board.
 from __future__ import annotations
 
 import os
+import re
 import socket
 import struct
 import subprocess
@@ -130,9 +131,9 @@ class Server:
                     off, n = get("QI")
                     resume(self._ddr_write)(off, f.read(n))
                     f.write(b"k")
-                elif op == b"S":
-                    ctx, ms = get("II")
-                    f.write(bytes([t.wait_stop(ctx, ms / 1000)]))
+                elif op == b"S":                    # the timeout in microseconds
+                    ctx, us = get("II")
+                    f.write(bytes([t.wait_stop(ctx, us / 1e6)]))
                 else:
                     raise ValueError(f"bad request {op!r}")
                 f.flush()
@@ -256,6 +257,23 @@ async def demo(dut):
 @cocotb.test()
 async def daemon(dut):
     """wpu-mgrd and wpu-run (D-069): the daemon on two contexts, four programs at once,
+    programs sharing the contexts (`--isolate off`; `daemon_slots`: the core's slots).
+    See `_daemon`."""
+    await _daemon(dut, ["--isolate", "off"])
+
+
+@cocotb.test()
+async def daemon_slots(dut):
+    """`daemon` in the core's slots (VERSION 11, `--isolate slots`, the default): each
+    live program a domain, slots of 40,000 cycles, the switch in the daemon's pad (its
+    stack limit plus 4,096: 8,192 cycles). Two
+    contexts hold two live programs (a context each), so nothing is swapped: the others
+    wait for room. The SIGSTOP pause halts a context outside its program's slot too."""
+    await _daemon(dut, ["--isolate", "slots", "--slot-len", "40000"], want_swaps=False)
+
+
+async def _daemon(dut, iso: list[str], want_swaps: bool = True):
+    """wpu-mgrd and wpu-run (D-069): the daemon on two contexts, four programs at once,
     all four live (D-072): hello's stdin comes late, so its blocked read gives its
     context to a waiting program (parked, then swapped back in). One is a .wasm
     converted and cached by the client; each program's output and result as under
@@ -274,12 +292,17 @@ async def daemon(dut):
     sock.unlink(missing_ok=True)                 # a killed earlier run leaves it
     env = {"PATH": os.environ["PATH"], "WPU_SOCKET": str(sock), "WPU_NO_SANDBOX": "1",
            "XDG_CACHE_HOME": str(cache), "WPU_CONVERTER": str(ROOT / "tools" / "wpu_convert.py")}
+    # WPU_DAEMON_RUNS=textstats,primes: only those programs, and no kills (debugging)
+    only = [x for x in os.environ.get("WPU_DAEMON_RUNS", "").split(",") if x]
+    quick = bool(only)
     runs = [  # path, args, stdin
         (PROGS / "hello.wasm", ["a1"], b"stdin line\n"),
         (IMAGES / "textstats.wpu", [], TEXT),
         (IMAGES / "primes.wpu", ["300"], b""),
         (IMAGES / "segments.wpu", [], b""),
     ]
+    if only:
+        runs = [r for r in runs if r[0].stem in only]
 
     def client(path, args, stdin=b""):
         return subprocess.Popen([str(MGR), "exec", "--stats", str(path), *args], stdin=subprocess.PIPE,
@@ -288,16 +311,21 @@ async def daemon(dut):
     def body():
         srv = Server(dut, t)
         d = subprocess.Popen([str(MGR), "--sim", f"127.0.0.1:{srv.port}", "daemon", "--no-irq",
-                              "--contexts", "2", "--alive", "4", "--socket", str(sock),
-                              "--isolate", "off"],   # programs share the contexts (D-089)
+                              "--contexts", "2", "--alive", "4", "--socket", str(sock), *iso],
                              stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
                              env={**os.environ, "WPU_SWAP_CHECK": "1"})   # each swap-in read back
         bad = []
         log: list[str] = []
 
+        # WPU_DAEMON_LOG: the daemon's log, as it comes (debugging)
+        live = open(os.environ["WPU_DAEMON_LOG"], "w") if os.environ.get("WPU_DAEMON_LOG") else None
+
         def read_log():
             for ln in d.stderr:
                 log.append(ln.rstrip())
+                if live:
+                    live.write(ln)
+                    live.flush()
         threading.Thread(target=read_log, daemon=True).start()
 
         def clients():
@@ -307,6 +335,17 @@ async def daemon(dut):
                         break
                     time.sleep(0.1)
                 ps = [(r, client(r[0], r[1])) for r in runs]
+                if quick:
+                    for r, p in ps:
+                        out, err = p.communicate(r[2], timeout=1800)
+                        want, want_out = _model(r[0].stem, [r[0].name, *r[1]], r[2], env)
+                        dut._log.info(f"daemon {r[0].name}: exit {p.returncode}; {err.decode().strip()[-160:]}")
+                        if isinstance(want, int):
+                            if (p.returncode, out) != (want, want_out):
+                                bad.append((r[0].name, p.returncode, out[:300], want_out[:300], err[-300:]))
+                        elif not (p.returncode == 128 and want in err.decode()):
+                            bad.append((r[0].name, p.returncode, err[-300:]))
+                    return
                 res = {}
 
                 def talk(i, r, p):
@@ -378,12 +417,12 @@ async def daemon(dut):
         d.wait(timeout=60)
         for ln in log:
             dut._log.info(ln)
-        if sum("ended: kind 3" in ln for ln in log) != 2:      # K_HALTED, the killed two
+        if not quick and sum("ended: kind 3" in ln for ln in log) != 2:   # K_HALTED, the killed two
             bad.append(("halted", [ln for ln in log if "ended" in ln]))
         # four live programs on two contexts: they were swapped (D-072)
-        swaps = [int(ln.rsplit(", ", 1)[1].split()[0]) for ln in log if "ended:" in ln and ln.endswith(" swaps")]
+        swaps = [int(m.group(1)) for ln in log if "ended:" in ln and (m := re.search(r", (\d+) swaps\b", ln))]
         bad += [("swap", ln) for ln in log if ln.startswith("[swap]") and not ln.endswith(": ok")]
-        if sum(swaps[:len(runs)]) == 0:
+        if want_swaps and not quick and sum(swaps[:len(runs)]) == 0:
             bad.append(("no swaps", [ln for ln in log if "ended" in ln]))
         for b in bad:
             dut._log.error(repr(b))

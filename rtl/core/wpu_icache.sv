@@ -146,7 +146,7 @@ module wpu_icache #(
     // blocked only while it invalidates (reset, inv_all, one cycle per host code write).
     assign stall = (p_v && !resolve) || blocked;
     assign rdata = p_sw ? {d_e, d_o} : {d_o, d_e};
-    assign idle  = cs == C_RUN && !p_v && !inv_all_p;
+    assign idle  = cs == C_RUN && !p_v && !inv_all_p && !inv_all;
 
     // the request as banks see it: the even and the odd word
     wire [WA-1:0] a1  = addr + 1'b1;

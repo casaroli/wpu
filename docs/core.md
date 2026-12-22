@@ -259,7 +259,7 @@ one-word loads and stores**, from 1.10 (fib_iter -O2) to 2.52 (fib_iter -O0). M4
 needed about 10.8. Fast calls and returns: **1.41**, fib_rec -O2 1.23 (from 1.66). Loads and stores
 continuing in the pipeline: **1.26**, sha256 -O2 1.06, sha256 -O0 1.22.
 
-## 3. Host port and register map (VERSION 10)
+## 3. Host port and register map (VERSION 11)
 
 A 32-bit request/acknowledge bus. The host holds `h_valid` until `h_ready`; on the
 board the AXI-Lite shell wraps it (M3). Address bits [27:24] select the region:
@@ -277,27 +277,33 @@ board the AXI-Lite shell wraps it (M3). Address bits [27:24] select the region:
 Pool addresses are **physical**: the manager adds the context's base
 (`Device.CODE` ... `Device.MEM` point at its regions). The core's port A and the
 host's port B are separate RAM ports, so the host can read and write pools while
-contexts run; keeping to regions of stopped contexts is the manager's job. Pool
-accesses wait while a FILL is in progress.
+contexts run; keeping to regions of stopped contexts is the manager's job. Since
+VERSION 11 nothing of the host's waits for a FILL: pool accesses never did need to
+(their ports are their own), and a linear-memory or code access takes the cache's
+port between two of the fill's words.
 
 **Global registers** (`0x000`–`0xFFF`):
 
 | Offset | Register | | Offset | Register |
 |---|---|---|---|---|
 | 0x000 | ID `0x57505531` ("WPU1") | | 0x030 | QUANTUM (instructions per slice, rw) |
-| 0x004 | VERSION (10 = R2 complete: PARK, grow by region, the notify filter, D-081; 9 = atomics, WAITING, wait/notify, D-075, D-076; 8 = R1) | | 0x034 | CUR (context in the core) |
+| 0x004 | VERSION (11 = domains and the core's slots, D-089, D-092; 10 = R2 complete: PARK, grow by region, the notify filter, D-081; 9 = atomics, WAITING, wait/notify, D-075, D-076; 8 = R1) | | 0x034 | CUR (context in the core) |
 | 0x008 | NCTX | | 0x038/03C | STATES0/1: 4 bits per context |
 | 0x00C | BUILD (git hash of the bitstream) | | 0x040 | FENCE (accesses the fence blocked; must stay 0) |
 | 0x010–0x024 | CODE/STACK/CSTACK/GLOBALS/TABLE/MEM_MAX (pool sizes; MEM_MAX: DDR window below the code area) | | 0x044 | SWITCHES |
-| 0x028/02C | CYCLES lo/hi | | 0x048 | FILL_BUSY (bytes left) |
+| 0x028/02C | CYCLES lo/hi | | 0x048 | FILL_BUSY (bytes left, of every context's fill) |
 | | | | 0x04C | NDBG: breakpoints [15:0], watchpoints [31:16] |
 | 0x050 | DDR_BASE (physical, 64-byte aligned, rw) | | 0x054 | DDR_SIZE (bytes, rw; 0 = no DDR) |
-| 0x058 | MCACHE: read [0] idle, [31:16] AXI errors; write 1 = invalidate both caches | | 0x05C | MEM_WIN (2^`MEM_AW`) |
+| 0x058 | MCACHE: read [0] idle (no write buffered, no invalidate pending), [31:16] AXI errors; write [0] = invalidate both caches; with [1] (VERSION 11) only if slots are off or the slot's domain, [7:4], is running | | 0x05C | MEM_WIN (2^`MEM_AW`) |
 | 0x060 | ICACHE: read [0] idle, [31:16] AXI errors | | 0x064 | IC_FILLS (lines read from DDR) |
 | 0x068 | IRQ_EN: bit c enables context c's stop interrupt (rw) | | 0x06C | IRQ_PEND: bit c set when context c stops for the host (o_run falls: it leaves RUNNING, except into a wait without a timeout); write 1s to clear |
 | 0x070 | CODE_OFF: the code area's offset in the window (rw, 64-byte aligned; set to the window's top by a DDR_SIZE write) | | 0x074 | PORT_BASE: where the host port's linear-memory region starts in the window (rw, 64-byte aligned, reset 0) |
 | 0x078 | SWAIT: bit c = context c's notifies also stop to the host when waiters may be left, on any address (the manager's fallback when the filter is full, D-076; rw, reset 0) | | 0x07C | NKW: kept-wait addresses in the notify filter (8) |
 | 0x080 + 4·i | KW i (i < NKW): the notify filter (VERSION 10): bit 0 valid, [MEM_AW-1:2] a physical address in the window (as WAIT_PA) where the manager keeps waits; rw, reset 0 | | | |
+| 0x0C0 | SLOTS (VERSION 11): write [0] on (1: the grid starts, the switch first) or off; read [0] on, [1] the slot's domain runs (its run window, the switch done), [7:4] the slot's domain, [11:8] its index in the schedule | | 0x0C4 | SLOT_LEN: cycles per slot (rw; taken at the next slot) |
+| 0x0C8 | SLOT_PAD: the slot's last cycles, the switch's (rw; taken at the next slot) | | 0x0CC | SCHED_N: slots in a round, 1 to 16 (rw, clamped) |
+| 0x0D0/0D4 | SCHED0/1: the schedule, a domain (4 bits) per slot, slot 0 in [3:0] of SCHED0 (rw; read at each slot's start) | | 0x0D8/0DC | SLOT_AT lo/hi: CYCLES at the slot's start |
+| 0x0E0 | SLOT_LATE: slots that started late, the switch not done when they were due (must stay 0; write clears) | | 0x0E4 | SW_MAX: the longest switch, in cycles from the pad's start to both caches idle (write clears) |
 | | DDR_BASE, DDR_SIZE, CODE_OFF ignore writes while a context is RUNNING or in the core, or a fill runs | | | |
 | 0x100 + 16·i | breakpoint i: CTRL (bit 0 enable, [11:8] context), +4 PC | | 0x180 + 16·i | watchpoint i: CTRL (bit 0 loads, bit 1 stores, [11:8] context), +4 LO, +8 HI (inclusive bytes) |
 
@@ -320,8 +326,10 @@ accesses wait while a FILL is in progress.
 | | | | 0x0BC | GROW (write, VERSION 10): a size in bytes for every context whose MEM_BASE is this context's, the one in the core too, where it is larger than its MEM; clamped as MEM is; in any state |
 | | | | 0x0C0–0x0D4 | CODE/STACK/CSTACK/GLOBALS/TABLE/MEM_BASE |
 | 0x044 | CODE_LEN | | 0x0D8 | DEBUG (the debug capability) |
-| 0x048 / 0x04C | STACK_LIM / CSTACK_LIM | | 0x0DC | DBG: why it halted (low nibble 1 BRK, 2 STEP, 3 STOP, 4 HALT, 5 breakpoint, 6 watchpoint, 7 entry; high nibble the unit) |
+| 0x048 / 0x04C | STACK_LIM / CSTACK_LIM | | 0x0DC | DBG: why it halted (low nibble 1 BRK, 2 STEP, 3 STOP, 4 HALT, 5 breakpoint, 6 watchpoint, 7 entry; high nibble the unit); since VERSION 11 0 at a host call, 4 when a HALT sent an answered one back to HOSTCALL |
 | | | | 0x0E0 | GEN (generation) |
+| | | | 0x0E4 | DOM (VERSION 11): the context's domain, 4 bits (reset 0); written as the other registers, while it is not RUNNING or in the core |
+| | | | 0x0E8 | FILL_LEFT (VERSION 11, read): bytes left of the context's fill |
 
 Writes to a context's registers (and commands other than HALT) are ignored while
 it is RUNNING or in the core, but GROW, which the core takes in any state (it waits
@@ -343,10 +351,35 @@ WAITING 7 (R2).
 |---|---|
 | 1 INVOKE | Call ENTRY: the host first writes the arguments to stack slots 0..n−1 of the region, SP = n, FP = NLOC = CSP = 0. Normal call sequence with return address "host": a bad ENTRY traps `BAD_CALL_TARGET` with TRAP_PC = `0xFFFFFFFF`. Returning from the outermost frame → DONE, results in slots 0..k−1. Increments GEN. With CTRL.step (or a stop at the current RETIRED) the context halts at the entry |
 | 2 RESUME | Only with the current GEN in [31:16]. From HALTED or PREEMPTED: continue (stepping over a breakpoint at PC). From HOSTCALL: the host has written the results at stack[SP..SP+HC_NRES−1]; the core pushes them (overflow-checked) and retires the HOSTCALL |
-| 3 HALT | Stop after the current instruction (→ HALTED); works without the debug capability |
-| 4 FILL | Zero FILL_LEN bytes of the context's linear memory from FILL_ADDR (must lie within MEM), one word per cycle in the background; acknowledged at once. The manager uses it at instantiation, for `memory.grow` and when a context is released |
-| 5 WAKE | Only with the current GEN in [31:16], from WAITING: the context runs on after its wait (a timeout: the manager first writes 2 over the result at stack[SP−1]; a notify the manager finishes: the result stays 0). Waits for fills like RESUME |
+| 3 HALT | Stop after the current instruction (→ HALTED); works without the debug capability. Since VERSION 11 at once for a RUNNING context that is not in the core and not loading (→ HALTED; one RUNNING since a RESUME from HOSTCALL goes back to HOSTCALL, its results still to push, with DBG HALT: a host call proper stops with DBG 0, so the manager does not answer it twice, and a RESUME pushes the results), so the manager can stop a context outside its domain's slots |
+| 4 FILL | Zero FILL_LEN bytes of the context's linear memory from FILL_ADDR (must lie within MEM), one word per cycle in the background; acknowledged at once. The manager uses it at instantiation, for `memory.grow` and when a context is released. Since VERSION 11 each context has a fill of its own: ignored while the context's own runs (FILL_LEFT ≠ 0); no context whose MEM_BASE is a filling region's is loaded meanwhile (they wait, nothing else does); with slots on a fill runs only in the run windows of the domain its context had at the FILL, so one domain's fill never holds another's (the engine takes a word of the lowest context's fill of the slot's domain) |
+| 5 WAKE | Only with the current GEN in [31:16], from WAITING: the context runs on after its wait (a timeout: the manager first writes 2 over the result at stack[SP−1]; a notify the manager finishes: the result stays 0) |
 | 6 PARK | VERSION 10. Only with the current GEN in [31:16], from WAITING, and only if a notify on the wait's address reaches the host from then on (the address in the filter, KW, or the context's SWAIT bit set): HALTED, with WAIT_PA and WAIT_INFO kept; RESUME continues after the wait, in this context or, restored, another. Decided against a notify in the same cycle (the notify waits it out), so STATE read after it says which came first: HALTED, parked; WAITING, the address is not covered; anything else, woken |
+
+**Domains and slots** (VERSION 11, D-089, D-092). Each context has a domain (DOM).
+With SLOTS off every RUNNING context may be loaded, as before. With it on, time is cut
+into slots of SLOT_LEN cycles on a grid of the core's own (SLOT_AT is the slot's
+start), and the schedule (SCHED0/1, SCHED_N slots in a round) names each slot's
+domain. In a slot only contexts of its domain are loaded, and only in its run
+window: the slot's first SLOT_LEN − SLOT_PAD cycles. At the pad the context in the
+core leaves at its next instruction (as a quantum's end); once none is loaded, both
+caches are emptied (the write buffer drained, every line invalidated), and the next
+slot starts when due, on its grid cycle whatever the switch took (SLOT_LATE counts
+the slots whose switch was not done by then; SW_MAX holds the longest). So the
+caches never hold lines of another domain, no context of another domain runs, and a
+slot's start depends on no one's work, as long as SLOT_PAD covers the switch. The
+switch is bounded: from the pad until both caches are idle no host access to DDR
+starts (one in the cache ends), so it is the context's last instruction, at most one
+host access and the walks. The longest instruction is a call, which zeroes its
+locals one a cycle before it can leave, at most the context's stack limit (the call
+checks the frame fits first); a branch's or return's value move is at most 15 or the
+function's results. So SLOT_PAD = the largest stack limit + 4,096 (the walks, 1,027
+cycles, the write buffer, a miss, one host access; at most 1,864 measured) keeps
+every slot on its grid; the daemon sets that (`wpu-mgrd --slot-pad` raises it). The
+host's accesses are otherwise not slotted (pools,
+registers; a linear-memory access through the port fills lines in whichever slot it
+comes): the manager keeps another domain's to DDR and its pools, and empties the
+cache after its own direct writes with MCACHE [1].
 
 **Fuel.** With CTRL.fuel the context traps FUEL when FUEL reaches 0; with CTRL.yield
 as well it stops PREEMPTED instead, and the manager may add fuel and RESUME.
@@ -449,9 +482,20 @@ switching, sharing the pools and the host port under load:
    context and no other region, never shrinking; a failed compare-exchange and an
    `rmw.or` of 0 ending the slice beside a spinner (QUANTUM 64: about 200 switches
    for 100 of them), a compare-exchange that writes not (about 50).
+   **VERSION 11** (`version11`, D-092): three contexts in two domains, slots of
+   6,000 cycles with a 1,500-cycle pad, watched every cycle: only the slot's domain
+   in the core and only in its run window, both caches walked and idle before the
+   next slot, every slot started on its grid cycle (SLOT_LATE 0), a fill moving only
+   in its domain's windows (one per context: a context of each domain filling at
+   once, a second FILL on the same context ignored), MCACHE [1] acting only in its
+   domain's window, HALT
+   taking a context of the other domain at once (from a resumed host call: back to
+   HOSTCALL, its results still pushed), the switch's time the same beside a domain
+   that touches the cache, spins or is halted. `slots_corpus`: the corpus in
+   lockstep with slots on, the lanes in three domains (`WPU_SLOTS_LIMIT` records).
    **Perf** (not in the default run's pass criteria): cycles per instruction of the
    demo programs, written to `build/sim/core/perf.json`.
-8. **Mutation check** (`make mutate`, `tools/mutate_core.py`): each of 61 safety
+8. **Mutation check** (`make mutate`, `tools/mutate_core.py`): each of 73 safety
    checks is removed in turn and must be caught by the check named for it: the
    random-image test (instruction checks, the fast-path overflow, and the fast-path
    guards: fetch-ahead and operand-read bounds, tos reload), the formal proof (the
@@ -470,7 +514,14 @@ switching, sharing the pools and the host port under load:
    caught by the threads test); VERSION 10 adds 9 (PARK only for covered waits, a
    waiter ignoring STATE and INVOKE, a grow's own region, only up, clamped, and the
    loaded copy's region, caught by the proof; the notify filter and D-081's rule,
-   caught by `version10`);
+   caught by `version10`); VERSION 11 adds 12 (only the slot's domain loads, only in
+   its run window, the next domain waits for the switch, the switch waits for both
+   caches, a fill only in its domain's windows and none of its region's contexts
+   loaded meanwhile, DOM written only while stopped, an immediate HALT only out of
+   the core and not as the core loads it, caught by the proof; the context leaving
+   at the pad, the switch emptying the caches and a resumed host call staying one,
+   caught by `version11`; the switch holding host accesses, caught by the proof), 73
+   in all;
    **hazards**, a directed test, runs the pairs random images rarely produce
    against the model.
 9. **Formal** (`make formal`, D-049). SymbiYosys with yosys-slang; RAMs replaced by
@@ -481,15 +532,21 @@ switching, sharing the pools and the host port under load:
    bank changes only by a host write to that context while it is neither RUNNING
    nor in the core; a context's state changes only by the host or while that
    context is in the core, except that a notify makes a WAITING context RUNNING
-   (P5); a WAITING context is never in the core, a wait's address lies in the
+   (P5), and an immediate HALT stops a RUNNING context out of the core; a WAITING
+   context is never in the core, a wait's address lies in the
    waiter's region, and a notify wakes only a WAITING context without a timeout on
    its own address, in its own region (P7, R2); a context leaves WAITING only by a
    notify, WAKE or PARK, and PARK only while the filter or its SWAIT bit covers its
    address (P7, VERSION 10); a context's memory size changes only by a write to it
    while it is stopped or by a grow of its own region, which only raises it, the
-   active copy included (P3, P8). A cover task shows stores,
-   preemption, two RUNNING contexts, a fill beside a guest and a wait that blocks
-   are reachable (the proof is not vacuous); `cover_r2` (two contexts) reaches a
+   active copy included (P3, P8); with slots on (VERSION 11) only a context of the
+   slot's domain is loaded and only in its run window, the core is empty and both
+   caches idle when a slot starts, a fill runs only in its domain's windows, no
+   context of a fill's region is loaded while it runs, no host DDR access starts in a
+   switch, and a context's domain
+   changes only by a host write while it is stopped (P6, P9). A cover task shows stores,
+   preemption, two RUNNING contexts, a fill beside a guest, a wait that blocks, an
+   immediate HALT and a slot switch are reachable (the proof is not vacuous); `cover_r2` (two contexts) reaches a
    notify that wakes a waiter, 24 cycles from reset. The covers use Bitwuzla, the
    proof Yices.
 

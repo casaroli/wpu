@@ -317,7 +317,7 @@ class DeviceThreads:
                              S_TRAPPED, S_WAITING, STATE_NAMES, Mismatch)
         p = self.threads[c]
         d = p.dev
-        st = d.state
+        st = d.stop_state
         if st == S_HOSTCALL:
             kind = d.reg("HC_KIND")
             if kind == HC_NOTIFY:

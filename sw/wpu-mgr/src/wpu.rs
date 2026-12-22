@@ -97,6 +97,9 @@ const MAX_WAIT_NS: i64 = 365 * 86_400 * 1_000_000_000;
 /// now: the daemon waits for other programs to end rather than fail it.
 pub const NO_BUFFER: &str = "no memory buffer now";
 
+/// DBG's low nibble after a HALT (`core.md` §3)
+const DBG_HALT: u32 = 4;
+
 /// Registers a parked program keeps (D-072), written back in this order after the
 /// region bases (a base clears its limit, so limits come after).
 const PARK_REGS: [u32; 30] = [
@@ -184,9 +187,17 @@ struct Kw {
     /// per KW register: the address in it, and its program
     regs: Vec<Option<(u32, u64)>>,
     /// the program whose addresses are in the registers (0: every program's, without
-    /// isolation)
+    /// isolation; KW_ALL: every program's, each up to `quota`, in the core's slots)
     shown: u64,
+    /// addresses one program may keep in the filter
+    quota: usize,
 }
+
+/// `Kw::shown` in the core's slots (VERSION 11): every live program's addresses are in
+/// the registers at once (a handover at each switch cannot be timed to the core's),
+/// each program up to a fixed share, so how many one keeps never changes how many
+/// another may.
+const KW_ALL: u64 = u64::MAX;
 
 /// What a program's host calls need from the scheduler with isolation (D-089): a
 /// call that blocked went on without the program's contexts, and it may end while
@@ -198,6 +209,13 @@ pub trait Turn: Send + Sync {
     /// emptied before its next turn (it does not have the core now); false if it
     /// has it (invalidate now).
     fn defer_flush(&self) -> bool;
+    /// The core's slots (VERSION 11): the program's domain (None in the other modes).
+    /// Its host calls then never use the host port for its memory (that would fill
+    /// the cache with its lines in another domain's slot), and end with an
+    /// invalidate that acts only in its own slot (`Mem::end`).
+    fn dom(&self) -> Option<u8> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -314,6 +332,9 @@ impl Wpu {
         for i in 0..nkw {
             t.write(REG | (g::KW + 4 * i), 0);
         }
+        // the core's slots off (VERSION 11): every context may run until the daemon
+        // sets them up again
+        t.write(REG | g::SLOTS, 0);
         // every SWAIT bit while stopping: the core parks a waiter only then (VERSION 10)
         t.write(REG | g::SWAIT, ((1u64 << nctx) - 1) as u32);
         for c in 0..nctx {
@@ -355,7 +376,8 @@ impl Wpu {
             .collect();
         Ok(Wpu { nctx, caps, t, sh: Mutex::new(Shared { pools, code: HashMap::new() }), irq: Default::default(),
                  port: Mutex::new(()), swait: Mutex::new(0),
-                 kw: Mutex::new(Kw { waits: Vec::new(), regs: vec![None; nkw as usize], shown: 0 }),
+                 kw: Mutex::new(Kw { waits: Vec::new(), regs: vec![None; nkw as usize], shown: 0,
+                                     quota: nkw as usize }),
                  pokes: Default::default(), wakers: Mutex::new(vec![0; nctx as usize]) })
     }
 
@@ -370,8 +392,17 @@ impl Wpu {
             e.1 += 1;
             return true;
         }
-        if k.waits.iter().filter(|e| e.2 == tag).count() >= k.regs.len() {
+        if k.waits.iter().filter(|e| e.2 == tag).count() >= k.quota {
             return false;
+        }
+        if k.shown == KW_ALL {
+            // every program's in the registers: in it now, or not at all (a quota
+            // smaller since programs joined; the entries above it are still taken)
+            let Some(i) = k.regs.iter().position(|r| r.is_none()) else { return false };
+            k.waits.push((pa, 1, tag));
+            k.regs[i] = Some((pa, tag));
+            self.t.write(REG | (g::KW + 4 * i as u32), pa | 1);
+            return true;
         }
         k.waits.push((pa, 1, tag));
         if k.shown == tag {
@@ -427,6 +458,66 @@ impl Wpu {
             k.regs[i] = Some((pa, tag));
             self.t.write(REG | (g::KW + 4 * i as u32), pa | 1);
         }
+    }
+
+    /// The core's slots (VERSION 11, D-089): each live program (`live` at most) keeps
+    /// up to NKW / `live` addresses in the notify filter, all in it at once.
+    pub fn kw_share(&self, live: usize) {
+        let mut k = self.kw.lock().unwrap();
+        k.quota = (k.regs.len() / live.max(1)).max(1);
+        k.shown = KW_ALL;
+    }
+
+    /// The core's slots (VERSION 11, D-089): slots of `len` cycles, the last `pad` of
+    /// each the switch; the schedule `doms` (one slot each, in order; empty: domain 0,
+    /// nobody's). Then on.
+    pub fn slots_on(&self, len: u32, pad: u32, doms: &[u8]) {
+        let t = &self.t;
+        t.write(REG | g::SLOT_LEN, len);
+        t.write(REG | g::SLOT_PAD, pad);
+        self.slots_sched(doms);
+        t.write(REG | g::SLOT_LATE, 0);
+        t.write(REG | g::SW_MAX, 0);
+        t.write(REG | g::SLOTS, 1);
+    }
+
+    /// The schedule from the next slot on: `doms` in order, a slot each (at most 16).
+    pub fn slots_sched(&self, doms: &[u8]) {
+        let t = &self.t;
+        let d: Vec<u8> = if doms.is_empty() { vec![0] } else { doms[..doms.len().min(16)].to_vec() };
+        let (mut lo, mut hi) = (0u32, 0u32);
+        for (i, &x) in d.iter().enumerate() {
+            if i < 8 {
+                lo |= (x as u32 & 15) << (4 * i);
+            } else {
+                hi |= (x as u32 & 15) << (4 * (i - 8));
+            }
+        }
+        t.write(REG | g::SCHED0, lo);
+        t.write(REG | g::SCHED1, hi);
+        t.write(REG | g::SCHED_N, d.len() as u32);
+    }
+
+    /// The core's slot now: its domain, whether that domain runs (its run window,
+    /// switch done), the CYCLES its grid started at, and CYCLES now.
+    pub fn slot_now(&self) -> (u8, bool, u64, u64) {
+        let t = &self.t;
+        let s = t.read(REG | g::SLOTS);
+        let at = loop {
+            let hi = t.read(REG | g::SLOT_AT_HI);
+            let lo = t.read(REG | g::SLOT_AT_LO);
+            if t.read(REG | g::SLOT_AT_HI) == hi {
+                break (hi as u64) << 32 | lo as u64;
+            }
+        };
+        let now = loop {
+            let hi = t.read(REG | g::CYC_HI);
+            let lo = t.read(REG | g::CYC_LO);
+            if t.read(REG | g::CYC_HI) == hi {
+                break (hi as u64) << 32 | lo as u64;
+            }
+        };
+        ((s >> 4 & 15) as u8, s & 3 == 3, at, now)
     }
 
     /// Empty both caches (isolation, D-089): the write buffer drains, every line of
@@ -519,11 +610,14 @@ pub struct Limits {
     pub stack_slots: u32,
     pub call_depth: u32,
     pub max_pages: u32,
+    /// the program's domain in the core's slots (VERSION 11; 0 without them): every
+    /// context it takes gets it before anything else (its fills run in its slots)
+    pub dom: u8,
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Limits { stack_slots: 2048, call_depth: 128, max_pages: 64 }
+        Limits { stack_slots: 4096, call_depth: 512, max_pages: 64, dom: 0 } // D-088
     }
 }
 
@@ -577,6 +671,9 @@ pub struct Program {
     mem_seen: u32,
     /// the import `wasi.thread-spawn`, if the program has it (served by the host)
     spawn_idx: Option<u32>,
+    /// its domain in the core's slots (VERSION 11; 0 without them), in each context
+    /// it takes
+    dom: u8,
 }
 
 /// What a new thread of a program takes from the one that spawns it (R2): the
@@ -710,7 +807,7 @@ impl Program {
                               prof: std::env::var_os("WPU_PROFILE").map(|_| Box::new([(0, 0); PROF_N])),
                               t_go: None, t_stop: None, t_res: None, cyc_go: 0,
                               group: None, slot: 0, shared_mem: thread.is_some(), mem_seen: 0,
-                              spawn_idx: None };
+                              spawn_idx: None, dom: lim.dom };
         if ctx >= wpu.nctx {
             return Err(format!("no context {ctx} (the WPU has {})", wpu.nctx));
         }
@@ -729,6 +826,7 @@ impl Program {
         };
         let write_code = p.allocate(code.clone(), mem_base)?;
         p.stop_and_ready();
+        p.set(r::DOM, p.dom as u32);
         for (i, &(_, _, breg)) in POOL_REGS.iter().enumerate() {
             p.set(breg, p.bases[i]); // also clears the region's limit
         }
@@ -903,10 +1001,13 @@ impl Program {
         self.stop_and_ready();
         // a buffer of its own goes back to the kernel, which zeroes pages before it
         // hands them out again; a region of the window is zeroed for the next program
-        // (a thread's memory is the main thread's, which goes last)
+        // (a thread's memory is the main thread's, which goes last), as far as the
+        // memory ever reached: it only grows, and above it the program never wrote
+        // (each page is zeroed before the program sees it, at load or memory.grow)
         if !self.own_mem && !self.shared_mem {
-            self.set(r::MEM, self.sizes[P_MEM]);
-            self.fill_zero(0, self.sizes[P_MEM]);
+            let used = self.group.as_ref().map_or(self.sizes[P_MEM], |g| g.mem()).min(self.sizes[P_MEM]);
+            self.set(r::MEM, used);
+            self.fill_zero(0, used);
         }
         let mut sh = self.wpu.sh.lock().unwrap();
         for (i, &(_, _, breg)) in POOL_REGS.iter().enumerate() {
@@ -1064,6 +1165,7 @@ impl Program {
         self.ctx = ctx;
         self.rbase = REG | CTX_REGS | ctx << 8;
         self.stop_and_ready();
+        self.set(r::DOM, self.dom as u32);
         if let Some(g) = &self.group {
             g.hold(self.slot, Some(ctx));
         }
@@ -1216,11 +1318,30 @@ impl Program {
         }
         a
     }
+    /// Zero `n` bytes of the memory from `addr`, and return when done. Since VERSION 11
+    /// each context has a fill of its own and nothing waits for it (only the contexts
+    /// of the region stay out of the core meanwhile, and the host port may come
+    /// between its words); a FILL while the context's own runs is ignored, and with
+    /// the core's slots it runs only in its domain's: so waited for before and after,
+    /// never on another program's.
     fn fill_zero(&self, addr: u32, n: u32) {
         if n > 0 {
+            self.fill_left_wait();
             self.set(r::FILL_ADDR, addr);
             self.set(r::FILL_LEN, n);
             self.set(r::CMD, CMD_FILL);
+            self.fill_left_wait();
+        }
+    }
+
+    /// Until the context's fill is done: at first spinning, then sleeping a little
+    /// between looks (with the core's slots it runs only in its domain's).
+    fn fill_left_wait(&self) {
+        let t0 = Instant::now();
+        while self.reg(r::FILL_LEFT) != 0 {
+            if t0.elapsed() > Duration::from_micros(200) {
+                std::thread::sleep(Duration::from_micros(100));
+            }
         }
     }
 
@@ -1363,6 +1484,10 @@ impl Program {
                 }
             }
             let st = self.reg(r::STATE);
+            // a HALT that found its host call answered but its results not yet pushed
+            // leaves it in HOSTCALL with DBG HALT (VERSION 11; a host call proper has
+            // DBG 0): halted, not a new call; RESUME pushes the results
+            let st = if st == S_HOSTCALL && self.reg(r::DBG) & 15 == DBG_HALT { S_HALTED } else { st };
             crate::mark::mark(crate::mark::M::Stop, self.ctx as u64, st as u64);
             if crate::mark::on() {
                 self.mark_ctr(crate::mark::M::StopCtr);
@@ -1724,10 +1849,9 @@ impl Program {
                 if delta > 0 {
                     self.set(r::MEM, new);
                     self.mem_seen = new;
+                    // (the zero fill ends before anyone sees the new pages: a host
+                    // call of another thread may write them next)
                     self.fill_zero(mem, new - mem);
-                    // the zero fill (through the cache) ends before anyone sees the
-                    // new pages: a host call of another thread may write them next
-                    while self.wpu.g(g::FILL_BUSY) != 0 {}
                     g.grow(self.ctx, new);
                 }
                 pages
@@ -1925,6 +2049,8 @@ pub struct Mem<'a> {
     /// isolation (D-089): parked while another program has the core, so the access
     /// leaves the WPU alone (DDR only, the caches emptied before its next turn)
     aside: bool,
+    /// the core's slots (VERSION 11): the program's domain
+    hw: Option<u8>,
 }
 
 /// How long to wait for the write buffer, in WPU cycles (2 ms at 100 MHz). Counted
@@ -1934,7 +2060,8 @@ const DRAIN_CYCLES: u32 = 200_000;
 impl<'a> Mem<'a> {
     fn begin(p: &'a mut Program) -> Mem<'a> {
         let size = p.reg(r::MEM);
-        Mem { p, size, direct: None, dirty: false, aside: false }
+        let hw = p.group.as_ref().and_then(|g| g.iso.get()).and_then(|t| t.1.dom());
+        Mem { p, size, direct: None, dirty: false, aside: false, hw }
     }
 
     /// Park the program while its host call blocks (D-072); the call goes on (memory
@@ -1987,6 +2114,31 @@ impl<'a> Mem<'a> {
             self.direct = Some(false);
             return false;
         }
+        // the core's slots: in another domain's run window none of the program's
+        // lines is in the caches and none of its writes in the buffer (the switch
+        // before that slot drained and emptied them), so DDR is current: in place at
+        // once. In a pad the switch may not be done (its own slot's: its last writes
+        // still buffered): wait for the next window (the pad is at most ~80 us). In
+        // its own window, after its writes drain (only its contexts run), or until
+        // the window ends
+        if let Some(d) = self.hw {
+            let t = &self.p.wpu.t;
+            loop {
+                let s = t.read(REG | g::SLOTS);
+                if s & 3 != 3 {
+                    continue; // a switch
+                }
+                if (s >> 4 & 15) as u8 != d {
+                    self.aside = true;
+                    break;
+                }
+                if t.read(REG | g::MCACHE) & 1 == 1 {
+                    break;
+                }
+            }
+            self.direct = Some(true);
+            return true;
+        }
         // isolation: another program's turn. None of this program's lines is in the
         // caches (they were emptied when that turn began) and none of its writes is
         // in the buffer, so DDR is current; neither the drain (as long as that
@@ -1997,9 +2149,8 @@ impl<'a> Mem<'a> {
             return true;
         }
         let t = &self.p.wpu.t;
-        // a zero fill (loading, memory.grow) still running would overwrite what we
-        // write; it goes through the cache, so wait for it first
-        while t.read(REG | g::FILL_BUSY) != 0 {}
+        // (no fill of the program's runs meanwhile: `fill_zero` returns when its fill
+        // is done, and a grow's pages are seen only after)
         let c0 = t.read(REG | g::CYC_LO);
         let mut d = false;
         loop {
@@ -2073,7 +2224,7 @@ impl<'a> Mem<'a> {
         if n == 0 {
             return Ok(());
         }
-        if self.aside {
+        if self.aside || self.hw.is_some() {
             self.dirty = true;
             return Ok(());
         }
@@ -2096,6 +2247,15 @@ impl<'a> Mem<'a> {
     /// Make direct writes visible to the core: complete them, then invalidate the
     /// cache (it blocks new requests until it has started, so RESUME is safe).
     fn end(self) {
+        if let (Some(d), true) = (self.hw, self.dirty) {
+            // the core's slots: the cache is emptied now only if this is the
+            // program's slot (the hardware decides, at the write); otherwise it holds
+            // none of its lines, and the switch to its next slot empties it anyway
+            let t = &self.p.wpu.t;
+            t.barrier();
+            t.write(REG | g::MCACHE, 1 | 2 | (d as u32) << 4);
+            return;
+        }
         if self.dirty && self.aside && self.p.group().iso.get().is_some_and(|t| t.1.defer_flush()) {
             return;
         }
@@ -2137,3 +2297,4 @@ mod pool_tests {
         assert_eq!(p.alloc(4), Some(0));
     }
 }
+

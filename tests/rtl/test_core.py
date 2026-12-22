@@ -1235,6 +1235,304 @@ async def version10(dut):
                   f"failed cmpxchg {s_fail}, rmw.or 0 {s_or}, cmpxchg that writes {s_ok}")
 
 
+V11 = """
+(module
+  (import "env" "h" (func $h (param i32) (result i32)))
+  (memory 1 1)
+  (func (export "spin") (param $n i32) (result i32)
+    (local $i i32)
+    (block $d (loop $l
+      (br_if $d (i32.ge_u (local.get $i) (local.get $n)))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br $l)))
+    (local.get $i))
+  ;; a load and a store a line apart, over the whole page: misses after each switch
+  (func (export "touch") (param $n i32) (result i32)
+    (local $i i32) (local $a i32)
+    (block $d (loop $l
+      (br_if $d (i32.ge_u (local.get $i) (local.get $n)))
+      (local.set $a (i32.and (i32.mul (local.get $i) (i32.const 64)) (i32.const 0xFFC0)))
+      (i32.store (local.get $a) (i32.add (i32.load (local.get $a)) (i32.const 1)))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br $l)))
+    (local.get $i))
+  (func (export "call") (param $x i32) (result i32)
+    (i32.add (call $h (local.get $x)) (i32.const 1)))
+)
+"""
+
+
+async def _slot_monitor(dut, stop: list, out: dict):
+    """Every cycle while slots run: a context in the core while a domain runs is of
+    that domain, and the fill moves only shortly after a cycle its domain could run.
+    Per slot: its domain, the grid offset it started at (sl_t), the cycles to its first
+    load, to the pad, to the core empty, and the switch (pad to caches idle)."""
+    from cocotb.triggers import ReadOnly
+    c = dut.u_core
+    nctx = PARAMS["NCTX"]
+    dom = [c.dom_b[i] for i in range(nctx)]
+    fx_len = [c.fx_len[i] for i in range(nctx)]          # each context's fill
+    fx_dom = [c.fx_dom[i] for i in range(nctx)]
+    mc_cs, ic_cs = c.u_mem.cs, c.u_code.cs           # C_INIT 0: an invalidate's walk
+    slots, viol = [], []
+    n, prev_run, prev_flushed, prev_mcs = 0, 0, 0, 1
+    last_fill_ok, prev_f = [-1 << 30] * nctx, [0] * nctx
+    rec = None
+    while not stop[0]:
+        await RisingEdge(dut.clk)
+        await ReadOnly()
+        n += 1
+        if not int(c.sl_on.value):
+            prev_run = 0
+            continue
+        run, t, runw = int(c.sl_run.value), int(c.sl_t.value), int(c.sl_runw.value)
+        go = run and t < runw
+        loaded, cur, sdom = int(c.loaded.value), int(c.cur.value), int(c.sl_dom.value)
+        flushed = int(c.sl_flushed.value)
+        mcs = int(mc_cs.value)
+        if go and mcs == 0 and prev_mcs != 0:
+            out["walks"] = out.get("walks", 0) + 1
+        prev_mcs = mcs
+        if loaded and go and int(dom[cur].value) != sdom:
+            viol.append(f"cycle {n}: context {cur} of domain {int(dom[cur].value)} in "
+                        f"domain {sdom}'s slot")
+        for i in range(nctx):
+            f_len, f_dom = int(fx_len[i].value), int(fx_dom[i].value)
+            if go and f_len and f_dom == sdom:
+                last_fill_ok[i] = n
+            if f_len < prev_f[i] and n - last_fill_ok[i] > 16:
+                viol.append(f"cycle {n}: context {i}'s fill (domain {f_dom}) moved in domain "
+                            f"{sdom}'s slot")
+            prev_f[i] = f_len
+        if run and not prev_run:
+            rec = dict(dom=sdom, start=n, t=t, load=None, pad=None, empty=None, switch=None,
+                       mc=False, ic=False, phase=out.get("phase"))
+            slots.append(rec)
+        if rec is not None:
+            k = n - rec["start"]
+            if loaded and rec["load"] is None and rec["pad"] is None:
+                rec["load"] = k
+            if not go and rec["pad"] is None and run == 0:
+                rec["pad"] = k
+            if rec["pad"] is not None and rec["empty"] is None and not loaded:
+                rec["empty"] = k - rec["pad"]
+            if rec["pad"] is not None and rec["switch"] is None:
+                rec["mc"] |= int(mc_cs.value) == 0
+                rec["ic"] |= int(ic_cs.value) == 0
+            if flushed and not prev_flushed and rec["pad"] is not None:
+                rec["switch"] = k - rec["pad"]
+        prev_run, prev_flushed = run, flushed
+    out["slots"], out["viol"], out["cycles"] = slots, viol, n
+
+
+@cocotb.test()
+async def version11(dut):
+    """VERSION 11 (D-089): slots and domains in the core. Only the slot's domain runs;
+    each slot starts on its grid cycle and its domain's first context is loaded the
+    same number of cycles after, whatever the other domain did before (computed, missed
+    and stored over its memory, idled or was halted): the switch (the context leaves,
+    both caches emptied, DDR current) fits in the pad. A fill runs only in its domain's
+    slots and holds up nothing else; HALT stops a context out of the core at once (back
+    to HOSTCALL if its host call has not completed); a FILL while one runs is ignored."""
+    import wasmtime
+    from tests.common.simcore import run_jobs
+    from wpu.convert import convert
+    from wpu.device import (CMD_FILL, CMD_HALT, CMD_RESUME, M32, PAGE, S_HALTED,
+                            S_HOSTCALL, S_RUNNING, Program, Wpu)
+    t, _ = await _setup(dut)
+    img = convert(wasmtime.wat2wasm(V11))
+    L, P = 6000, 1500                        # cycles a slot, of them the pad
+    stop, mon = [False], {}
+    task = cocotb.start_soon(_slot_monitor(dut, stop, mon))
+
+    def body():
+        wpu = Wpu(t)
+        assert wpu.g("VERSION") == 11
+        h = {"env.h": lambda a: [a[0] * 2 & M32]}
+        A = Program(wpu, img, ctx=0, imports=h)
+        B = Program(wpu, img, ctx=1, imports=h)
+        C = Program(wpu, img, ctx=2, imports=h)
+        A.dev.set("DOM", 1)
+        B.dev.set("DOM", 2)
+        C.dev.set("DOM", 2)
+        assert (A.dev.reg("DOM"), B.dev.reg("DOM"), C.dev.reg("DOM")) == (1, 2, 2)
+        wpu.gset("SLOT_LEN", L)
+        wpu.gset("SLOT_PAD", P)
+        wpu.gset("SCHED_N", 2)
+        wpu.gset("SCHED0", 1 | 2 << 4)
+        assert (wpu.g("SLOT_LEN"), wpu.g("SLOT_PAD"), wpu.g("SCHED_N"), wpu.g("SCHED0")) == \
+            (L, P, 2, 0x21)
+
+        def slot():
+            s = wpu.g("SLOTS")
+            return s >> 4 & 15, s >> 1 & 1
+
+        def at():
+            return wpu.g("SLOT_AT_LO")
+
+        def slots(k):                        # wait for k more slots to start
+            a = at()
+            for _ in range(k):
+                for _ in range(100000):
+                    if at() != a:
+                        a = at()
+                        break
+                else:
+                    raise AssertionError("no slot started")
+
+        def in_slot(d, margin=1500):         # well inside a run window of domain d
+            for _ in range(200000):
+                dd, go = slot()
+                if dd == d and go and (at() + L - P - wpu.cycles) & M32 > margin:
+                    return
+            raise AssertionError(f"domain {d}'s slot never came")
+
+        wpu.gset("SLOTS", 1)
+        A.start("spin", 1 << 30)
+        B.start("touch", 1 << 30)
+        mon["phase"] = "beside touch"
+        slots(8)
+        # ---- HALT out of the core: at once, in the other domain's slot
+        in_slot(1)
+        B.dev.set("CMD", CMD_HALT)
+        assert B.dev.state == S_HALTED and B.dev.reg("DBG") & 15 == 4
+        mon["phase"] = "beside nothing"
+        slots(6)
+        # ---- fills: one per context, each only in its domain's slots (the monitor
+        # checks every cycle); a second FILL while the context's own runs is ignored;
+        # nothing waits for a fill
+        in_slot(1)
+        assert B.memory_read(0, 4) != b"\0\0\0\0"       # touch wrote there
+        C.memory_write(0, b"\x01\x02\x03\x04")
+        A.memory_write(PAGE - 8, b"\x05\x06\x07\x08\x09\x0a\x0b\x0c")
+        B.dev.set("FILL_ADDR", 0)
+        B.dev.set("FILL_LEN", PAGE)
+        B.dev.set("CMD", CMD_FILL)                       # domain 2: not in this slot
+        B.dev.set("FILL_LEN", 8)
+        B.dev.set("CMD", CMD_FILL)                       # its own runs: ignored
+        mon["phase"] = ""                                # (A halted: not counted)
+        A.dev.set("CMD", CMD_HALT)                       # (a FILL needs it stopped:
+        for _ in range(100):                             # in the core, after its
+            if A.dev.state == S_HALTED:                  # instruction)
+                break
+        assert A.dev.state == S_HALTED
+        A.dev.set("FILL_ADDR", PAGE - 4)
+        A.dev.set("FILL_LEN", 4)
+        A.dev.set("CMD", CMD_FILL)                       # domain 1: now, beside B's
+        A.dev.rd(A.dev.STACK)                            # a pool read does not wait
+        assert B.dev.reg("FILL_LEFT") == PAGE
+        wpu.fill_wait()                                  # B's in domain 2's slot
+        A.dev.command(CMD_RESUME)
+        slots(1)
+        mon["phase"] = "beside nothing"
+        assert B.memory_read(0, 16) == bytes(16)
+        assert C.memory_read(0, 4) == b"\x01\x02\x03\x04"
+        assert A.memory_read(PAGE - 8, 8) == b"\x05\x06\x07\x08" + bytes(4)
+        # ---- MCACHE with bit 1: invalidates only in the given domain's run window
+        # (the switch empties the caches anyway); the monitor counts the walks
+        in_slot(1)
+        w0 = mon.get("walks", 0)
+        wpu.gset("MCACHE", 1 | 2 | 2 << 4)               # domain 2: not now
+        A.dev.rd(A.dev.STACK)
+        assert mon.get("walks", 0) == w0
+        wpu.gset("MCACHE", 1 | 2 | 1 << 4)               # domain 1: now
+        A.dev.rd(A.dev.STACK)
+        assert mon.get("walks", 0) == w0 + 1
+        # ---- a host call resumed in the other domain's slot, then halted: HOSTCALL
+        in_slot(1)
+        B.dev.command(CMD_RESUME)                        # touch goes on
+        B.dev.set("CMD", CMD_HALT)                       # (not loaded: domain 1's slot)
+        assert B.dev.state == S_HALTED
+        B.start("call", 5)
+        assert t.wait_stop(B.dev.index, 1.0) and B.dev.state == S_HOSTCALL
+        assert B.dev.reg("DBG") == 0                     # a host call proper (it was 4)
+        in_slot(1)
+        B.dev._hostcall()
+        B.dev.command(CMD_RESUME)
+        assert B.dev.state == S_RUNNING
+        B.dev.set("CMD", CMD_HALT)
+        assert B.dev.state == S_HOSTCALL                 # answered: DBG HALT tells the
+        assert B.dev.reg("DBG") & 15 == 4                # manager not to answer it again
+        B.dev.command(CMD_RESUME)                        # its results are still there
+        assert B.wait().values == (11,)
+        mon["phase"] = "beside spin"
+        C.start("spin", 1 << 30)
+        slots(6)
+        late, sw_max = wpu.g("SLOT_LATE"), wpu.g("SW_MAX")
+        # ---- slots off: both domains share the core again
+        wpu.gset("SLOTS", 0)
+        for p in (A, C):
+            p.dev.set("CMD", CMD_HALT)
+            assert t.wait_stop(p.dev.index, 1.0) and p.dev.state == S_HALTED
+        assert B.invoke("spin", 100) == [100]
+        for p in (A, B, C):
+            p.close()
+        _fence_clear(wpu)
+        return late, sw_max
+    late, sw_max = (await run_jobs([body]))[0]
+    stop[0] = True
+    await task
+    slots, viol = mon["slots"], mon["viol"]
+    assert not viol, viol[:5]
+    assert late == 0, f"{late} slots started late"
+    assert 0 < sw_max < P, sw_max
+    done = [s for s in slots[1:] if s["switch"] is not None]
+    assert len(done) >= 15, len(slots)
+    # every switch emptied both caches
+    assert all(s["mc"] and s["ic"] for s in done), [s for s in done if not (s["mc"] and s["ic"])][:3]
+    # every slot but the first starts on its grid's first cycle (sl_t 1 once it runs)
+    assert {s["t"] for s in slots[1:]} == {1}, {s["t"] for s in slots[1:]}
+    # domain 1's first context loads at the same cycle of its slot whatever domain 2
+    # did in the slot before (slots that started after both programs had)
+    loads = {s["load"] for s in slots if s["dom"] == 1 and s["phase"]}
+    assert len(loads) == 1, loads
+    by = {}
+    for s in done:
+        by.setdefault((s["phase"], s["dom"]), []).append(s["switch"])
+    dut._log.info(f"version11: {len(slots)} slots of {L} cycles (pad {P}); domain 1 loads "
+                  f"{loads.pop()} cycles into its slot every time; switches (cycles, pad "
+                  f"start to caches idle) by phase and domain: "
+                  + "; ".join(f"{k[0] or 'fills'} d{k[1]} {min(v)}..{max(v)}" for k, v in sorted(by.items()))
+                  + f"; SW_MAX {sw_max}; {mon['cycles']} cycles watched")
+
+
+@cocotb.test()
+async def slots_corpus(dut):
+    """Corpus records replayed in lockstep with slots on: the eight lanes in three
+    domains, slots of 40,000 cycles. A context leaves at every pad, its fills wait for
+    its domain's slots, and every outcome still equals the model's. The pad is the
+    switch's bound (core.md §3): the records' stack limit (a call zeroes up to that
+    many locals before it can leave), plus 4,096 for the walks, the write buffer, a
+    miss and one host access; then no slot starts late."""
+    from tests.common.simcore import run_jobs
+    from wpu.device import replay
+    t, demux = await _setup(dut)
+    wpu = await _wpu(t, carve=True)
+    recs = _recs()[:int(os.environ.get("WPU_SLOTS_LIMIT", "160"))]
+    pad = max(r.stack_slots for r in recs) + 4096
+
+    def on():
+        for d in wpu.contexts:
+            d.set("DOM", d.index % 3)
+        wpu.gset("SLOT_LEN", 40000)
+        wpu.gset("SLOT_PAD", pad)
+        wpu.gset("SCHED_N", 3)
+        wpu.gset("SCHED0", 0 | 1 << 4 | 2 << 8)
+        wpu.gset("SLOTS", 1)
+    await run_jobs([on])
+    stats = await _lanes(dut, demux, wpu, recs,
+                         lambda dev, rec, st, tr: replay(dev, rec, st, check_memory=False,
+                                                         trace=tr))
+    late, sw = (await run_jobs([lambda: (wpu.g("SLOT_LATE"), wpu.g("SW_MAX"))]))[0]
+    dut._log.info(f"slots_corpus: {stats.jobs} contexts, {stats.calls} calls, "
+                  f"{stats.retired} instructions in lockstep; skipped {stats.skipped}; "
+                  f"{late} late slots; the longest switch {sw} cycles (pad {pad}), with the "
+                  f"eight lanes' host accesses held in it")
+    await run_jobs([lambda: wpu.gset("SLOTS", 0), lambda: _fence_clear(wpu)])
+    assert late == 0
+    assert stats.jobs > 0.95 * len(recs), stats.skipped
+
+
 @cocotb.test()
 async def perf(dut):
     """Cycles per instruction of the demo programs on one context (the board's

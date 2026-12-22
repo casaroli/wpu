@@ -103,6 +103,9 @@ pub trait Transport: Send + Sync {
     /// A program with threads (R2) starts (true) or ends: the simulation keeps its
     /// stop waits short while any runs (`Sim::wait_stop`).
     fn threaded(&self, _on: bool) {}
+    /// The core's slots are on (VERSION 11): a context may stay RUNNING a whole slot
+    /// without running, so the simulation keeps its stop waits shorter still.
+    fn slotted(&self) {}
     /// Wait until context `ctx` is not live (`live`); false on timeout.
     fn wait_stop(&self, ctx: u32, timeout: Duration) -> bool {
         let end = Instant::now() + timeout;
@@ -495,13 +498,14 @@ pub struct Sim {
     window: (u64, u64),
     /// programs with threads running (`threaded`)
     threads: std::sync::atomic::AtomicU32,
+    slotted: std::sync::atomic::AtomicBool,
 }
 
 impl Sim {
     pub fn connect(addr: &str) -> Result<Sim, String> {
         let s = TcpStream::connect(addr).map_err(|e| format!("connect {addr}: {e}"))?;
         s.set_nodelay(true).ok();
-        let mut sim = Sim { s: Mutex::new(s), window: (0, 0), threads: Default::default() };
+        let mut sim = Sim { s: Mutex::new(s), window: (0, 0), threads: Default::default(), slotted: Default::default() };
         let mut b = [0u8; 16];
         sim.req(b"I", &[], &mut b);
         sim.window = (u64::from_le_bytes(b[..8].try_into().unwrap()),
@@ -525,7 +529,11 @@ fn le32(v: u32) -> [u8; 4] {
 
 /// The longest stop wait one request asks the simulation for while a program with
 /// threads runs, in simulated ms.
-const SIM_WAIT_MS: u32 = 1;
+const SIM_WAIT_US: u32 = 1000;
+/// With the core's slots: a quarter of a simulated slot (40,000 cycles), so the threads
+/// waiting for contexts of other domains do not hold the simulation's one request a
+/// slot each.
+const SIM_SLOT_WAIT_US: u32 = 100;
 
 impl Transport for Sim {
     fn read(&self, addr: u32) -> u32 {
@@ -590,19 +598,25 @@ impl Transport for Sim {
             self.threads.fetch_sub(1, AcqRel);
         }
     }
+    fn slotted(&self) {
+        self.slotted.store(true, std::sync::atomic::Ordering::Release);
+    }
     fn wait_stop(&self, ctx: u32, timeout: Duration) -> bool {
         // the timeout is simulated time, and the simulation serves one request at a
         // time: while a program with threads runs, at most 1 ms (100,000 cycles), so
         // its other threads get their turn (one waiting in the core needs another's
-        // notify); otherwise the whole wait (each request costs real time)
-        let ms = timeout.as_millis();
-        let ms = if self.threads.load(std::sync::atomic::Ordering::Acquire) > 0 {
-            ms.clamp(1, SIM_WAIT_MS as u128)
+        // notify); with slots, at most 100 us; otherwise the whole wait (each request
+        // costs real time). In microseconds.
+        let us = timeout.as_micros();
+        let us = if self.slotted.load(std::sync::atomic::Ordering::Acquire) {
+            us.clamp(1, SIM_SLOT_WAIT_US as u128)
+        } else if self.threads.load(std::sync::atomic::Ordering::Acquire) > 0 {
+            us.clamp(1, SIM_WAIT_US as u128)
         } else {
-            ms.min(u32::MAX as u128)
+            us.min(u32::MAX as u128)
         };
         let mut a = le32(ctx).to_vec();
-        a.extend_from_slice(&le32(ms as u32));
+        a.extend_from_slice(&le32(us as u32));
         let mut b = [0u8; 1];
         self.req(b"S", &a, &mut b);
         b[0] != 0

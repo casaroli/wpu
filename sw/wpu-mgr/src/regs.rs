@@ -45,6 +45,16 @@ pub mod g {
     pub const SWAIT: u32 = 0x078;
     pub const NKW: u32 = 0x07c;
     pub const KW: u32 = 0x080;
+    pub const SLOTS: u32 = 0x0c0;
+    pub const SLOT_LEN: u32 = 0x0c4;
+    pub const SLOT_PAD: u32 = 0x0c8;
+    pub const SCHED_N: u32 = 0x0cc;
+    pub const SCHED0: u32 = 0x0d0;
+    pub const SCHED1: u32 = 0x0d4;
+    pub const SLOT_AT_LO: u32 = 0x0d8;
+    pub const SLOT_AT_HI: u32 = 0x0dc;
+    pub const SLOT_LATE: u32 = 0x0e0;
+    pub const SW_MAX: u32 = 0x0e4;
 }
 
 pub const CTX_REGS: u32 = 0x1000;
@@ -99,6 +109,8 @@ pub mod r {
     pub const WAIT_INFO: u32 = 0xb4;
     pub const HC: u32 = 0xb8;
     pub const GROW: u32 = 0xbc;
+    pub const DOM: u32 = 0xe4;
+    pub const FILL_LEFT: u32 = 0xe8;
 }
 
 pub const CMD_INVOKE: u32 = 1;
@@ -123,7 +135,7 @@ pub const CTRL_FUEL: u32 = 2;
 pub const CTRL_STOP: u32 = 4;
 pub const CTRL_YIELD: u32 = 8;
 pub const CORE_ID: u32 = 0x57505531;
-pub const VERSION: u32 = 10;
+pub const VERSION: u32 = 11;
 
 /// trap codes (sw/wpu/isa.py Trap)
 pub mod trap {

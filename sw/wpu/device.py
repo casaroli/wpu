@@ -24,6 +24,7 @@ Also here:
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import hashlib
 import threading
@@ -47,7 +48,13 @@ G = dict(ID=0x000, VERSION=0x004, NCTX=0x008, BUILD=0x00C, CODE_MAX=0x010, STACK
          FENCE=0x040, SWITCHES=0x044, FILL_BUSY=0x048, NDBG=0x04C, DDR_BASE=0x050,
          DDR_SIZE=0x054, MCACHE=0x058, MEM_WIN=0x05C,
          ICACHE=0x060, IC_FILLS=0x064, IRQ_EN=0x068, IRQ_PEND=0x06C, CODE_OFF=0x070,
-         PORT_BASE=0x074, SWAIT=0x078, NKW=0x07C, KW=0x080)
+         PORT_BASE=0x074, SWAIT=0x078, NKW=0x07C, KW=0x080,
+         SLOTS=0x0C0, SLOT_LEN=0x0C4, SLOT_PAD=0x0C8, SCHED_N=0x0CC, SCHED0=0x0D0,
+         SCHED1=0x0D4, SLOT_AT_LO=0x0D8, SLOT_AT_HI=0x0DC, SLOT_LATE=0x0E0, SW_MAX=0x0E4)
+# SLOTS... (VERSION 11, D-089): SLOTS [0] on, read [1] a domain runs, [7:4] the slot's
+# domain, [11:8] its index; SLOT_LEN and SLOT_PAD in cycles; SCHED_N slots a round and
+# SCHED0/1 their domains, 4 bits each; SLOT_AT the cycle the slot's grid started;
+# SLOT_LATE slots the pad did not hold; SW_MAX the longest switch (cycles)
 BP, WP = 0x100, 0x180           # + 16*i: breakpoint / watchpoint registers
 # KW + 4*i: the notify filter's kept-wait address i < NKW (VERSION 10): bit 0 valid, the
 # rest a physical address in the window (as WAIT_PA)
@@ -61,7 +68,7 @@ R = dict(CTX=0x00, STATE=0x08, TRAP=0x0C, TRAP_PC=0x10, CMD=0x14, CTRL=0x18, ENT
          FILL_ADDR=0x98, FILL_LEN=0x9C, SIG_LO=0xA0, SIG_HI=0xA4, STOP_LO=0xA8,
          STOP_HI=0xAC, CODE_BASE=0xC0, STACK_BASE=0xC4, CSTACK_BASE=0xC8,
          GLOBALS_BASE=0xCC, TABLE_BASE=0xD0, MEM_BASE=0xD4, DEBUG=0xD8, DBG=0xDC, GEN=0xE0,
-         WAIT_PA=0xB0, WAIT_INFO=0xB4, HC=0xB8, GROW=0xBC)
+         WAIT_PA=0xB0, WAIT_INFO=0xB4, HC=0xB8, GROW=0xBC, DOM=0xE4, FILL_LEFT=0xE8)
 CMD_INVOKE, CMD_RESUME, CMD_HALT, CMD_FILL, CMD_WAKE, CMD_PARK = 1, 2, 3, 4, 5, 6
 S_READY, S_RUNNING, S_DONE, S_TRAPPED, S_HOSTCALL, S_HALTED, S_PREEMPTED, S_WAITING = range(8)
 STATE_NAMES = ("READY", "RUNNING", "DONE", "TRAPPED", "HOSTCALL", "HALTED", "PREEMPTED",
@@ -71,7 +78,7 @@ CTRL_STEP, CTRL_FUEL, CTRL_STOP, CTRL_YIELD = 1, 2, 4, 8
 DBG_NAMES = {1: "BRK", 2: "STEP", 3: "STOP", 4: "HALT", 5: "BREAKPOINT", 6: "WATCHPOINT",
              7: "ENTRY"}
 CORE_ID = 0x57505531
-VERSION = 10
+VERSION = 11
 IC_SPREAD = 64 << 10      # carve(): spread code bases over an instruction cache this size
 
 CAPS = ("CODE_MAX", "STACK_MAX", "CSTACK_MAX", "GLOBALS_MAX", "TABLE_MAX", "MEM_MAX")
@@ -268,6 +275,9 @@ class Wpu:
     def __init__(self, t: Transport, clock_hz: float = 100e6):
         self.t = t
         self.clock_hz = clock_hz
+        # the core's slots off (VERSION 11): a native daemon that died may have left
+        # them on, and then only its schedule's domains would run
+        self.gset("SLOTS", 0)
         # linear memory: point the DDR window at this manager's buffer. Another manager
         # (the native one, an earlier process) may have left it on a buffer that went
         # back to the kernel; then drop the cache's lines of the old buffer too.
@@ -291,10 +301,23 @@ class Wpu:
         self.contexts = [Device(self, c) for c in range(self.nctx)]
         self._swait = threading.Lock()
 
+    @contextlib.contextmanager
+    def held(self, lock: threading.Lock):
+        """`lock`, held across port accesses by several manager threads. Taken by
+        trying, with a port read between tries, never by blocking: under cocotb a
+        thread blocked outside the port stalls the simulation, and with it the
+        holder's own port accesses (a deadlock)."""
+        while not lock.acquire(blocking=False):
+            self.g("FILL_BUSY")
+        try:
+            yield
+        finally:
+            lock.release()
+
     def park(self, dev: "Device") -> None:
         """PARK a waiting context whose program ends. The core parks only a wait whose
         notifies reach the host (VERSION 10), so its SWAIT bit is set meanwhile."""
-        with self._swait:
+        with self.held(self._swait):
             sw = self.g("SWAIT")
             self.gset("SWAIT", sw | 1 << dev.index)
             dev.command(CMD_PARK)
@@ -305,6 +328,11 @@ class Wpu:
 
     def gset(self, name: str, v: int) -> None:
         self.t.write(REG | G[name], v & M32)
+
+    def fill_wait(self) -> None:
+        """Until the fill engine is idle (FILL_BUSY 0)."""
+        while self.g("FILL_BUSY") != 0:
+            pass
 
     def info(self) -> dict:
         d = {k: self.g(k) for k in ("ID", "VERSION", "BUILD", "NCTX")}
@@ -462,9 +490,11 @@ class Device:
         self.rbase = REG | CTX_REGS | index << 8
         self.allocated = False
         self.code_key: bytes | None = None
-        # [contexts using this context's linear memory]: one list object for a program
-        # and its threads, which share the region (R2, D-077)
-        self.mem_users: list[int] = [0]
+        # [contexts using this context's linear memory, the most MEM was ever set to]:
+        # one list object for a program and its threads, which share the region (R2,
+        # D-077); a release zeroes up to that size (memory only grows, and above it
+        # the program never wrote)
+        self.mem_users: list[int] = [0, 0]
         self.bases: dict[str, int] = {}
         self.caps = {k: 0 for k in CAPS}
         self.CODE, self.STACK, self.CSTACK = CODE, STACK, CSTACK
@@ -511,7 +541,7 @@ class Device:
             if shared is None:
                 shared = self.wpu.shared_code[code_key] = [got["CODE_MAX"], 0, False]
             shared[1] += 1
-        self.mem_users = mem_of.mem_users if mem_of is not None else [0]
+        self.mem_users = mem_of.mem_users if mem_of is not None else [0, 0]
         self.mem_users[0] += 1
         self.code_key = code_key
         self.bases, self.caps, self.allocated = got, {k: sizes.get(k, 0) for k in CAPS}, True
@@ -544,10 +574,11 @@ class Device:
         self.make_ready()
         self.mem_users[0] -= 1
         last = self.mem_users[0] == 0
-        self.mem_users = [0]
+        used = min(self.mem_users[1], self.caps["MEM_MAX"])
+        self.mem_users = [0, 0]
         if last:
-            self.set("MEM", self.caps["MEM_MAX"])
-            self.fill_zero(0, self.caps["MEM_MAX"])
+            self.set("MEM", used)
+            self.fill_zero(0, used)
         for k, (_, _, breg, _) in POOLS.items():
             self.set(breg, self.bases[k])       # limits back to 0
             if k == "MEM_MAX" and not last:
@@ -576,6 +607,8 @@ class Device:
         return self.t.read(self.rbase | R[name])
 
     def set(self, name: str, v: int) -> None:
+        if name == "MEM":
+            self.mem_users[1] = max(self.mem_users[1], v & M32)
         self.t.write(self.rbase | R[name], v & M32)
 
     def reg64(self, name: str) -> int:
@@ -603,11 +636,21 @@ class Device:
         self.t.write_block(base, words)
 
     def fill_zero(self, addr: int, n: int) -> None:
-        """Zero n bytes of this context's memory from addr (within MEM)."""
+        """Zero n bytes of this context's memory from addr (within MEM), and return
+        when done. Since VERSION 11 each context has a fill of its own, and nothing
+        waits for it: the core only keeps contexts of the region out of the core
+        meanwhile, a host access to memory may come between its words, and a FILL
+        while the context's own runs is ignored; so the manager waits for its
+        FILL_LEFT before and after (with slots on, a fill runs only in its domain's
+        slots)."""
         if n > 0:
+            while self.reg("FILL_LEFT") != 0:
+                pass
             self.set("FILL_ADDR", addr)
             self.set("FILL_LEN", n)
             self.set("CMD", CMD_FILL)
+            while self.reg("FILL_LEFT") != 0:
+                pass
 
     def info(self) -> dict:
         d = self.wpu.info()
@@ -618,6 +661,16 @@ class Device:
     @property
     def state(self) -> int:
         return self.reg("STATE")
+
+    @property
+    def stop_state(self) -> int:
+        """STATE, as a manager acts on it: a HALT that found its host call answered but
+        its results not yet pushed leaves it in HOSTCALL with DBG HALT (VERSION 11; a
+        host call proper has DBG 0): that is HALTED (RESUME pushes the results)."""
+        st = self.state
+        if st == S_HOSTCALL and self.reg("DBG") & 15 == 4:
+            return S_HALTED
+        return st
 
     @property
     def retired(self) -> int:
@@ -739,7 +792,7 @@ class Device:
                            else f"still running after {budget} cycles")
                     raise Mismatch(f"context {self.index} {why} (pc {self.reg('PC'):#x}, "
                                    f"retired {self.retired})")
-            st = self.state
+            st = self.stop_state
             if st == S_HOSTCALL:
                 if self._hostcall():
                     self.command(CMD_RESUME)
@@ -1208,7 +1261,7 @@ class Program:
         while True:
             if not d.t.wait_stop(d.index, timeout):
                 raise Mismatch(f"context {d.index} still running")
-            st = d.state
+            st = d.stop_state
             if st != S_HOSTCALL:
                 return st
             d._hostcall()

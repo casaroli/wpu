@@ -20,9 +20,10 @@
 //     by the host (writes, commands) or while that context itself is in the core; the
 //     one exception is a notify waking a WAITING context (P7), which only makes it
 //     RUNNING. Its wait registers change only while it is in the core.
-//  P6 the fill engine never writes a context while that context is RUNNING or in the
-//     core (it would overwrite what the guest stores), and writes only inside the
-//     linear-memory region of the context it was started for.
+//  P6 the fill engine writes only inside the linear-memory region of the context it
+//     was started for, and the core never loads a context whose linear memory starts
+//     there while the fill runs (VERSION 11: nothing else waits for a fill; before, no
+//     context started until every fill had ended).
 //  P7 wait and notify (R2, D-076, D-078): a WAITING context is never in the core; a
 //     wait's address lies in the waiter's linear-memory region; a notify wakes only a
 //     WAITING context without a timeout whose address is the notify's, which lies in
@@ -34,6 +35,14 @@
 //     by a host write to that context while it is neither RUNNING nor in the core, or
 //     by a grow of its own region (a GROW whose context's memory starts where its
 //     does), which only raises it, to the size the grow gives.
+//  P9 slots (VERSION 11, D-089): with SLOTS on, the core loads a context only of the
+//     slot's domain and only in the slot's run window, and a context in the core while
+//     a domain runs is of that domain; the slot's domain changes only after a switch,
+//     during which nothing is in the core and both caches are emptied; the fill starts
+//     a word only in its domain's run window; a context's domain changes only by a
+//     host write while it is neither RUNNING nor in the core. A context in the core is
+//     RUNNING but in the cycle it leaves (the host's HALT of one out of the core never
+//     reaches one in it).
 
     logic f_past = 1'b0;
     always_ff @(posedge clk) f_past <= 1'b1;
@@ -149,6 +158,18 @@
                                          $past(st_b[c]) != S_RUNNING &&
                                          !($past(loaded) && $past(cur) == CW'(c)));
             end
+            if (dom_b[c] != $past(dom_b[c])) begin
+                p9_dom_by_host: assert ($past(host_here && h_we) &&
+                                        $past(st_b[c]) != S_RUNNING &&
+                                        !($past(loaded) && $past(cur) == CW'(c)));
+            end
+            // an immediate HALT of a context whose host call was answered (VERSION
+            // 11): back to HOSTCALL, its results still to push, with DBG HALT, which a
+            // host call proper never has, so the manager does not answer it twice
+            if ($past(h_halt_go && hctx == CW'(c) && rs_b[c] == RS_HCR)) begin
+                p9_halt_answered: assert (st_b[c] == S_HOSTCALL &&
+                                          abank[c].dbg == {4'd0, DBG_HALT});
+            end
             if (mb_bytes[c] != $past(mb_bytes[c])) begin
                 p8_mem: assert (($past(host_here && h_we) && $past(h_desc_wr) &&
                                  $past(st_b[c]) != S_RUNNING &&
@@ -234,21 +255,64 @@
     end
 
     // ---- P6 ------------------------------------------------------------------------
-    logic [CW-1:0] f_ctx;                         // the context the fill was started for
-    desc_t         f_desc;                        // its descriptor then (sanitized)
-    always_ff @(posedge clk)
-        if (h_new && h_isctx && h_ctx_ok && h_we && h_off == R_CMD && h_wdata[7:0] == CMD_FILL &&
-            us != U_SWITCH && !h_ctx_busy && f_len == 0) begin
-            f_ctx <= hctx; f_desc <= sanitize(bank(hctx));
+    // the core loads a context this cycle (U_IDLE, or a switch to another or to cur
+    // again after it left)
+    wire f_load = !stall && nxt_v &&
+                  (us == U_IDLE || (us == U_SWITCH && !(nxt == cur && st_b[cur] == S_RUNNING)));
+    // each context's fill (VERSION 11): within the region its context had at the FILL,
+    // and no context of that region is loaded while it runs
+    for (genvar c = 0; c < NCTX; c++) begin : g_fill
+        desc_t f_desc;                            // the descriptor at the FILL (sanitized)
+        always_ff @(posedge clk)
+            if (h_new && h_isctx && h_ctx_ok && h_we && h_off == R_CMD && h_wdata[7:0] == CMD_FILL &&
+                us != U_SWITCH && !h_ctx_busy && hctx == CW'(c) && fx_len[c] == 0)
+                f_desc <= sanitize(bank(hctx));
+        always_comb if (rst_n && f_past && fx_len[c] != 0) begin
+            inv_f_aligned:  assert (fx_len[c][1:0] == 2'b00);
+            inv_f_desc:     assert (34'(f_desc.mem_base) + 34'(f_desc.mem_bytes) <= 34'(1) << MEM_AW);
+            inv_f_base:     assert (fx_base[c] == f_desc.mem_base);
+            if (f_load) begin
+                p6_no_load: assert (mb_base[nxt] != fx_base[c]);
+            end
+            p6_in_region:   assert (34'(fx_addr[c]) >= 34'(f_desc.mem_base) &&
+                                    34'(fx_addr[c]) + 34'(fx_len[c]) <= 34'(f_desc.mem_base) +
+                                                                        34'(f_desc.mem_bytes));
         end
-    always_comb if (rst_n && f_past && f_len != 0) begin
-        inv_f_ctx:      assert (32'(f_ctx) < NCTX);
-        inv_f_aligned:  assert (f_len[1:0] == 2'b00);
-        inv_f_desc:     assert (34'(f_desc.mem_base) + 34'(f_desc.mem_bytes) <= 34'(1) << MEM_AW);
-        p6_not_running: assert (st_b[f_ctx] != S_RUNNING && !(loaded && cur == f_ctx));
-        p6_in_region:   assert (34'(f_addr) >= 34'(f_desc.mem_base) &&
-                                34'(f_addr) + 34'(f_len) <= 34'(f_desc.mem_base) +
-                                                            34'(f_desc.mem_bytes));
+    end
+
+    // ---- P9 ------------------------------------------------------------------------
+    always_comb if (rst_n && f_past) begin
+        inv_in_core_running: assert (!loaded || us == U_SWITCH || st_b[cur] == S_RUNNING);
+        inv_sl_go:  assert (!sl_go || sl_run);
+        inv_sl_inv: assert (!(sl_inv && sl_flushed));    // a switch asks, then it is done
+        inv_f_hold: assert (!f_hold || (32'(f_sel) < NCTX && fx_len[f_sel] != 0));
+        if (sl_on && sl_run) begin
+            inv_sl_run: assert (!sl_inv && !sl_flushed);
+        end
+        inv_sl_idx: assert (5'(sl_idx) < 5'd16 && sched_n >= 5'd1 && sched_n <= 5'd16);
+        if (sl_on && f_load) begin
+            p9_load_dom: assert (dom_b[nxt] == sl_dom);
+            p9_load_go:  assert (sl_go);
+        end
+        if (sl_on && sl_run && loaded) begin
+            p9_in_core: assert (dom_b[cur] == sl_dom);
+        end
+        if (sl_on && (sl_inv || sl_flushed)) begin
+            p9_switch_empty: assert (!loaded);
+        end
+        if (sl_on && f_use && !f_hold) begin
+            p9_fill: assert (sl_go && fx_dom[f_cur] == sl_dom);
+        end
+        // the switch's length depends on no one's traffic: no host DDR access starts
+        // in it (one already in the cache ends)
+        if (sl_on && !sl_go && !sl_flushed && mm_b_en && !f_use) begin
+            p9_host_held: assert (hm_on);
+        end
+    end
+    always_ff @(posedge clk) if (f_past && rst_n && $past(rst_n)) begin
+        if ($past(sl_on) && sl_on && sl_dom != $past(sl_dom)) begin
+            p9_switch: assert ($past(sl_flushed) && !$past(loaded));
+        end
     end
 
     // ---- reachability (cover task): the proofs are not vacuous ----------------------
@@ -265,7 +329,9 @@
         c_switch: cover (us == U_SWITCH && loaded && nxt_v && nxt != cur &&
                          st_b[cur] == S_RUNNING);                   // preemption by quantum
         c_two:    cover (st_b[0] == S_RUNNING && st_b[1] == S_RUNNING && loaded);
-        c_fill:   cover (f_len != 0 && loaded);                      // a fill beside a guest
+        c_fill:   cover (f_pend != 0 && loaded);                     // a fill beside a guest
         c_wait:   cover (st_b[0] == S_WAITING && !wt_tm[0]);         // a wait that blocks
+        c_slot:   cover (sl_on && sl_go && loaded && sl_dom != 0);  // a domain's slot (VERSION 11)
+        c_halt:   cover (h_halt_go);                                // HALT out of the core
     end
 `endif

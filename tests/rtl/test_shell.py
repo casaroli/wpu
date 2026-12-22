@@ -33,7 +33,7 @@ from wpu.device import Transport  # noqa: E402
 BUILD = ROOT / "build" / "sim" / "shell"
 CORPUS = Path(os.environ.get("WPU_CORPUS", ROOT / "build" / "corpus" / "m1.pkl"))
 BUILD_ID = 0x5157_0001
-BOARD = {"NCTX": 8, "CODE_AW": 23, "STACK_AW": 14, "CSTACK_AW": 10, "GLOBALS_AW": 10,
+BOARD = {"NCTX": 8, "CODE_AW": 23, "STACK_AW": 15, "CSTACK_AW": 12, "GLOBALS_AW": 10,   # D-088
          "TABLE_AW": 12, "MEM_AW": 26}
 
 

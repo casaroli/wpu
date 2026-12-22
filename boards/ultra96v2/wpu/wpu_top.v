@@ -134,8 +134,8 @@ module wpu_top #(
         .ADDR_W     (28),
         .NCTX       (8),
         .CODE_AW    (23),
-        .STACK_AW   (14),
-        .CSTACK_AW  (10),
+        .STACK_AW   (15),         // D-088: 32 K slots, 4,096 a context
+        .CSTACK_AW  (12),         // D-088: 4,096 frames, 512 a context
         .GLOBALS_AW (10),
         .TABLE_AW   (12),
         .MEM_AW     (28),
