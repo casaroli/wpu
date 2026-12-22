@@ -42,6 +42,7 @@ timeline
 | R3 | Component model, WASI 0.2/0.3, signals | planned |
 | R4 | Several cores | planned |
 | R5 | Clock: 250–300 MHz | planned |
+| R6 | AWS EC2 F2 instances (D-094) | planned |
 
 ## 2. What comes next
 
@@ -51,6 +52,7 @@ timeline
 | **R3** | Component model + WASI 0.2/0.3; calls between components in software, measured (§5.2); signals to programs (D-071) | Components run, each core module in its own hardware context |
 | **R4** | Cores in parallel, hardware calls between components, atomics across cores, designed together (§5.3) | Real parallelism: tenants, threads and components on several cores |
 | **R5** | Clock speed: a deeper pipeline, 250–300 MHz (§5.4) | One program runs 2.5–3× faster |
+| **R6** | The WPU on AWS EC2 F2 instances (§5.6, D-094) | Anyone with an AWS account runs programs on a WPU in the cloud, many cores on one card |
 | later | A second board; checkpoint, restore and migration (D-073) | The same tests pass elsewhere; a program moves between WPUs |
 
 **Why the clock comes last:** the reachable clock depends on the final logic and its
@@ -75,7 +77,7 @@ cycles per instruction (done) and the clock (R5).
 | Compact encodings (D-006) | Smaller code in DDR | when code size matters |
 | GDB remote stub (D-021) | Source-level debugging of real programs | when needed |
 | Checkpoint, restore, migrate (D-073) | Swapping already saves a program; add its memory and WASI state | after R2 or with R3 |
-| A bigger FPGA (AWS F2 was discussed) | Faster builds and simulations; room for many cores | considered later |
+| A bigger FPGA | Faster builds and simulations; room for many cores | AWS F2: R6 (§5.6) |
 
 ## 4. Seams fixed up front (D-061)
 
@@ -194,6 +196,26 @@ These three share logic between cores, so they are designed as one.
   → ALU → stack or memory write enable, at 16–20 logic levels.
 - Add pipeline stages, with forwarding.
 - Target 250–300 MHz on the Ultra96, then measure.
+
+### 5.6 R6: AWS EC2 F2 instances (D-094)
+
+After R5, so the design that goes to the cloud has its cores (R4) and its clock (R5).
+
+- **The part:** f2.6xlarge, a Virtex UltraScale+ VU47P with 16 GB of HBM, the same
+  family as the Ultra96's; about 20 to 25 cores by the estimate in
+  [ideas.md](ideas.md) (cores and cards), and the 16 nm parts reach about 250 to
+  300 MHz after R5's pipeline. About $2 an hour on demand, $0.70 spot; AWS's build
+  image includes the Vivado licence these parts need (D-004).
+- **The shell:** AWS's shell takes the place of the Ultra96's PS: the WPU's AXI port
+  and DDR window go through it, and the bitstream is loaded as an AFI.
+- **The host:** an x86 server across PCIe, with no Arm core next to the fabric. A
+  register read costs about 1 µs there (estimate) against 270 ns on the board, so the
+  daemon's reads per host call matter more than ever: the host call in one read
+  (§3), and the mailbox kept in host memory where the card writes it.
+- **No physical access:** no JTAG or UART; every check goes through the shell's
+  interfaces, so the board stays the place to debug.
+- **What it gives:** a WPU anyone can rent, many cores on one card, and the numbers
+  for a data-centre card (V80, U55C) before buying one.
 
 ### 5.5 WASI flavours (D-056)
 
