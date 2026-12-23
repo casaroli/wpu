@@ -1706,8 +1706,9 @@ async def version12(dut):
         dut._log.info(f"version12: image of {n} slots saved and loaded; PORT_DOM drops and lands")
 
         # the pad's tail: copies that go on over many pads (the context's domain has no
-        # slot, so they run in the pads only) and host accesses to DDR at any time; still
-        # every slot starts on its grid cycle
+        # slot, so they run in the pads only), beside host accesses to DDR at any time and
+        # alone (a host access that waits holds the engine too); still every slot starts
+        # on its grid cycle
         lim = d.reg("STACK_LIM")
         big = wpu.pools["MEM_MAX"].alloc(8 * lim + 4096)
         val = [rng.getrandbits(64) for _ in range(lim)]
@@ -1718,26 +1719,28 @@ async def version12(dut):
         wpu.gset("SLOT_PAD", 3000)
         wpu.gset("SCHED_N", 2)
         wpu.gset("SCHED0", 1 | 2 << 4)
-        wpu.gset("SLOT_LATE", 0)
         wpu.gset("SLOTS", 1)
-        at, seen, copies = wpu.g("SLOT_AT_LO"), 0, 0
-        c0 = wpu.g("ENGINE") >> 16
-        while seen < 60:
-            if not wpu.g("ENGINE") & 1:
-                d.set("CMD", CMD_SAVE)
-            t.read(MEM + a + 64 * rng.randrange(16))
-            t.write(MEM + a + 64 * rng.randrange(16), seen)
-            now = wpu.g("SLOT_AT_LO")
-            seen, at = seen + (now != at), now
-        late, copies = wpu.g("SLOT_LATE"), (wpu.g("ENGINE") >> 16) - c0
+        for beside in (True, False):
+            wpu.gset("SLOT_LATE", 0)
+            at, seen, c0 = wpu.g("SLOT_AT_LO"), 0, wpu.g("ENGINE") >> 16
+            while seen < 60:
+                if not wpu.g("ENGINE") & 1:
+                    d.set("CMD", CMD_SAVE)
+                if beside:
+                    t.read(MEM + a + 64 * rng.randrange(16))
+                    t.write(MEM + a + 64 * rng.randrange(16), seen)
+                now = wpu.g("SLOT_AT_LO")
+                seen, at = seen + (now != at), now
+            late, copies = wpu.g("SLOT_LATE"), (wpu.g("ENGINE") >> 16) - c0
+            what = "host accesses and copies" if beside else "copies alone"
+            dut._log.info(f"version12: {seen} slots beside {what} ({copies} of {lim} slots), {late} late")
+            assert copies > 0
+            assert late == 0, f"{late} slots started late beside {what}"
         wpu.gset("SLOTS", 0)
         for _ in range(100000):
             if not wpu.g("ENGINE") & 1:
                 break
         assert d.rd64_block(MEM + big, lim) == val, "the copy over many pads"
-        dut._log.info(f"version12: {seen} slots beside {copies} copies of {lim} slots, {late} late")
-        assert copies > 0
-        assert late == 0, f"{late} slots started late"
     await run_jobs([body])
 
 
