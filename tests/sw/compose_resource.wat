@@ -1,0 +1,70 @@
+;; Two components: the library defines a resource (a counter with a destructor), the
+;; program makes two, adds to them, reads them, gives one away and drops the other.
+;; Exit status 0 if every value is right and each destructor ran once.
+(component
+  (component $Lib
+    (core module $dtor (memory 1)
+      (func (export "dtor") (param i32)   ;; log = log * 100 + rep
+        (i32.store (i32.const 0) (i32.add (i32.mul (i32.load (i32.const 0)) (i32.const 100)) (local.get 0))))
+      (func (export "log") (result i32) (i32.load (i32.const 0))))
+    (core instance $d (instantiate $dtor))
+    (type $c' (resource (rep i32) (dtor (core func $d "dtor"))))
+    (core func $new (canon resource.new $c'))
+    (core func $rep (canon resource.rep $c'))
+    (core func $drop (canon resource.drop $c'))
+    (core module $m
+      (import "c" "new" (func $new (param i32) (result i32)))
+      (import "c" "rep" (func $rep (param i32) (result i32)))
+      (import "c" "drop" (func $drop (param i32)))
+      (func (export "make") (param i32) (result i32) (call $new (local.get 0)))
+      (func (export "get") (param i32) (result i32) (local.get 0))      ;; a borrow of one's own: its rep
+      (func (export "take") (param $h i32) (result i32) (local $r i32)
+        (local.set $r (call $rep (local.get $h))) (call $drop (local.get $h)) (local.get $r)))
+    (core instance $i (instantiate $m
+      (with "c" (instance (export "new" (func $new)) (export "rep" (func $rep)) (export "drop" (func $drop))))))
+    (export $c "c" (type $c'))
+    (func (export "make") (param "v" u32) (result (own $c)) (canon lift (core func $i "make")))
+    (func (export "get") (param "c" (borrow $c)) (result u32) (canon lift (core func $i "get")))
+    (func (export "take") (param "c" (own $c)) (result u32) (canon lift (core func $i "take")))
+    (func (export "log") (result u32) (canon lift (core func $d "log"))))
+  (component $Prog
+    (import "lib" (instance $lib
+      (export "c" (type $c (sub resource)))
+      (export "make" (func (param "v" u32) (result (own $c))))
+      (export "get" (func (param "c" (borrow $c)) (result u32)))
+      (export "take" (func (param "c" (own $c)) (result u32)))
+      (export "log" (func (result u32)))))
+    (alias export $lib "c" (type $c))
+    (core func $make (canon lower (func $lib "make")))
+    (core func $get (canon lower (func $lib "get")))
+    (core func $take (canon lower (func $lib "take")))
+    (core func $log (canon lower (func $lib "log")))
+    (core func $drop (canon resource.drop $c))
+    (core module $m
+      (import "lib" "make" (func $make (param i32) (result i32)))
+      (import "lib" "get" (func $get (param i32) (result i32)))
+      (import "lib" "take" (func $take (param i32) (result i32)))
+      (import "lib" "log" (func $log (result i32)))
+      (import "lib" "drop" (func $drop (param i32)))
+      (func $check (param i32 i32) (if (i32.ne (local.get 0) (local.get 1)) (then unreachable)))
+      (func (export "run") (result i32) (local $a i32) (local $b i32)
+        (local.set $a (call $make (i32.const 11)))
+        (local.set $b (call $make (i32.const 22)))
+        (call $check (i32.eq (local.get $a) (local.get $b)) (i32.const 0))
+        (call $check (call $get (local.get $a)) (i32.const 11))
+        (call $check (call $get (local.get $b)) (i32.const 22))
+        (call $check (call $log) (i32.const 0))
+        (call $check (call $take (local.get $a)) (i32.const 11))
+        (call $check (call $log) (i32.const 11))
+        (call $drop (local.get $b))
+        (call $check (call $log) (i32.const 1122))
+        (i32.const 0)))
+    (core instance $i (instantiate $m (with "lib" (instance
+      (export "make" (func $make)) (export "get" (func $get)) (export "take" (func $take))
+      (export "log" (func $log)) (export "drop" (func $drop))))))
+    (func $run (result (result)) (canon lift (core func $i "run")))
+    (instance $r (export "run" (func $run)))
+    (export "wasi:cli/run@0.2.0" (instance $r)))
+  (instance $l (instantiate $Lib))
+  (instance $p (instantiate $Prog (with "lib" (instance $l))))
+  (export "wasi:cli/run@0.2.0" (instance $p "wasi:cli/run@0.2.0")))

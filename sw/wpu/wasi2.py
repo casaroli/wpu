@@ -140,6 +140,36 @@ class Wasi2(Wasi):
         self.mem.put(ret + at, "BxxxI", CLOSED if closed else LAST_OPERATION_FAILED, 0)
 
 
+class Wasi2Part(Wasi2):
+    """The WASI state of one program of a composition (R3 step B): handles, memory and
+    calls of its own; the rest (arguments, stdin's position, the streams) the whole's."""
+
+    def __init__(self, whole: Wasi2):
+        self.whole = whole
+        self.realloc_name = whole.realloc_name
+        self.mem = self.call = None
+        self.handles, self.free, self.in_realloc = [None], [], False
+
+    def __getattr__(self, name: str):          # (only what this object has not)
+        return getattr(self.whole, name)
+
+    @property
+    def stdin_pos(self):
+        return self.whole.stdin_pos
+
+    @stdin_pos.setter
+    def stdin_pos(self, v):
+        self.whole.stdin_pos = v
+
+    @property
+    def exit_code(self):
+        return self.whole.exit_code
+
+    @exit_code.setter
+    def exit_code(self, v):
+        self.whole.exit_code = v
+
+
 def _p2(table: dict):
     def reg(iface: str, name: str):
         def deco(f):
