@@ -1704,6 +1704,40 @@ async def version12(dut):
         t.write(MEM + a, 0x44444444)
         assert t.read(MEM + a) == 0x44444444
         dut._log.info(f"version12: image of {n} slots saved and loaded; PORT_DOM drops and lands")
+
+        # the pad's tail: copies that go on over many pads (the context's domain has no
+        # slot, so they run in the pads only) and host accesses to DDR at any time; still
+        # every slot starts on its grid cycle
+        lim = d.reg("STACK_LIM")
+        big = wpu.pools["MEM_MAX"].alloc(8 * lim + 4096)
+        val = [rng.getrandbits(64) for _ in range(lim)]
+        d.wr64_block(d.STACK, val)
+        for k, v in (("SP", lim), ("CSP", 0), ("HC_NARGS", 0), ("HC_NRES", 0), ("IMG", big), ("DOM", 3)):
+            d.set(k, v)
+        wpu.gset("SLOT_LEN", 4000)
+        wpu.gset("SLOT_PAD", 3000)
+        wpu.gset("SCHED_N", 2)
+        wpu.gset("SCHED0", 1 | 2 << 4)
+        wpu.gset("SLOT_LATE", 0)
+        wpu.gset("SLOTS", 1)
+        at, seen, copies = wpu.g("SLOT_AT_LO"), 0, 0
+        c0 = wpu.g("ENGINE") >> 16
+        while seen < 60:
+            if not wpu.g("ENGINE") & 1:
+                d.set("CMD", CMD_SAVE)
+            t.read(MEM + a + 64 * rng.randrange(16))
+            t.write(MEM + a + 64 * rng.randrange(16), seen)
+            now = wpu.g("SLOT_AT_LO")
+            seen, at = seen + (now != at), now
+        late, copies = wpu.g("SLOT_LATE"), (wpu.g("ENGINE") >> 16) - c0
+        wpu.gset("SLOTS", 0)
+        for _ in range(100000):
+            if not wpu.g("ENGINE") & 1:
+                break
+        assert d.rd64_block(MEM + big, lim) == val, "the copy over many pads"
+        dut._log.info(f"version12: {seen} slots beside {copies} copies of {lim} slots, {late} late")
+        assert copies > 0
+        assert late == 0, f"{late} slots started late"
     await run_jobs([body])
 
 
@@ -1863,4 +1897,4 @@ def test_core_verilator():
 
 
 # the tests that take longest, in that order; the others follow
-LONGEST = ["slots_corpus", "corpus", "threads", "single_step", "wasi_p2", "wasi"]
+LONGEST = ["slots_corpus", "corpus", "random_images", "threads", "single_step", "wasi_p2", "wasi"]

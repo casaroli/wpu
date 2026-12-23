@@ -319,6 +319,16 @@
         if (sl_on && !sl_go && !sl_flushed && e_use) begin
             p9_engine_held: assert (e_mhold);
         end
+        // nor in the pad's tail, so the next slot starts on its grid
+        if (sl_tail && mm_b_en) begin
+            p9_tail: assert (f_use || (e_use ? e_mhold : hm_on));
+        end
+        if (sl_on && !sl_go && !sl_due && sl_runw > SL_TAIL && sl_t > sl_len - SL_TAIL) begin
+            p9_tail_at: assert (sl_tail);
+        end
+        if (sl_on && !sl_go && sl_due && e_use) begin
+            p9_due: assert (e_mhold);
+        end
     end
     always_ff @(posedge clk) if (f_past && rst_n && $past(rst_n)) begin
         if ($past(sl_on) && sl_on && sl_dom != $past(sl_dom)) begin
@@ -461,5 +471,6 @@
         c_beside: cover (e_pgrant && e_ld && e_pool == 2'd1 && hs == 2'd1 && hq_we && hq_region == 4'h2);   // a host write to a pool beside the engine in another
         c_load:   cover (e_pgrant && e_ld && e_pool == 2'd0);        // and loads a stack slot
         c_pd:     cover (pd_miss);                                   // PORT_DOM drops an access
+        c_sltail: cover (sl_tail && sl_flushed && h_mm && !hm_on);   // a host access waits out the pad's tail
     end
 `endif

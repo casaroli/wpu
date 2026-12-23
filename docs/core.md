@@ -373,7 +373,9 @@ caches never hold lines of another domain, no context of another domain runs, an
 slot's start depends on no one's work, as long as SLOT_PAD covers the switch. The
 switch is bounded: from the pad until both caches are idle no host access to DDR
 starts (one in the cache ends), so it is the context's last instruction, at most one
-host access and the walks. The longest instruction is a call, which zeroes its
+host access and the walks. In the pad's last 512 cycles (SL_TAIL) no host or engine
+word starts in DDR either, so one that misses has ended when the next slot is due (a
+slot whose window is shorter than that has no such tail). The longest instruction is a call, which zeroes its
 locals one a cycle before it can leave, at most the context's stack limit (the call
 checks the frame fits first); a branch's or return's value move is at most 15 or the
 function's results. So SLOT_PAD = the largest stack limit + 4,096 (the walks, 1,027

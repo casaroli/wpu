@@ -58,6 +58,7 @@ module wpu_core
     parameter int NBP        = 4,    // hardware breakpoints
     parameter int NWP        = 2,    // hardware watchpoints
     parameter int NKW        = 8,    // kept-wait addresses of the notify filter (R2, 1..16)
+    parameter logic [31:0] SL_TAIL = 32'd512, // the pad's last cycles, in which no DDR word starts
     parameter logic [31:0] BUILD_ID = 32'h0  // git hash of the build (BUILD register)
 ) (
     input  wire              clk,
@@ -349,6 +350,7 @@ module wpu_core
     logic [3:0]     sched [16];
     logic [3:0]     sl_idx, sl_dom; // the slot's index in the schedule, its domain
     logic           sl_run;         // the slot's domain has started (its switch is done)
+    logic           sl_tq;          // the slot's last SL_TAIL cycles (from the cycle before)
     logic           sl_due;         // the grid has reached the next slot's start
     logic           sl_first;       // just switched on: the first slot's grid starts with it
     logic           sl_inv;         // the switch has emptied the caches; waiting for idle
@@ -1605,14 +1607,21 @@ module wpu_core
     // access starts (one in flight ends), so the switch's length depends on no one's
     // traffic: the context's last instruction, one host access, the walks
     wire sl_sw = sl_on && !sl_go && !sl_flushed;
-    wire h_mm_go = hm_on || !sl_sw;
+    // the pad's last SL_TAIL cycles: no host or engine word starts in DDR, so what the
+    // pad's work left has ended when the next slot is due (a word may miss and write a
+    // line back). Only when the slot has a window longer than that: with a SLOT_LEN too
+    // small for its pad a host access could otherwise wait for ever.
+    wire sl_tail = sl_on && !sl_go && !sl_due && sl_tq;
+    wire h_mm_go = hm_on || (!sl_sw && !sl_tail);
     // PORT_DOM (VERSION 12): a host access to linear memory not yet in the cache is
     // dropped outside the domain's run window (one in the cache ends)
     wire pd_drop = hq_region == 4'h8 && port_dom != 0 && sl_on && !hm_on &&
                    !(sl_go && sl_dom == port_dom);
     // the save engine (VERSION 12) may take a word now: slots off, the pad once the
-    // switch is done, or its context's domain's run window
-    wire e_go = !sl_on || (!sl_go && sl_flushed) || (sl_go && sl_dom == dom_b[e_ctx]);
+    // switch is done (not its tail, nor once the next slot is due), or its context's
+    // domain's run window
+    wire e_go = !sl_on || (!sl_go && sl_flushed && !sl_tail && !sl_due) ||
+                (sl_go && sl_dom == dom_b[e_ctx]);
     wire e_mreq = e_on && (e_st == E_W0 || e_st == E_W1 || e_st == E_R0 || e_st == E_R1);
     // port b of the memory cache: the host's access first, between the others' words;
     // then the engine's (bounded), then the fill's
@@ -1987,7 +1996,7 @@ module wpu_core
             e_lo <= '0; e_hi <= '0; e_buf <= '0; e_mhold <= 0; e_cnt <= '0;
             sl_on <= 0; sl_len_r <= '0; sl_pad_r <= '0; sl_len <= '0; sl_runw <= '0;
             sl_t <= '0; sl_at <= '0; sched_n <= 5'd1; sl_idx <= '0; sl_dom <= '0;
-            sl_run <= 0; sl_due <= 0; sl_first <= 0; sl_inv <= 0; sl_flushed <= 0;
+            sl_run <= 0; sl_due <= 0; sl_tq <= 0; sl_first <= 0; sl_inv <= 0; sl_flushed <= 0;
             sl_late <= '0; sw_t <= '0; sw_max <= '0;
             for (int i = 0; i < 16; i++) sched[i] <= '0;
             ddr_base <= '0; ddr_size <= '0; win_top <= '0; code_off <= '0; mc_inv <= 0;
@@ -2053,6 +2062,7 @@ module wpu_core
             // ------------------------------------------------ slots (VERSION 11)
             if (sl_on) begin
                 sl_t <= sl_t + 32'd1;
+                sl_tq <= sl_runw > SL_TAIL && sl_t >= sl_len - SL_TAIL;
                 if (sl_run && sl_t >= sl_runw) sl_run <= 0;     // the pad starts
                 // the switch: the context in the core leaves at its next instruction
                 // (sl_stop), then both caches are emptied and DDR made current
