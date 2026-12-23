@@ -325,6 +325,31 @@
             p9_switch: assert ($past(sl_flushed) && !$past(loaded));
         end
     end
+    // the switch empties both caches: it is done only once each has walked every line
+    // in a walk that started after the switch asked (one already under way may have
+    // passed lines filled since). f_*s: a walk started since the ask; f_*w: it ended.
+    logic f_ms, f_mw, f_is, f_iw;
+    always_ff @(posedge clk) begin
+        if (!rst_n || (sl_on && !sl_go && !sl_flushed && !loaded && !sl_inv)) begin
+            f_ms <= 0; f_mw <= 0; f_is <= 0; f_iw <= 0;
+        end else begin
+            if (3'(u_mem.cs) == 3'd0 && u_mem.init_i == '0) f_ms <= 1;
+            if (3'(u_mem.cs) == 3'd0 && u_mem.init_i == '1 && f_ms) f_mw <= 1;
+            if (3'(u_code.cs) == 3'd0 && u_code.init_i == '0) f_is <= 1;
+            if (3'(u_code.cs) == 3'd0 && u_code.init_i == '1 && f_is) f_iw <= 1;
+        end
+    end
+    always_comb if (rst_n && f_past && sl_on && sl_flushed) begin
+        p9_switch_emptied: assert (f_mw && f_iw);
+    end
+    // while the switch waits: each cache has walked, walks (from its first line), or
+    // has the switch's request still to start
+    always_comb if (rst_n && f_past && sl_on && sl_inv) begin
+        inv_sl_mwalk: assert (f_mw || (3'(u_mem.cs) == 3'd0 && (f_ms || u_mem.init_i == '0)) ||
+                              (!f_ms && (mc_inv || u_mem.inv_pend)));
+        inv_sl_iwalk: assert (f_iw || (3'(u_code.cs) == 3'd0 && (f_is || u_code.init_i == '0)) ||
+                              (!f_is && (mc_inv || u_code.inv_all_p)));
+    end
 
     // ---- P10 -----------------------------------------------------------------------
     desc_t f_edesc;                               // the engine's context's, at the command

@@ -539,7 +539,10 @@ switching, sharing the pools and the host port under load:
    context busy, never a WAITING one, its image out of the code area, the stack only
    to its limit, words only where it may, after a fill's word in flight, and
    PORT_DOM's drop, caught by the proof; the slot it saves and the high word it
-   writes, caught by `version12`), 83 in all;
+   writes, caught by `version12`), 83 in all. The switch waiting for both caches
+   survived the first full run on VERSION 12: no property said the caches were
+   empty, only idle; P9 now states that each walked every line since the switch
+   asked (`p9_switch_emptied`);
    **hazards**, a directed test, runs the pairs random images rarely produce
    against the model.
 9. **Formal** (`make formal`, D-049). SymbiYosys with yosys-slang; RAMs replaced by
@@ -559,7 +562,8 @@ switching, sharing the pools and the host port under load:
    while it is stopped or by a grow of its own region, which only raises it, the
    active copy included (P3, P8); with slots on (VERSION 11) only a context of the
    slot's domain is loaded and only in its run window, the core is empty and both
-   caches idle when a slot starts, a fill runs only in its domain's windows, no
+   caches idle when a slot starts, a switch is done only once each cache has walked
+   every line in an invalidation it asked for, a fill runs only in its domain's windows, no
    context of a fill's region is loaded while it runs, no host DDR access starts in a
    switch, and a context's domain
    changes only by a host write while it is stopped (P6, P9); the save engine (VERSION
