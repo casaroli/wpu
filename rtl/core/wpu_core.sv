@@ -540,7 +540,7 @@ module wpu_core
     logic [31:0]     b_wdata32, mm_b_rdata;
     logic [31:0]     mm_b_wdata;        // the memory cache's port b: the host's word or the fill's zero
     logic [63:0]     stk_b_rdata, cs_b_rdata, gl_b_rdata, tb_b_rdata;
-    logic [63:0]     e_pwdata;          // the pools' port b data: the host's word, or the engine's slot
+    logic [63:0]     p_b_wdata [4];     // the pools' port b data, each its own: the host's word, or the engine's slot
 
     // code: the code area of the DDR window behind the instruction cache (D-067); a
     // fetch of word 1 is enabled only inside the region, like word 0
@@ -571,20 +571,20 @@ module wpu_core
     wpu_ram2 #(.W(64), .AW(STACK_AW)) u_stack (.clk,
         .a_en(stk_a_en), .a_we(8'b0), .a_addr(sr_req ? stk_rphys : stk_phys), .a_wdata(64'b0),
         .a_rdata(stk_rdata), .b_en(stk_w_en || stk_b_en), .b_we(stk_w_en ? 8'hFF : stk_b_we),
-        .b_addr(stk_w_en ? stk_phys : stk_b_addr), .b_wdata(stk_w_en ? sa_wdata : e_pwdata),
+        .b_addr(stk_w_en ? stk_phys : stk_b_addr), .b_wdata(stk_w_en ? sa_wdata : p_b_wdata[0]),
         .b_rdata(stk_b_rdata));
     wpu_ram2 #(.W(64), .AW(CSTACK_AW)) u_cstack (.clk,
         .a_en(cs_a_en), .a_we({8{ka_we}}), .a_addr(cs_phys), .a_wdata(ka_wdata),
         .a_rdata(cs_rdata), .b_en(cs_b_en), .b_we(cs_b_we), .b_addr(cs_b_addr),
-        .b_wdata(e_pwdata), .b_rdata(cs_b_rdata));
+        .b_wdata(p_b_wdata[1]), .b_rdata(cs_b_rdata));
     wpu_ram2 #(.W(64), .AW(GLOBALS_AW)) u_globals (.clk,
         .a_en(gl_a_en), .a_we({8{ga_we}}), .a_addr(gl_phys), .a_wdata(ga_wdata),
         .a_rdata(gl_rdata), .b_en(gl_b_en), .b_we(gl_b_we), .b_addr(gl_b_addr),
-        .b_wdata(e_pwdata), .b_rdata(gl_b_rdata));
+        .b_wdata(p_b_wdata[2]), .b_rdata(gl_b_rdata));
     wpu_ram2 #(.W(64), .AW(TABLE_AW)) u_table (.clk,
         .a_en(tb_a_en), .a_we(8'b0), .a_addr(tb_phys), .a_wdata(64'b0),
         .a_rdata(tb_rdata), .b_en(tb_b_en), .b_we(tb_b_we), .b_addr(tb_b_addr),
-        .b_wdata(e_pwdata), .b_rdata(tb_b_rdata));
+        .b_wdata(p_b_wdata[3]), .b_rdata(tb_b_rdata));
     // linear memory: the DDR window behind the cache (port b: host and fill engine)
     wpu_mcache #(.MEM_AW(MEM_AW), .CACHE_AW(CACHE_AW)) u_mem (.clk, .rst_n,
         .a_en(mm_a_en), .a_we(ma_we), .a_addr(mm_phys[MEM_AW-1:2]), .a_wdata(ma_wdata),
@@ -1639,7 +1639,10 @@ module wpu_core
         ic_inv_req = hs == 2'd3;
         // the pools have ports of their own: a host access to them never waits for the
         // fill (VERSION 11); one to DDR takes the cache's port b between its words
-        e_pwdata = {2{b_wdata32}};
+        // (the host may write one pool in the cycle the engine has another: the engine's
+        // slot goes only to the pool it was granted)
+        for (int p = 0; p < 4; p++)
+            p_b_wdata[p] = (e_pgrant && e_pool == 2'(p)) ? e_buf : {2{b_wdata32}};
         if (f_use) begin
             mm_b_en = 1; mm_b_we = 4'hF; mm_b_addr = fx_addr[f_cur][MEM_AW-1:2]; mm_b_wdata = '0;
         end
@@ -1649,7 +1652,6 @@ module wpu_core
             mm_b_wdata = e_st == E_W1 ? e_buf[63:32] : e_buf[31:0];
         end
         if (e_pgrant) begin
-            e_pwdata = e_buf;
             case (e_pool)
                 2'd0: begin stk_b_en = 1; stk_b_we = {8{e_ld}}; stk_b_addr = e_sb + STACK_AW'(e_i); end
                 2'd1: begin cs_b_en = 1;  cs_b_we = {8{e_ld}};  cs_b_addr = e_cb + CSTACK_AW'(e_i); end

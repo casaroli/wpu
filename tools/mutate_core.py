@@ -99,6 +99,10 @@ M = {
                                                          "                            2'd0: e_buf <= cs_b_rdata;")),
  "engine: the high word": (("cocotb", "version12"), ("            mm_b_wdata = e_st == E_W1 ? e_buf[63:32] : e_buf[31:0];",
                                                     "            mm_b_wdata = e_buf[31:0];")),
+ "engine: a host write beside it": (("cocotb", "version12"), ("            p_b_wdata[p] = (e_pgrant && e_pool == 2'(p)) ? e_buf : {2{b_wdata32}};",
+                                                            "            p_b_wdata[p] = e_pgrant ? e_buf : {2{b_wdata32}};")),
+ "engine: a host write beside it, proof": (("formal",), ("            p_b_wdata[p] = (e_pgrant && e_pool == 2'(p)) ? e_buf : {2{b_wdata32}};",
+                                                        "            p_b_wdata[p] = e_pgrant ? e_buf : {2{b_wdata32}};")),
  "PORT_DOM: drops outside the window": (("formal",), ("    wire pd_drop = hq_region == 4'h8 && port_dom != 0 && sl_on && !hm_on &&\n                   !(sl_go && sl_dom == port_dom);",
                                                      "    wire pd_drop = 1'b0;")),
  "fill alignment":   (("formal",), ("fx_len[hctx]  <= {hd.fill_len[31:2], 2'b00};", "fx_len[hctx]  <= hd.fill_len;")),
@@ -247,7 +251,7 @@ def check(how) -> str:
 
 
 def main() -> int:
-    orig = CORE.read_text()
+    orig, st = CORE.read_text(), CORE.stat()
     pick = sys.argv[1:]
     res = {}
     try:
@@ -263,6 +267,8 @@ def main() -> int:
             print(f"{name}: {res[name]}", flush=True)
     finally:
         CORE.write_text(orig)
+        # its time too: `make` would build the bitstream again for a newer file
+        os.utime(CORE, ns=(st.st_atime_ns, st.st_mtime_ns))
     survivors = [k for k, v in res.items() if not v.startswith("caught")]
     print(f"{len(res) - len(survivors)}/{len(res)} mutants caught"
           + (f"; NOT caught: {survivors}" if survivors else ""))

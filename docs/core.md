@@ -457,14 +457,18 @@ fails to stop an out-of-range access fails, even though the fence contained it.
 `make test-rtl` runs `tests/rtl/test_core.py` and `test_shell.py` (Verilator 5 +
 cocotb 2). The core tests run with NCTX = 8; jobs run in **eight lanes at once**,
 one manager thread per context (`run_jobs`), so every lockstep test also exercises
-switching, sharing the pools and the host port under load:
+switching, sharing the pools and the host port under load. Each test has a simulation
+of its own, up to three at once (`WPU_JOBS`), with its log in
+`build/sim/core/run-<test>/sim.log`; `WPU_TESTCASE` picks some:
 
 1. **Corpus replay (lockstep).** `WPU_RECORD=<file> pytest tests/sw` records
    every model context the M1 suite creates: image, manager configuration, calls
    with their fuel, and the host-call log (`tests/common/record.py`). Each is
    replayed on the model and on its own hardware context; every commit-log line,
    outcome, retired count, commit signature, memory size and global must match.
-   `WPU_LANES`, `WPU_CORPUS_FILTER`, `WPU_CORPUS_LIMIT` narrow a run.
+   The log holds only what host calls returned, so a context whose host also writes
+   its memory or calls back into it (WASI) is left out; `wasi` and `wasi_p2` run
+   those in lockstep with their real host. `WPU_LANES`, `WPU_CORPUS_FILTER`, `WPU_CORPUS_LIMIT` narrow a run.
 2. **Random hostile images** (`tests/common/randimg.py`), eight contexts at once:
    fields that stray past every limit, and raw garbage words. The fence must never
    fire. Most instructions fit the operand height (one in ten is hostile); atomics

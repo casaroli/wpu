@@ -12,26 +12,33 @@ Environment:
     WPU_CORPUS=<pkl>         recorded M1 contexts (default build/corpus/m1.pkl; made if missing)
     WPU_CORPUS_FILTER=<str>  only records whose test id contains <str>
     WPU_CORPUS_LIMIT=<n>     at most n records
+    WPU_CORPUS_PART=<k>/<n>  every n-th record from the k-th
     WPU_LANES=<n>            contexts replaying records side by side (default 8)
     WPU_RAND_SEEDS=<a>:<b>   random-image seeds (default 0:1000)
-    WPU_TESTCASE=<name>      run one cocotb test
+    WPU_TESTCASE=<a>[,<b>]   run these cocotb tests
+    WPU_JOBS=<n>             simulations at once (default: up to 3)
 """
 
 from __future__ import annotations
 
 import os
+import random
+import re
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
 
 import cocotb  # noqa: E402
+import pytest  # noqa: E402
 from cocotb.triggers import RisingEdge  # noqa: E402
 
 BUILD = ROOT / "build" / "sim" / "core"
-TRACE = BUILD / "trace.log"
+RUN = Path(os.environ.get("WPU_RUN_DIR", BUILD))    # one simulation's own files
+TRACE = RUN / "trace.log"
 CORPUS = Path(os.environ.get("WPU_CORPUS", ROOT / "build" / "corpus" / "m1.pkl"))
 PROGRAMS = ROOT / "tests" / "programs"
 # Pools large enough that 8 contexts each get the recorded default configuration
@@ -57,7 +64,7 @@ def _wasm(name: str) -> bytes:
 
 def _c(name: str, opt: str = "O2") -> bytes:
     """A demo program: one 64 KiB page of memory with an 8 KiB stack."""
-    out = BUILD / f"{name}.{opt}.wasm"
+    out = RUN / f"{name}.{opt}.wasm"
     subprocess.run(["clang", "--target=wasm32", "-mcpu=mvp", f"-{opt}", "-nostdlib",
                     "-Wl,--no-entry", "-Wl,--export-memory", "-Wl,-z,stack-size=8192",
                     "-Wl,--initial-memory=65536", "-Wl,--max-memory=65536", "-o", str(out),
@@ -73,6 +80,8 @@ def _recs():
         recs = [r for r in recs if flt in r.name]
     if os.environ.get("WPU_CORPUS_LIMIT"):
         recs = recs[:int(os.environ["WPU_CORPUS_LIMIT"])]
+    k, n = map(int, os.environ.get("WPU_CORPUS_PART", "0/1").split("/"))
+    recs = recs[k::n]
     return recs
 
 
@@ -1639,6 +1648,35 @@ async def version12(dut):
         assert wpu.g("ICACHE") >> 16 == 0 and wpu.g("MCACHE") >> 16 == 0, "AXI errors"
         _fence_clear(wpu)
 
+        # the host writes other contexts' pools while the engine copies (a host call's
+        # result, a swap of another program's): every write lands as written, whatever
+        # pool the engine is at, and the copy is right
+        o = Program(wpu, img, imports=dict(h), ctx=1).dev
+        rng, writes = random.Random(12), 0
+        pools = ((o.STACK, 8), (o.CSTACK, 8), (o.GLOBALS, o.reg("N_GLOBALS")), (o.TABLE, o.reg("TABLE_LEN")))
+        d.set("STATE", S_READY)
+        for k in kept:
+            d.set(k, regs[k])
+        d.set("IMG", im)
+        for rnd in range(24):
+            load = rnd % 2 == 1
+            d.set("CMD", CMD_LOAD if load else CMD_SAVE)
+            busy = True
+            while busy:
+                base, m = pools[rng.randrange(4)]
+                at, v = base + 4 * rng.randrange(2 * m), rng.getrandbits(32)
+                t.write(at, v)
+                busy = wpu.g("ENGINE") & 1
+                got = t.read(at)
+                assert got == v, f"a host write beside the engine: {got:#x}, not {v:#x} (round {rnd})"
+                writes += 1
+            if load:
+                assert d.rd64_block(d.STACK, sp + nargs) == stack2, "the load beside the host's writes"
+            else:
+                stack2 = d.rd64_block(d.STACK, sp + nargs)
+                assert d.rd64_block(MEM + im, len(stack2)) == stack2, "the save beside the host's writes"
+        dut._log.info(f"version12: {writes} host writes beside the engine")
+
         # PORT_DOM: slots on, one domain (1) in a long window
         a = im + 64
         t.write(MEM + a, 0x11111111)
@@ -1763,7 +1801,7 @@ def _ensure_corpus():
 
 
 def test_core_verilator():
-    from cocotb_tools.runner import get_runner
+    from cocotb_tools.runner import get_results, get_runner
 
     _ensure_corpus()
     BUILD.mkdir(parents=True, exist_ok=True)
@@ -1782,13 +1820,47 @@ def test_core_verilator():
         always=True,
         waves=bool(os.environ.get("WAVES")),
     )
-    TRACE.write_text("")
-    runner.test(
-        hdl_toplevel="wpu_core_tb",
-        test_module="test_core",
-        test_dir=Path(__file__).parent,
-        build_dir=BUILD,
-        plusargs=[f"+WPU_TRACE={TRACE}"],
-        testcase=os.environ.get("WPU_TESTCASE") or None,
-        waves=bool(os.environ.get("WAVES")),
-    )
+    # each test in a simulation of its own, WPU_JOBS at once (the longest first), its
+    # log in build/sim/core/run-TEST/sim.log; a single test prints its log here
+    found = re.findall(r"@cocotb.test\(\)\nasync def (\w+)", Path(__file__).read_text())
+    assert not set(LONGEST) - set(found)
+    names = [x for x in os.environ.get("WPU_TESTCASE", "").split(",") if x]
+    alone = len(names) == 1
+    names = names or LONGEST + [x for x in found if x not in LONGEST]
+    parts = [(x, part) for x in names
+             for part in (("0/2", "1/2") if x == "corpus" and not alone
+                          and "WPU_CORPUS_PART" not in os.environ else (None,))]
+    jobs = int(os.environ.get("WPU_JOBS", min(3, max(1, (os.cpu_count() or 2) - 1))))
+
+    def one(item) -> str | None:
+        name, part = item
+        run = BUILD / ("run-" + name + (f"-{part[0]}" if part else ""))
+        run.mkdir(exist_ok=True)
+        (run / "trace.log").write_text("")
+        (run / "results.xml").unlink(missing_ok=True)
+        env = {"WPU_RUN_DIR": str(run)} | ({"WPU_CORPUS_PART": part} if part else {})
+        try:
+            get_runner("verilator").test(
+                hdl_toplevel="wpu_core_tb", hdl_toplevel_lang="verilog", test_module="test_core",
+                test_dir=Path(__file__).parent, build_dir=BUILD, test_filter=rf"\.{name}$", extra_env=env,
+                plusargs=[f"+WPU_TRACE={run / 'trace.log'}"],
+                results_xml=str(run / "results.xml"),
+                log_file=None if alone else run / "sim.log", waves=bool(os.environ.get("WAVES")))
+        except SystemExit:
+            if alone:
+                raise
+            return f"{run.name} FAILED:\n" + "\n".join(
+                (run / "sim.log").read_text(errors="replace").splitlines()[-60:])
+        if get_results(run / "results.xml")[0] != 1:        # (a name that matches none runs none)
+            return f"{run.name} FAILED: not one test ran"
+        print(f"{run.name} passed", flush=True)
+        return None
+
+    with ThreadPoolExecutor(jobs) as ex:
+        bad = [e for e in ex.map(one, parts) if e]
+    if bad:
+        pytest.fail("\n".join(bad), pytrace=False)
+
+
+# the tests that take longest, in that order; the others follow
+LONGEST = ["slots_corpus", "corpus", "threads", "single_step", "wasi_p2", "wasi"]

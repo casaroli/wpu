@@ -416,6 +416,22 @@
                                             34'(tb_b_addr) < 34'(f_edesc.table_base) + 34'(f_edesc.table_len));
             endcase
         end
+        // a host write to a pool carries the host's word, whatever the engine does in
+        // another pool in the same cycle
+        if (hs == 2'd1 && hq_we) begin
+            if (hq_region == 4'h2 && stk_b_en) begin
+                p10_host_stk: assert (stk_b_addr == hq_addr[STACK_AW+2:3] && p_b_wdata[0] == {2{hq_wdata}});
+            end
+            if (hq_region == 4'h3) begin
+                p10_host_cs: assert (cs_b_en && cs_b_addr == hq_addr[CSTACK_AW+2:3] && p_b_wdata[1] == {2{hq_wdata}});
+            end
+            if (hq_region == 4'h4) begin
+                p10_host_gl: assert (gl_b_en && gl_b_addr == hq_addr[GLOBALS_AW+2:3] && p_b_wdata[2] == {2{hq_wdata}});
+            end
+            if (hq_region == 4'h5) begin
+                p10_host_tb: assert (tb_b_en && tb_b_addr == hq_addr[TABLE_AW+2:3] && p_b_wdata[3] == {2{hq_wdata}});
+            end
+        end
         // PORT_DOM: a host access to linear memory starts only in its domain's window
         if (sl_on && port_dom != 0 && hs == 2'd1 && hq_region == 4'h8 && mm_b_en && !f_use &&
             !e_use && !hm_on) begin
@@ -442,6 +458,7 @@
         c_slot:   cover (sl_on && sl_go && loaded && sl_dom != 0);  // a domain's slot (VERSION 11)
         c_halt:   cover (h_halt_go);                                // HALT out of the core
         c_save:   cover (e_use && !e_ld && e_pool == 2'd1);          // the engine saves a call stack (VERSION 12)
+        c_beside: cover (e_pgrant && e_ld && e_pool == 2'd1 && hs == 2'd1 && hq_we && hq_region == 4'h2);   // a host write to a pool beside the engine in another
         c_load:   cover (e_pgrant && e_ld && e_pool == 2'd0);        // and loads a stack slot
         c_pd:     cover (pd_miss);                                   // PORT_DOM drops an access
     end

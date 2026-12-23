@@ -5,6 +5,11 @@ then records its image, its manager configuration, every call (with the fuel at 
 time) and its host-call log. At the end of the session the records are pickled to
 <file>. tests/rtl/test_core.py replays them on the model and the RTL in lockstep,
 feeding host-call results from the log (record/replay, D-019/D-020).
+
+The log holds what a host call returned, nothing else. A context whose host also
+writes its memory or calls back into it (WASI: ModelMemory, call_nested) cannot be
+replayed from it and is left out; test_core.py's wasi and wasi_p2 run such programs
+in lockstep with their real host.
 """
 
 from __future__ import annotations
@@ -15,7 +20,7 @@ import pickle
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from wpu import model
+from wpu import model, wasi
 
 
 @dataclass
@@ -38,6 +43,7 @@ class Record:
     start_fuel: int | None
     calls: list[Call] = field(default_factory=list)
     host_log: list = field(default_factory=list)   # the model's HostEvent list (live)
+    host_acts: bool = False         # the host did more than return results
 
 
 RECORDS: list[Record] = []
@@ -74,13 +80,26 @@ def install(path: str):
             rec.calls.append(Call(wasm_index, list(args), self.fuel))
         return orig_call_index(self, wasm_index, args)
 
+    orig_nested = model.Context.call_nested
+    orig_memory = wasi.ModelMemory.__init__
+
+    def call_nested(self, name, args):
+        self._record.host_acts = True
+        return orig_nested(self, name, args)
+
+    def memory(self, ctx):
+        ctx._record.host_acts = True
+        orig_memory(self, ctx)
+
     model.Context.__post_init__ = post_init
     model.Context.call_index = call_index
+    model.Context.call_nested = call_nested
+    wasi.ModelMemory.__init__ = memory
 
     def dump():
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         with open(path, "wb") as f:
-            pickle.dump(RECORDS, f)
+            pickle.dump([r for r in RECORDS if not r.host_acts], f)
 
     atexit.register(dump)
 
