@@ -101,6 +101,15 @@ class HostAbort(Exception):
     """The host could not complete a host call (wrong result count, log exhausted)."""
 
 
+class NestedTrap(Exception):
+    """A function the manager called in a context in a host call stopped otherwise
+    than DONE (D-095); the context keeps that state."""
+
+    def __init__(self, state: int):
+        super().__init__(f"nested call ended in state {state}")
+        self.state = state
+
+
 class Mismatch(AssertionError):
     pass
 
@@ -882,12 +891,41 @@ class Device:
         except flt.FloatTrap as e:
             self.host_trap(FLOAT_TRAPS[e.kind])
             return False
+        except bulk.BulkTrap as e:              # the canonical ABI's traps (R3)
+            self.host_trap(Trap[e.kind])
+            return False
+        except NestedTrap:                     # the program trapped in a nested call
+            return False
         res = [v & vmask(t) for v, t in zip(out, rtypes)]
         if len(res) != nres:
             raise HostAbort(f"host function {idx} returned {len(res)} values, expected {nres}")
         self.wr64_block(self.STACK + 8 * sp, res)
         self.log.append(HostEvent(ret, 0, idx, args, tuple(res)))
         return True
+
+    def call_nested(self, entry: int, args, ptypes, rtypes, budget: int = 1 << 32) -> list[int]:
+        """Run a function in this context while it is stopped in a host call (D-095):
+        a frame above the call's, its arguments above the call's own; then the host
+        call as it was (PC, SP, FP, NLOC, CSP, HC_*, STATE = HOSTCALL), ready for its
+        results and RESUME. Raises NestedTrap if the function traps (the context is
+        then TRAPPED: the program's trap)."""
+        hc = self.reg("HC")
+        keep = {r: self.reg(r) for r in ("PC", "SP", "FP", "NLOC", "CSP",
+                                         "HC_KIND", "HC_IDX", "HC_NARGS", "HC_NRES")}
+        sp = hc >> 16 if hc >> 16 != 0xFFFF else keep["SP"]
+        base = sp + max(keep["HC_NARGS"], keep["HC_NRES"])
+        self.wr64_block(self.STACK + 8 * base, [a & vmask(t) for a, t in zip(args, ptypes)])
+        self.set("SP", base + len(args))
+        self.set("ENTRY", entry)
+        st = self.run(CMD_INVOKE, budget)
+        if st != S_DONE:
+            raise NestedTrap(st)
+        out = [v & vmask(t) for v, t in zip(self.rd64_block(self.STACK + 8 * base, len(rtypes)),
+                                            rtypes)]
+        for r, v in keep.items():
+            self.set(r, v)
+        self.set("STATE", S_HOSTCALL)
+        return out
 
     def host_trap(self, code: int) -> None:
         """End the stopped context with a trap the manager decided (TRAP_PC = PC)."""
@@ -1268,6 +1306,11 @@ class Program:
                 return st
             d._hostcall()
             d.command(CMD_RESUME)
+
+    def call_nested(self, name: str, args) -> list[int]:
+        """Call an export while the program is stopped in a host call (D-095)."""
+        entry, ft = self._func(name)
+        return self.dev.call_nested(entry, list(args), ft.params, ft.results)
 
     def invoke(self, name: str, *args, fuel: int | None = None) -> list[int]:
         """Call an export; returns its results or raises TrapError."""

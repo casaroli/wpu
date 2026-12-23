@@ -19,7 +19,7 @@ from . import flt
 from .image import (BULK_DATA_DROP, BULK_ELEM_DROP, BULK_IMPORT, BULK_MEMORY_INIT,
                     BULK_NAME, BULK_TABLE_COPY, BULK_TABLE_FILL, BULK_TABLE_GET,
                     BULK_TABLE_GROW, BULK_TABLE_INIT, BULK_TABLE_SET, BULK_TABLE_SIZE,
-                    F32, F64, FLOAT_IMPORT, FLOAT_MODULE, FLOAT_NAME, FUNCREF, I32, I64,
+                    F32, F64, FLOAT_IMPORT, Component, FLOAT_MODULE, FLOAT_NAME, FUNCREF, I32, I64,
                     NULL_PC, NULL_REF, NULL_TYPE, DataSegment, ElemSegment, Export, Func, FuncType, Global, Image,
                     Import)
 
@@ -1497,5 +1497,14 @@ def convert(data: bytes, debug: bool = False, permissive: bool = False,
     unsupported features become stubs whose UNREACHABLE addresses are listed in
     image.stub_pcs, so a test can tell "reached a stub" from a genuine trap.
     host_float=True: float operations call the manager (D-063) instead of the core's
-    float unit (D-064)."""
+    float unit (D-064).
+
+    A WASI 0.2 program (a component, R3, D-096) converts as its program module, the
+    image marked with a "wpu:component" section (image.Component)."""
+    from . import component
+    if component.is_component(data):
+        prog = component.unpack(data)
+        img = Converter(prog.main, debug, permissive, host_float).run()
+        img.component = Component(prog.run, prog.realloc)
+        return img
     return Converter(data, debug, permissive, host_float).run()

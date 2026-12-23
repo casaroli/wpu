@@ -151,7 +151,7 @@ class Wasi:
         self.exit_code: int | None = None
         self.calls: dict[str, int] = {}
 
-    def bind(self, memory: Memory) -> None:
+    def bind(self, memory: Memory, call=None) -> None:
         self.mem = memory
 
     def imports(self) -> dict[str, Callable[[list[int]], list[int]]]:
@@ -160,6 +160,12 @@ class Wasi:
         for name in FUNCS:
             out[f"{MODULE}.{name}"] = self._wrap(name, getattr(self, name))
         return out
+
+    def grant(self, module: str, name: str) -> Callable[[list[int]], list[int]] | None:
+        """The host function for the import module.name, or None (not granted)."""
+        if module != MODULE or name not in FUNCS:
+            return None
+        return self._wrap(name, getattr(self, name))
 
     def _wrap(self, name, f):
         def host(args: list[int]) -> list[int]:
@@ -333,30 +339,43 @@ class Wasi:
         return ENOSYS
 
 
-FUNCS = [n for n in vars(Wasi) if not n.startswith("_") and n not in ("bind", "imports")]
+FUNCS = [n for n in vars(Wasi) if not n.startswith("_") and n not in ("bind", "imports", "grant")]
 
 
 # ----------------------------------------------------------------- running a program
 def _grants(img, wasi: Wasi) -> dict[str, Callable]:
-    names = {f"{im.module}.{im.name}" for im in img.imports}
-    return {k: f for k, f in wasi.imports().items() if k in names}
+    out = {}
+    for im in img.imports:
+        f = wasi.grant(im.module, im.name)
+        if f is not None:
+            out[f"{im.module}.{im.name}"] = f
+    return out
+
+
+def _entry(img) -> str:
+    """A wasip1 command's `_start`, or a WASI 0.2 program's wasi:cli/run (R3)."""
+    return img.component.run if img.component is not None else "_start"
+
+
+def _status(img, results) -> int:
+    """wasi:cli/run returns result<_, _>: Ok exits 0, Err 1 (as Wasmtime)."""
+    return 1 if img.component is not None and results and results[0] & 0xFF else 0
 
 
 def run_model(module: bytes, wasi: Wasi, max_pages: int = 256, **kw) -> int:
-    """Run a wasip1 command (its `_start`) on the reference model; returns the exit
-    status (0 if `_start` returns)."""
+    """Run a wasip1 command (its `_start`) or a WASI 0.2 program (wasi:cli/run) on
+    the reference model; returns the exit status."""
     from .convert import convert
     from .model import Context
     img = convert(module)
     by = {f"{im.module}.{im.name}": im.wasm_index for im in img.imports}
     ctx = Context(img, imports={by[k]: f for k, f in _grants(img, wasi).items()},
                   max_pages=max_pages, **kw)
-    wasi.bind(ModelMemory(ctx))
+    wasi.bind(ModelMemory(ctx), ctx.call_nested)
     try:
-        ctx.invoke("_start", [])
+        return _status(img, ctx.invoke(_entry(img), []))
     except ProcExit as e:
         return e.code
-    return 0
 
 
 def load_device(wpu, module, wasi: Wasi, max_pages: int = 256, stack_slots: int = 2048,
@@ -367,7 +386,7 @@ def load_device(wpu, module, wasi: Wasi, max_pages: int = 256, stack_slots: int 
     img = convert(bytes(module)) if isinstance(module, (bytes, bytearray)) else module
     p = Program(wpu, img, imports=_grants(img, wasi), max_pages=max_pages,
                 stack_slots=stack_slots, call_depth=call_depth, ctx=ctx)
-    wasi.bind(DeviceMemory(p.dev))
+    wasi.bind(DeviceMemory(p.dev), p.call_nested)
     return p
 
 
@@ -375,8 +394,7 @@ def start_device(p, wasi: Wasi, budget: int = 1 << 40) -> int:
     """Run the loaded command's `_start`; returns its exit status."""
     from .device import S_READY
     try:
-        p.invoke("_start")
-        return 0
+        return _status(p.image, p.invoke(_entry(p.image)))
     except ProcExit as e:
         p.dev.set("STATE", S_READY)          # it stopped in the host call: end it
         return e.code

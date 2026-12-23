@@ -56,7 +56,16 @@ def vmask(t: int) -> int:
     return 0xFFFF_FFFF if t in (I32, F32) else 0xFFFF_FFFF_FFFF_FFFF
 
 (S_CODE, S_TYPES, S_FUNCS, S_IMPORTS, S_TABLE, S_MEMORY, S_GLOBALS, S_DATA,
- S_EXPORTS, S_START, S_PCMAP, S_CUSTOM, S_ELEMS, S_SEGS, S_ESEGS) = range(1, 16)
+ S_EXPORTS, S_START, S_PCMAP, S_CUSTOM, S_ELEMS, S_SEGS, S_ESEGS, S_COMPONENT) = range(1, 17)
+
+
+@dataclass
+class Component:
+    """A WASI 0.2 program (R3, D-096): the image is its program module. `run` is the
+    export behind wasi:cli/run's run, `realloc` the cabi_realloc the managers call to
+    put a returned list or string in the program's memory (D-095)."""
+    run: str
+    realloc: str | None
 
 
 @dataclass
@@ -143,6 +152,7 @@ class Image:
     pcmap: dict[int, int] = field(default_factory=dict)          # pc -> Wasm byte offset
     custom: list[tuple[str, bytes]] = field(default_factory=list)
     flags: int = 0
+    component: Component | None = None          # a WASI 0.2 program (R3)
     stub_pcs: set[int] = field(default_factory=set)  # permissive (test) mode only; not serialized
 
     # -- lookups used by the manager --------------------------------------------
@@ -241,6 +251,10 @@ class Image:
             w = _W()
             w.str(name); w.raw(payload)
             secs.append((S_CUSTOM, w.get()))
+        if self.component is not None:
+            w = _W()
+            w.str(self.component.run); w.str(self.component.realloc or "")
+            secs.append((S_COMPONENT, w.get()))
 
         out = io.BytesIO()
         out.write(MAGIC)
@@ -316,6 +330,9 @@ class Image:
             elif sid == S_CUSTOM:
                 name = s.str()
                 img.custom.append((name, s.data[s.pos:]))
+            elif sid == S_COMPONENT:
+                run = s.str()
+                img.component = Component(run, s.str() or None)
         return img
 
 

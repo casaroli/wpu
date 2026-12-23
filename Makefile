@@ -154,7 +154,18 @@ $(BOARD_DIR)/wasi/threads.wasm $(BOARD_DIR)/wasi/rayonbench.wasm: $(BOARD_DIR)/w
 	      --target-dir build/wasi-cargo
 	cp build/wasi-cargo/wasm32-wasip1-threads/release/$*.wasm $@
 
-wasi-progs: $(WASI_PROGS) $(THREAD_PROGS)
+# R3: the same programs built for WASI 0.2 (wasm32-wasip2: components, D-096)
+P2_PROGS := $(foreach p,textstats primes files,$(BOARD_DIR)/wasi/p2/$(p).wasm)
+$(BOARD_DIR)/wasi/p2/%.wasm: tests/wasi/%.c
+	@mkdir -p $(@D)
+	$(WASI_SDK)/bin/clang --target=wasm32-wasip2 -O2 -o $@ $< -lm
+$(BOARD_DIR)/wasi/p2/primes.wasm: tests/wasi/primes/Cargo.toml tests/wasi/primes/src/main.rs
+	@mkdir -p $(@D)
+	$(CARGO) build -q --release --target wasm32-wasip2 --manifest-path $< \
+	      --target-dir build/wasi-cargo
+	cp build/wasi-cargo/wasm32-wasip2/release/primes.wasm $@
+
+wasi-progs: $(WASI_PROGS) $(THREAD_PROGS) $(P2_PROGS)
 .PHONY: wasi-progs
 
 # R1: the native manager (sw/wpu-mgr, D-065) and the programs it loads (converted here)

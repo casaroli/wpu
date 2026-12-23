@@ -962,6 +962,48 @@ async def wasi(dut):
 
 
 @cocotb.test()
+async def wasi_p2(dut):
+    """WASI 0.2 (R3, D-095, D-096): the C and Rust programs built for wasm32-wasip2
+    (components) give the same output and status on the core as on the model. Their
+    lists and strings (arguments, environment, stdin) come back through the
+    program's cabi_realloc, called inside the host call."""
+    from tests.common.simcore import run_jobs
+    from wpu.device import Wpu
+    from wpu.wasi import run_device, run_model
+    from wpu.wasi2 import Wasi2
+    t, _ = await _setup(dut)
+    TEXT = b"to be or not to be\nthat is the question\n"
+
+    def body():
+        ran = 0
+        for prog, args, stdin in (("textstats", ["textstats"], TEXT),
+                                  ("textstats", ["textstats"], b""),
+                                  ("primes", ["primes", "300"], b"")):
+            path = ROOT / f"build/board/wasi/p2/{prog}.wasm"
+            if not path.exists():
+                dut._log.warning(f"{path} not built: skipped (make wasi-progs)")
+                continue
+            outs = []
+            for run in (run_model, run_device):
+                buf: list = []
+                w = Wasi2(args=args, env={"USER": "wpu"}, stdin=stdin, stdout=buf.append,
+                          stderr=buf.append, clock=lambda: 1_800_000_000 * 10**9,
+                          random=lambda n: bytes(n))
+                if run is run_model:
+                    r = run_model(path.read_bytes(), w, max_pages=32)
+                else:
+                    r, _ = run_device(Wpu(t), path.read_bytes(), w, max_pages=32)
+                outs.append((r, b"".join(buf), dict(w.calls)))
+            assert outs[0] == outs[1], (prog, outs)
+            assert outs[1][2].get("wasi:cli/environment.get-arguments") == 1
+            dut._log.info(f"{prog} (wasip2): exit {outs[1][0]}, calls {outs[1][2]}\n"
+                          f"{outs[1][1].decode()}")
+            ran += 1
+        assert ran, "no wasip2 program built (make wasi-progs)"
+    await run_jobs([body])
+
+
+@cocotb.test()
 async def threads(dut):
     """Threads (R2, D-076..D-078): wasi-threads programs on several contexts, served by
     the manager's loop (wpu.threads.DeviceThreads): spawn, wait and notify in the

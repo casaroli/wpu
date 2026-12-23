@@ -173,6 +173,7 @@ class Context:
         if self.import_cap is None:
             self.import_cap = sum(1 << i for i in self.imports if i < 64)
         self.stack = [0] * self.stack_slots
+        self._hc_extra = 0
         self.sp = self.fp = self.nloc = 0
         self.cstack: list[tuple[int, int, int]] = []
         self.pc = 0
@@ -237,6 +238,27 @@ class Context:
         self.pc = -1
         self._results = ftype.results
         self._call(entry, HOST_RETURN)
+
+    def call_nested(self, name: str, args: list[int]) -> list[int]:
+        """Call an export from inside a host call (D-095), as the manager does on the
+        core: a frame above the call's, its arguments from SP + max(nargs, nres); then
+        the host call's state as it was. A trap is the program's (TrapError)."""
+        e = self.image.export(name)
+        f = self.image.func_by_wasm_index(e.index)
+        ftype = self.image.types[f.type_id]
+        keep = (self.pc, self.sp, self.fp, self.nloc, len(self.cstack), self._results,
+                self._hc_extra)
+        base = self.sp + self._hc_extra
+        self.sp = base
+        for v, t in zip(args, ftype.params):
+            self._push(v & vmask(t))
+        self._results = ftype.results
+        self._call(f.stub_pc if isinstance(f, Import) else f.entry_pc, HOST_RETURN)
+        self._run()
+        out = [self.stack[base + j] & vmask(t) for j, t in enumerate(ftype.results)]
+        self.pc, self.sp, self.fp, self.nloc, n, self._results, self._hc_extra = keep
+        assert len(self.cstack) == n
+        return out
 
     def resume(self) -> list[int]:
         """Continue the current call (after Preempted, or Halted once the BRK is gone)."""
@@ -649,6 +671,7 @@ class Context:
             args = self.stack[self.sp - i.a:self.sp]
             self.sp -= i.a
             rtypes = self._import_results.get(i.b, ())
+            self._hc_extra = max(i.a, i.k)       # a nested call's arguments go above (D-095)
             try:
                 out = self.imports[i.b](list(args))
             except flt.FloatTrap as e:
