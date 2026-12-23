@@ -454,6 +454,9 @@ impl Host for ClientHost {
     fn siblings_wait(&mut self) -> bool {
         self.prog.sched.siblings_wait(self.prog.id)
     }
+    fn turns_ended(&mut self) -> Option<u64> {
+        self.prog.sched.turns_ended(self.prog.id)
+    }
     fn went_idle(&mut self) {
         if !self.idle {
             self.idle = true;

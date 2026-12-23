@@ -817,12 +817,41 @@ pub trait Host {
     fn siblings_wait(&mut self) -> bool {
         false
     }
-    /// The thread, parked in a wait, has waited for a tick: it is idle now.
+    /// The thread, parked in a wait, has waited for long (`Still`): it is idle now.
     fn went_idle(&mut self) {}
+    /// The program's turns that have ended, where its threads run only in its turns
+    /// and those are short (the core's slots); None: its time is wall time.
+    fn turns_ended(&mut self) -> Option<u64> {
+        None
+    }
     /// wasi.thread-spawn (R2): start a thread that runs `wasi_thread_start(tid, arg)`
     /// on the program's memory (`seed`); its id (> 0), or -1 if it cannot start.
     fn spawn(&mut self, _seed: Seed, _arg: u32) -> i32 {
         -1
+    }
+}
+
+/// Since when a thread is in the same wait. A wait is idle after a tick in which its
+/// partners could have ended it (D-086). With the core's slots they run only in the
+/// program's own turns: four programs' turns are 100 ms in 400, so by wall time every
+/// parked wait would be idle by its program's next turn, which would then get too few
+/// contexts (a ring swaps at every hop); one whole turn of its own must have passed.
+struct Still {
+    at: Instant,
+    turns: Option<u64>,
+}
+
+impl Still {
+    fn now(host: &mut dyn Host) -> Still {
+        Still { at: Instant::now(), turns: host.turns_ended() }
+    }
+
+    fn long(&self, host: &mut dyn Host) -> bool {
+        match (self.turns, host.turns_ended()) {
+            // the turn it began in, and a whole one after it
+            (Some(a), Some(b)) => b >= a + 2,
+            _ => self.at.elapsed() >= TICK,
+        }
     }
 }
 
@@ -1607,15 +1636,15 @@ impl Program {
             // over (D-087: every thread of the program gives its context back at
             // once, poked), when another thread of its program waits for a context
             // (D-087: a handoff, which it claims), or when it is idle and the context
-            // is wanted (D-086: the same wait for a whole tick, nothing retired since,
-            // `still`). A thread that waits microseconds at a time (a ping-pong ring,
+            // is wanted (D-086: the same wait for long, nothing retired since,
+            // `Still`). A thread that waits microseconds at a time (a ping-pong ring,
             // a lock handed back and forth) is running: parked alone, it would stop
             // its partners until it got a context back. A running context gives its
             // context up when its program's turn is over, or after a slice of its own
             // while another thread of its program waits for one. A poke wakes the
             // wait below at once.
             let (mut halting, mut pausing, mut yielding) = (false, false, false);
-            let mut still: Option<(u64, Instant)> = None;
+            let mut still: Option<(u64, Still)> = None;
             // a release (or its poke) seen while the context was stopped: look again
             // soon (a HALT that lost to a host call was dropped)
             let mut quick = host.releasing();
@@ -1645,10 +1674,10 @@ impl Program {
                 if st == S_WAITING {
                     (pausing, yielding) = (false, false);
                     let n = self.retired();
-                    let idle = match still {
-                        Some((n0, t0)) if n0 == n => t0.elapsed() >= TICK,
+                    let idle = match &still {
+                        Some((n0, s)) if *n0 == n => s.long(host),
                         _ => {
-                            still = Some((n, Instant::now()));
+                            still = Some((n, Still::now(host)));
                             false
                         }
                     };
@@ -1914,9 +1943,9 @@ impl Program {
     fn kept_wait(&mut self, host: &mut dyn Host, g: &Arc<Group>) -> Result<Option<Outcome>, String> {
         let slot = self.slot;
         let mut err = None;
-        // a wait parked for a tick is idle (D-087: its program's next turn asks for
-        // no context for it)
-        let (t0, mut idle) = (Instant::now(), false);
+        // a wait parked for long is idle (D-087: its program's next turn asks for no
+        // context for it)
+        let (still, mut idle) = (Still::now(host), false);
         let r = g.await_wake(slot, &mut || {
             if host.cancelled() {
                 return false;
@@ -1932,7 +1961,7 @@ impl Program {
                     return false;
                 }
             }
-            if self.is_parked() && !idle && t0.elapsed() >= TICK {
+            if self.is_parked() && !idle && still.long(host) {
                 host.went_idle();
                 idle = true;
             }
@@ -2591,3 +2620,36 @@ mod pool_tests {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Turns(Option<u64>);
+    impl Host for Turns {
+        fn call(&mut self, _idx: u32, _args: &[u64], _mem: &mut Mem) -> HostResult {
+            unreachable!()
+        }
+        fn turns_ended(&mut self) -> Option<u64> {
+            self.0
+        }
+    }
+
+    /// A wait is idle after a whole turn of its program's, however long that takes;
+    /// after a tick where turns do not count.
+    #[test]
+    fn still_counts_own_turns() {
+        let mut h = Turns(Some(7));
+        let mut s = Still::now(&mut h);
+        s.at -= 10 * TICK;
+        assert!(!s.long(&mut h), "other programs' turns do not count");
+        h.0 = Some(8);
+        assert!(!s.long(&mut h), "the turn it began in is not a whole one");
+        h.0 = Some(9);
+        assert!(s.long(&mut h));
+        let mut s = Still::now(&mut Turns(None));
+        assert!(!s.long(&mut Turns(None)));
+        s.at -= TICK;
+        assert!(s.long(&mut Turns(None)));
+    }
+}

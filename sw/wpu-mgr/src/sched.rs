@@ -125,8 +125,9 @@ struct Prog {
     /// isolation: its memory changed in DDR while it was off the core; the caches are
     /// emptied before its next turn
     stale: bool,
-    /// Hw: its domain (1 to 15) once live
+    /// Hw: its domain (1 to 15) once live, and its slots that have ended (gates shut)
     dom: u8,
+    ended: u64,
 }
 
 struct St {
@@ -182,6 +183,17 @@ fn need(p: &Prog, nctx: usize) -> usize {
         return 0;
     }
     p.want.max(p.active.min(nctx).saturating_sub(p.held)).saturating_sub(p.reserved)
+}
+
+/// Contexts `p` lacks for a turn of its own: one for each active thread without one,
+/// whether or not a thread waits for one now. In a ring one thread runs and the others
+/// have just parked their waits: at a given instant none may be asking, though every
+/// hop needs another context (D-093, "Later").
+fn lack(p: &Prog, nctx: usize) -> usize {
+    if p.releasing {
+        return 0;
+    }
+    need(p, nctx).max(p.active.min(nctx).saturating_sub(p.held + p.reserved))
 }
 
 /// WPU_TRACE, or WPU_SCHED_TRACE for the scheduler alone.
@@ -276,6 +288,9 @@ impl Sched {
                 let shut = g.open;
                 if let Some(o) = shut {
                     self.gate(&g, o, false);
+                    if let Some(p) = g.progs.get_mut(&o) {
+                        p.ended += 1;
+                    }
                 }
                 if let Some(w) = who {
                     self.gate(&g, w, true);
@@ -303,9 +318,9 @@ impl Sched {
 
     /// Hw (D-093): program `a`'s gate shut, its slot's run window ends in GATE_EARLY.
     /// The next program in the rotation may take every context from now on; if it
-    /// needs more than are free or on their way back, programs give theirs back, `a`
+    /// lacks more than are free or on their way back, programs give theirs back, `a`
     /// first (its slot comes round last), then the ones before it, until it has
-    /// enough. Their threads park now, in `a`'s window and the pad, never in the next
+    /// enough; they stay free for it until its own gate shuts (`dispatch_hw`). Their threads park now, in `a`'s window and the pad, never in the next
     /// program's; the next program's threads take the contexts (loading in the pad or
     /// its own window).
     fn turn_over(&self, g: &mut St, a: u64) {
@@ -313,11 +328,18 @@ impl Sched {
         let Some(i) = g.ring.iter().position(|&q| q == a) else { return };
         let b = g.ring[(i + 1) % n];
         g.next_turn = Some(b);
+        if trace() {
+            let st: Vec<String> = g.ring.iter().filter_map(|q| g.progs.get(q).map(|p| format!(
+                "p{q}: {} held {} reserved {} want {} active {} asked {} claimed{}", p.held, p.reserved, p.want,
+                p.active, p.handoff, p.claimed, if p.releasing { " releasing" } else { "" }))).collect();
+            eprintln!("[sched] p{a}'s gate shut, p{b} next; {} free; {}",
+                      g.ctx.iter().filter(|x| **x == Ctx::Free).count(), st.join("; "));
+        }
         if b == a {
             return;
         }
         let nctx = g.ctx.len();
-        let want = g.progs.get(&b).map_or(0, |p| need(p, nctx));
+        let want = g.progs.get(&b).map_or(0, |p| lack(p, nctx));
         let mut have = g.ctx.iter().filter(|x| **x == Ctx::Free).count()
             + g.progs.values().filter(|p| p.releasing).map(|p| p.held).sum::<usize>();
         for k in 0..n {
@@ -334,7 +356,7 @@ impl Sched {
             }
             have += p.held + p.reserved;
             if trace() {
-                eprintln!("[sched] p{q}: gives its contexts to p{b} (it needs {want})");
+                eprintln!("[sched] p{q}: gives its contexts to p{b} (it lacks {want})");
             }
             self.release(g, q);
         }
@@ -783,7 +805,9 @@ impl Sched {
     /// 15 domains), each a domain of its own, at the end of the round; the shares
     /// change with them, and a program holding more than its new share gives its
     /// contexts back (`release`) and takes its share again. Then free contexts go to
-    /// the programs that wait, the first first, each up to its share.
+    /// the programs that wait, the first first, each up to its share, but as many as
+    /// the program whose slot is next or now lacks stay free for it (no other can run
+    /// before the next gate).
     fn dispatch_hw(&self, g: &mut St) {
         let nctx = g.ctx.len();
         let cap = self.max_alive.min(nctx).min(15);
@@ -831,12 +855,15 @@ impl Sched {
         }
         let now = Instant::now();
         while let Some(c) = g.ctx.iter().position(|x| *x == Ctx::Free) {
+            let free = g.ctx.iter().filter(|x| **x == Ctx::Free).count();
+            let kept = g.next_turn.and_then(|q| g.progs.get(&q)).map_or(0, |p| lack(p, nctx));
             // the program whose slot is next first (D-093), then the queue's order
             let ok = |q: &u64| g.progs.get(q).is_some_and(|p| {
                 !p.new && need(p, nctx) > 0 && p.held + p.reserved < self.quota(g, *q)
             });
             let first = g.next_turn.filter(|q| g.queue.contains(q) && ok(q));
-            let Some(id) = first.or_else(|| g.queue.iter().copied().find(ok)) else { break };
+            let other = || g.queue.iter().copied().find(ok).filter(|_| free > kept);
+            let Some(id) = first.or_else(other) else { break };
             let p = g.progs.get_mut(&id).unwrap();
             if p.held + p.reserved == 0 {
                 p.turn = Some(now);
@@ -1024,6 +1051,14 @@ impl Sched {
         self.lock().progs.get(&id).is_some_and(|p| p.want > p.reserved + p.claimed)
     }
 
+    /// Hw: slots of `id` that have ended (`Host::turns_ended`).
+    pub fn turns_ended(&self, id: u64) -> Option<u64> {
+        if self.iso != Isolation::Hw {
+            return None;
+        }
+        self.lock().progs.get(&id).map(|p| p.ended)
+    }
+
     /// Turns `id` was asked to end.
     pub fn turns_of(&self, id: u64) -> u64 {
         self.lock().progs.get(&id).map_or(0, |p| p.turns)
@@ -1198,6 +1233,49 @@ mod tests {
         let b3 = h.join().unwrap();
         assert!(![b1, b2].contains(&b3) && [a1, a2].contains(&b3), "B takes one of A's");
         assert!(!s.releasing(a));
+    }
+
+    #[test]
+    fn hw_slots_turn_over_ring() {
+        // B's three threads take turns (a ring): two hold a context, the third has just
+        // parked its wait, and none asks for one when A's gate shuts. B still lacks one:
+        // A gives its two back, and may not take the one B lacks before B does
+        let fake = Arc::new(FakeSlots(Mutex::new(Vec::new())));
+        let s = Arc::new(Sched::with_times(4, 4, Box::new(|_| {}), SLICE, TICK, Isolation::Hw,
+                                           Box::new(|_| panic!("no flush in Hw"))).with_hw(fake.clone(), 1000, 100));
+        let (a, b) = (s.register(), s.register());
+        for _ in 0..3 {
+            s.active(b, true);
+        }
+        s.active(a, true);
+        s.active(a, true);
+        let (a1, a2, b1, b2) = (take(&s, a), take(&s, a), take(&s, b), take(&s, b));
+        {
+            let mut g = s.lock();
+            assert_eq!(g.progs[&b].want, 0);
+            s.turn_over(&mut g, a);
+        }
+        assert!(s.releasing(a), "A gives its contexts back though B asks for none now");
+        s.give_back(a, a1);
+        s.give_back(a, a2);
+        let s2 = s.clone();
+        let h1 = std::thread::spawn(move || take(&s2, a));
+        let s2 = s.clone();
+        let h2 = std::thread::spawn(move || take(&s2, a));
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!([&h1, &h2].iter().filter(|h| h.is_finished()).count(), 1, "one stays free for B");
+        let b3 = take(&s, b);
+        assert!(![b1, b2].contains(&b3) && [a1, a2].contains(&b3));
+        // B's gate shuts: A lacks one, B gives back, A's second thread goes on
+        {
+            let mut g = s.lock();
+            s.turn_over(&mut g, b);
+        }
+        for c in [b1, b2, b3] {
+            s.give_back(b, c);
+        }
+        h1.join().unwrap();
+        h2.join().unwrap();
     }
 
     #[test]

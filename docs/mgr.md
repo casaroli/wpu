@@ -309,7 +309,8 @@ with the paths the board no longer takes (memory through the mailbox).
   one, so it comes back from a turn whole; its threads share them (D-087). A thread
   that wants a context while its program holds others takes one from a thread
   WAITING in its context, which is parked by PARK (VERSION 10) at once; an idle
-  waiter is parked for anyone after a tick (D-086). A notify finds a parked wait
+  waiter is parked for anyone after a tick (D-086; with the core's slots, after a
+  whole turn of its own program, D-097). A notify finds a parked wait
   through the host (the notify filter, D-085). wpu-run serves each thread's calls from a thread of its own (a mailbox
   slot each), so a blocked read does not stop another thread's output. Details:
   `r2.md` §7.
