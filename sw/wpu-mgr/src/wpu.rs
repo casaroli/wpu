@@ -132,6 +132,8 @@ struct Parked {
     cstack: Vec<u64>,
     globals: Vec<u64>,
     table: Vec<u64>,
+    /// tests (`swap_check`): the regions as the port read them before the save
+    seen: Option<[Vec<u64>; 4]>,
 }
 
 /// WPU_SWAP_CHECK is set: every park and unpark is checked and logged (read once).
@@ -326,6 +328,9 @@ pub enum HostResult {
     Ok(Results),
     Exit(u32),
     Trap(u32),
+    /// the results need memory of the program's (WASI 0.2, D-095): blocks its
+    /// cabi_realloc is to allocate, align << 32 | size each; then `Host::resume`
+    Guest(Results),
     /// the host could not serve it (a worker died): the call fails in the manager
     Fail(String),
 }
@@ -749,6 +754,10 @@ pub struct Program {
     /// its domain in the core's slots (VERSION 11; 0 without them), in each context
     /// it takes
     dom: u8,
+    /// the entry of its cabi_realloc (WASI 0.2, R3), if it has one
+    realloc: Option<u32>,
+    /// it runs cabi_realloc from inside a host call (`allocate_in_guest`)
+    nested: bool,
 }
 
 /// What a new thread of a program takes from the one that spawns it (R2): the
@@ -764,6 +773,10 @@ pub trait Host {
     /// Serve host call `idx` (an import's Wasm function index) with `args`; `mem`
     /// is the context's linear memory.
     fn call(&mut self, idx: u32, args: &[u64], mem: &mut Mem) -> HostResult;
+    /// Go on with the call that answered `HostResult::Guest`: the blocks' addresses.
+    fn resume(&mut self, _at: &[u64], _mem: &mut Mem) -> HostResult {
+        HostResult::Fail("no call waits for memory".into())
+    }
     /// The program's owner is gone (a client closed its connection): halt it.
     fn cancelled(&mut self) -> bool {
         false
@@ -882,7 +895,8 @@ impl Program {
                               prof: std::env::var_os("WPU_PROFILE").map(|_| Box::new([(0, 0); PROF_N])),
                               t_go: None, t_stop: None, t_res: None, cyc_go: 0,
                               group: None, slot: 0, shared_mem: thread.is_some(), mem_seen: 0,
-                              spawn_idx: None, dom: lim.dom };
+                              spawn_idx: None, dom: lim.dom, realloc: None, nested: false };
+        p.realloc = p.img.component.as_ref().and_then(|c| c.realloc).and_then(|i| p.img.func(i)).map(|f| f.0);
         if ctx >= wpu.nctx {
             return Err(format!("no context {ctx} (the WPU has {})", wpu.nctx));
         }
@@ -1184,6 +1198,11 @@ impl Program {
         let n = [top, get(r::CSP), get(r::N_GLOBALS), get(r::TABLE_LEN)];
         // the regions: by the save engine into the program's image (VERSION 12), or
         // through the port into the manager's memory if it has no image
+        pk.seen = swap_check().then(|| {
+            [P_STACK, P_CSTACK, P_GLOBALS, P_TABLE].iter().zip(n)
+                .map(|(&i, n)| self.rd64_block(self.region(i), n.min(self.sizes[i] as usize)))
+                .collect::<Vec<_>>().try_into().unwrap()
+        });
         pk.in_image = self.image_at().is_some_and(|img| self.wpu.engine_copy(self.ctx, img, CMD_SAVE, self.dom));
         for (k, (v, i)) in [(&mut pk.stack, P_STACK), (&mut pk.cstack, P_CSTACK), (&mut pk.globals, P_GLOBALS),
                             (&mut pk.table, P_TABLE)].into_iter().enumerate() {
@@ -1192,6 +1211,9 @@ impl Program {
                 v.resize(n[k].min(self.sizes[i] as usize), 0);
                 self.rd64_into(self.region(i), v);
             }
+        }
+        if let (true, Some(seen)) = (pk.in_image, &pk.seen) {
+            self.image_check("after the save", seen);
         }
         self.set(r::STATE, S_READY);
         self.set(r::CAP_LO, 0);
@@ -1261,6 +1283,9 @@ impl Program {
         let mut pk = pk;
         if pk.in_image {
             let img = self.image.map_or(0, |x| x.0);
+            if let Some(seen) = &pk.seen {
+                self.image_check("before the load", seen);
+            }
             if !self.wpu.engine_copy(ctx, img, CMD_LOAD, self.dom) {
                 // the core refused (it cannot, for the image the save used): the same
                 // slots through the port, read from the image in DDR
@@ -1327,7 +1352,6 @@ impl Program {
         Some(out)
     }
 
-    /// Tests: read back what `unpark` restored and report every difference.
     /// Bytes of the program's image: every slot its regions may hold (VERSION 12).
     fn img_bytes(&self) -> u64 {
         8 * [P_STACK, P_CSTACK, P_GLOBALS, P_TABLE].iter().map(|&i| self.sizes[i] as u64).sum::<u64>()
@@ -1382,16 +1406,32 @@ impl Program {
         })
     }
 
+    /// Tests: the image in DDR against the regions as the port read them (`seen`).
+    fn image_check(&self, when: &str, seen: &[Vec<u64>; 4]) {
+        for ((img, want), i) in self.image_regions().iter().zip(seen).zip([P_STACK, P_CSTACK, P_GLOBALS, P_TABLE]) {
+            // (the image may hold more: the engine takes the last host call's slots above
+            // SP whatever the context stopped for)
+            for k in 0..want.len() {
+                if img.get(k) != want.get(k) {
+                    eprintln!("[swap] ctx {} image {when}: {} [{k}] of {}: {:x?} != {:x?} (image at {:#x})", self.ctx,
+                              POOLS[i], want.len(), img.get(k), want.get(k), self.image.map_or(0, |x| x.0));
+                }
+            }
+        }
+    }
+
+    /// Tests: read back what `unpark` restored and report every difference.
     fn swap_check(&self, pk: &Parked) {
         let mut bad = Vec::new();
         for &(o, v) in &pk.regs {
             let got = self.reg(o);
-            if got != v {
+            // (another thread may grow the shared memory meanwhile: the core raises MEM
+            // in every context of the program)
+            if got != v && !(o == r::MEM && (self.shared_mem || self.spawn_idx.is_some()) && got > v) {
                 bad.push(format!("reg {o:#x}: {got:#x} != {v:#x}"));
             }
         }
-        let img = pk.in_image.then(|| self.image_regions());
-        let regions = match &img {
+        let regions = match &pk.seen {
             Some([s, c, gl, tb]) => [s, c, gl, tb],
             None => [&pk.stack, &pk.cstack, &pk.globals, &pk.table],
         };
@@ -1511,6 +1551,18 @@ impl Program {
         self.call_index(idx, args, fuel, host)
     }
 
+    /// Run the program: a wasip1 command's `_start`, or a WASI 0.2 program's
+    /// wasi:cli/run, whose result<_, _> is its exit status (Ok 0, Err 1).
+    pub fn run_main(&mut self, fuel: Option<u64>, host: &mut dyn Host) -> Result<Outcome, String> {
+        let Some(run) = self.img.component.as_ref().map(|c| c.run.clone()) else {
+            return self.call_export("_start", &[], fuel, host);
+        };
+        Ok(match self.call_export(&run, &[], fuel, host)? {
+            Outcome::Done(v) if v.first().is_some_and(|v| v & 0xFF != 0) => Outcome::Exit(1),
+            o => o,
+        })
+    }
+
     pub fn call_index(&mut self, idx: u32, args: &[u64], fuel: Option<u64>,
                       host: &mut dyn Host) -> Result<Outcome, String> {
         let (entry, ft) = self.func(idx)?;
@@ -1534,6 +1586,16 @@ impl Program {
         self.go(CMD_INVOKE);
         self.generation = self.reg(r::GEN);
         self.t_go = None;
+        if let Some(o) = self.run(host)? {
+            return Ok(o);
+        }
+        let v = self.rd64_block(self.region(P_STACK), ft.results.len());
+        Ok(Outcome::Done(v.iter().zip(&ft.results).map(|(v, t)| v & vmask(*t)).collect()))
+    }
+
+    /// Drive the started context until its call returns (None: DONE, its results at the
+    /// call's frame base) or the program ends otherwise.
+    fn run(&mut self, host: &mut dyn Host) -> Result<Option<Outcome>, String> {
         loop {
             // a HALT is sent once; `pausing` tells a pause from a cancel when the
             // context stops HALTED. A HALT that loses to a host call (or the end) is
@@ -1602,7 +1664,7 @@ impl Program {
                     }
                     if let Some(idle) = gives {
                         match self.park_waiter(host, idle)? {
-                            Waited::Ended(o) => return Ok(o),
+                            Waited::Ended(o) => return Ok(Some(o)),
                             Waited::On => {}
                             // a notify woke it first: it runs (look again soon: its
                             // turn may be over)
@@ -1649,7 +1711,7 @@ impl Program {
             }
             self.tlog(format_args!("stop"));
             match st {
-                S_HALTED if halting => return Ok(Outcome::Halted),
+                S_HALTED if halting => return Ok(Some(Outcome::Halted)),
                 S_HALTED if pausing || yielding => {
                     if yielding {
                         self.park_out(host, false)?;
@@ -1663,10 +1725,10 @@ impl Program {
                         std::thread::sleep(Duration::from_millis(100));
                     }
                     if host.cancelled() {
-                        return Ok(Outcome::Halted);
+                        return Ok(Some(Outcome::Halted));
                     }
                     if self.is_parked() && !self.park_in(host)? {
-                        return Ok(Outcome::Halted);
+                        return Ok(Some(Outcome::Halted));
                     }
                     self.go(CMD_RESUME | self.generation << 16);
                 }
@@ -1685,7 +1747,7 @@ impl Program {
                     let g = self.group().clone();
                     g.keep_timed(self.slot, self.reg(r::WAIT_PA), deadline);
                     if let Some(o) = self.kept_wait(host, &g)? {
-                        return Ok(o);
+                        return Ok(Some(o));
                     }
                 }
                 S_HOSTCALL => match self.hostcall(host)? {
@@ -1701,24 +1763,72 @@ impl Program {
                             });
                         }
                     }
-                    Some(o) => return Ok(o),
+                    Some(o) => return Ok(Some(o)),
                 },
-                S_DONE => {
-                    let v = self.rd64_block(self.region(P_STACK), ft.results.len());
-                    return Ok(Outcome::Done(v.iter().zip(&ft.results).map(|(v, t)| v & vmask(*t)).collect()));
-                }
+                S_DONE => return Ok(None),
                 S_TRAPPED => {
                     let (code, pc) = (self.reg(r::TRAP), self.reg(r::TRAP_PC));
                     if std::env::var_os("WPU_TRAP_STACK").is_some() {
                         eprintln!("{}", self.stack_report(pc));
                     }
-                    return Ok(Outcome::Trap { code, pc });
+                    return Ok(Some(Outcome::Trap { code, pc }));
                 }
-                S_HALTED => return Ok(Outcome::Halted),
-                S_PREEMPTED => return Ok(Outcome::Preempted),
+                S_HALTED => return Ok(Some(Outcome::Halted)),
+                S_PREEMPTED => return Ok(Some(Outcome::Preempted)),
                 _ => return Err(format!("context {}: unexpected state {st}", self.ctx)),
             }
         }
+    }
+
+    /// The program's cabi_realloc(0, 0, align, size) for each of `reqs` (align << 32 |
+    /// size), run in its context while that is stopped in a host call (D-095): a frame
+    /// above the call's (`sp`: its operand stack pointer) and its arguments; then the
+    /// host call as it was, ready for its results. The addresses, or how the program
+    /// ended meanwhile. Nothing here allocates (`Vals`).
+    fn allocate_in_guest(&mut self, reqs: &[u64], sp: u32, host: &mut dyn Host)
+                         -> Result<Result<Results, Outcome>, String> {
+        const KEEP: [u32; 9] = [r::PC, r::SP, r::FP, r::NLOC, r::CSP, r::HC_KIND, r::HC_IDX, r::HC_NARGS, r::HC_NRES];
+        let Some(entry) = self.realloc else {
+            return Err(format!("context {}: a result needs memory, and the program has no cabi_realloc", self.ctx));
+        };
+        let keep = KEEP.map(|o| self.reg(o));
+        let base = sp + self.reg(r::HC_NARGS).max(self.reg(r::HC_NRES));
+        if base + 4 > self.sizes[P_STACK] {
+            // (the port does not check the region's end: the core does, from INVOKE on)
+            return Ok(Err(self.end_in_trap(trap::STACK_OVERFLOW)));
+        }
+        let mut at = Results::zeros(reqs.len());
+        for (at, req) in at.iter_mut().zip(reqs) {
+            self.wr64_block(self.region(P_STACK) + 8 * base, &[0, 0, req >> 32, req & 0xFFFF_FFFF]);
+            self.set(r::SP, base + 4);
+            self.set(r::ENTRY, entry);
+            self.go(CMD_INVOKE);
+            self.generation = self.reg(r::GEN);
+            self.t_go = None;
+            self.nested = true;
+            let end = self.run(host);
+            self.nested = false;
+            if let Some(o) = end? {
+                return Ok(Err(o));
+            }
+            // the results are at the frame's base (in another context, maybe)
+            let mut v = [0u64];
+            self.rd64_into(self.region(P_STACK) + 8 * base, &mut v);
+            *at = v[0] & 0xFFFF_FFFF;
+            for (o, v) in KEEP.into_iter().zip(keep) {
+                self.set(o, v);
+            }
+        }
+        self.set(r::STATE, S_HOSTCALL);
+        self.t_go = None;
+        Ok(Ok(at))
+    }
+
+    /// End the stopped context with trap `code`, at its PC.
+    fn end_in_trap(&mut self, code: u32) -> Outcome {
+        self.set(r::TRAP, code);
+        self.set(r::STATE, S_TRAPPED);
+        Outcome::Trap { code, pc: self.reg(r::PC) }
     }
 
     /// The call stack at a trap (WPU_TRAP_STACK, for debugging): its depth, and the Wasm
@@ -2038,6 +2148,10 @@ impl Program {
             return Err(format!("context {}: host call {idx} (kind {}), which the manager did not grant",
                                self.ctx, hc & 3));
         }
+        if self.nested && idx != regs::image::BULK_IMPORT {
+            // cabi_realloc may not leave its component (the canonical ABI)
+            return Ok(Some(self.end_in_trap(trap::UNREACHABLE)));
+        }
         let args = self.read_args(idx, slots, nargs);
         if let Some(t) = self.t_stop.take() {
             self.prof_add(1, t);
@@ -2062,11 +2176,7 @@ impl Program {
                     }
                     Ok(None)
                 }
-                Err(code) => {
-                    self.set(r::TRAP, code);
-                    self.set(r::STATE, S_TRAPPED);
-                    Ok(Some(Outcome::Trap { code, pc: self.reg(r::PC) }))
-                }
+                Err(code) => Ok(Some(self.end_in_trap(code))),
             };
         }
         // the results' masks (at most 15 results, HC[11:8]), on the stack (`Vals`)
@@ -2077,26 +2187,37 @@ impl Program {
             }
             t.len()
         });
-        let r = {
-            let mut m = Mem::begin(self);
-            let r = host.call(idx, &args, &mut m);
-            let t = Instant::now();
-            m.end();
-            (r, t)
+        // more than once round if the results need memory of the program's (`Guest`)
+        let mut at: Option<Results> = None;
+        let (r, t_done) = loop {
+            let (r, t_done) = {
+                let mut m = Mem::begin(self);
+                let r = match &at {
+                    None => host.call(idx, &args, &mut m),
+                    Some(at) => host.resume(at, &mut m),
+                };
+                let t = Instant::now();
+                m.end();
+                (r, t)
+            };
+            crate::mark::mark(crate::mark::M::Hc1, self.ctx as u64, idx as u64);
+            // the program's turn ended during the call, or this thread has had the context
+            // for SLICE and a sibling waits: out of it now, as RUNNING would be (a program
+            // that calls the host over and over is seldom RUNNING when its turn ends)
+            if !self.is_parked() && (host.releasing() || self.since.elapsed() >= SLICE && host.siblings_wait()) {
+                self.park_out(host, false)?;
+            }
+            // parked while the call blocked (D-072), or just now: back into a context for
+            // the results
+            if self.is_parked() && !self.park_in(host)? {
+                return Ok(Some(Outcome::Halted));
+            }
+            let HostResult::Guest(reqs) = r else { break (r, t_done) };
+            match self.allocate_in_guest(&reqs, sp, host)? {
+                Ok(a) => at = Some(a),
+                Err(o) => return Ok(Some(o)),
+            }
         };
-        crate::mark::mark(crate::mark::M::Hc1, self.ctx as u64, idx as u64);
-        let (r, t_done) = r;
-        // the program's turn ended during the call, or this thread has had the context
-        // for SLICE and a sibling waits: out of it now, as RUNNING would be (a program
-        // that calls the host over and over is seldom RUNNING when its turn ends)
-        if !self.is_parked() && (host.releasing() || self.since.elapsed() >= SLICE && host.siblings_wait()) {
-            self.park_out(host, false)?;
-        }
-        // parked while the call blocked (D-072), or just now: back into a context for
-        // the results
-        if self.is_parked() && !self.park_in(host)? {
-            return Ok(Some(Outcome::Halted));
-        }
         let slots = self.region(P_STACK) + 8 * sp;
         self.host_ns += t0.elapsed().as_nanos() as u64;
         if trace() {
@@ -2106,6 +2227,7 @@ impl Program {
                 HostResult::Exit(c) => format!("exit {c}"),
                 HostResult::Trap(c) => format!("trap {c}"),
                 HostResult::Fail(e) => format!("fail {e}"),
+                HostResult::Guest(_) => unreachable!("served above"),
             };
             eprintln!("[trace ctx {}] {name}{args:?} -> {res}", self.ctx);
         }
@@ -2119,6 +2241,12 @@ impl Program {
                     w[i] = x & masks[i];
                 }
                 self.wr64_block(slots, &w[..nres]);
+                if swap_check() {
+                    let got = self.rd64_block(slots, nres);
+                    if got != w[..nres] {
+                        eprintln!("[swap] ctx {} results at slot {sp}: {got:x?} != {:x?}", self.ctx, &w[..nres]);
+                    }
+                }
                 if self.prof.is_some() {
                     self.t_res = Some(self.prof_add(5, t_done));
                 }
@@ -2132,11 +2260,8 @@ impl Program {
                 self.set(r::STATE, S_READY);
                 Err(format!("context {}: host call {idx}: {e}", self.ctx))
             }
-            HostResult::Trap(code) => {
-                self.set(r::TRAP, code);
-                self.set(r::STATE, S_TRAPPED);
-                Ok(Some(Outcome::Trap { code, pc: self.reg(r::PC) }))
-            }
+            HostResult::Trap(code) => Ok(Some(self.end_in_trap(code))),
+            HostResult::Guest(_) => unreachable!("served above"),
         }
     }
 }

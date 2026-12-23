@@ -18,9 +18,13 @@ The gate for software-only changes to the daemon and wpu-run; the simulation
      waits for a buffer);
    - rings: four lockbench ping-pong programs of 4 threads at once (20 threads on 8
      contexts), each in a bounded time: a daemon that parks threads which wait
-     microseconds at a time makes them crawl (D-086: 58 s each, against under 1 s).
+     microseconds at a time makes them crawl (D-086: 58 s each, against under 1 s);
+   - the file system: files.c for WASI preview 1 and 0.2, two of each at once;
+   - WASI 0.2 programs whose cabi_realloc grows the memory, traps, calls an import or
+     gives bad addresses.
 3. Every output and status equal to the model's (threaded programs: the status
-   each program computes from its own checks; pthreads: its exact output); the
+   each program computes from its own checks; pthreads: its exact output; files.c:
+   what it prints under Wasmtime); the
    daemon's log: swaps happened, waits were kept, the stopped one was paused and
    continued, the killed one halted, no errors.
 
@@ -72,7 +76,26 @@ def cases() -> list[tuple[str, str, list[str], bytes]]:
         ("tailcall", "tailcall", [], b""),
         ("segments", "segments", [], b""),      # ends in a trap
         ("snoop", "snoop", [], b""),            # ends in a trap
+        # WASI 0.2 (R3): components, results put in their memory by their cabi_realloc
+        ("p2-textstats-small", "p2-textstats", [], SMALL),
+        ("p2-textstats-60k", "p2-textstats", [], corpus()),
+        ("p2-textstats-none", "p2-textstats", [], b""),     # exits with 3
+        ("p2-primes", "p2-primes", ["20000"], b""),
     ]
+
+
+# files.c in a directory of its own (WASI preview 1 and 0.2), against Wasmtime
+FILES = ("files", "p2-files")
+
+
+def wasmtime_files(prog: str) -> bytes:
+    d = OUT / "files" / prog
+    subprocess.run(["rm", "-rf", str(d)], check=True)
+    d.mkdir(parents=True)
+    r = subprocess.run(["wasmtime", "run", "--dir", ".", str(wasm_of(prog)), "."], cwd=d, capture_output=True,
+                       check=True)
+    assert r.stdout and not any(d.iterdir())
+    return r.stdout
 
 
 def _work(i: int) -> int:
@@ -103,7 +126,10 @@ def thread_cases() -> list[tuple[str, str, list[str], int, str, bytes | None, li
 
 
 def wasm_of(prog: str) -> Path:
-    """A program's module: build/board/wasi/PROG.wasm or its bench/ subdirectory."""
+    """A program's module: build/board/wasi/PROG.wasm or its bench/ subdirectory;
+    p2-PROG: the one built for wasm32-wasip2."""
+    if prog.startswith("p2-"):
+        return PROGS / "p2" / f"{prog[3:]}.wasm"
     p = PROGS / f"{prog}.wasm"
     return p if p.exists() else PROGS / "bench" / f"{prog}.wasm"
 
@@ -117,9 +143,10 @@ def expect(prog: str, args: list[str], stdin: bytes) -> dict:
     if f.exists():
         return json.loads(f.read_text())
     from wpu.model import TrapError
-    from wpu.wasi import Wasi, run_model
+    from wpu.wasi import run_model
+    from wpu.wasi2 import Wasi2                 # serves preview 1 as well
     out: list[bytes] = []
-    w = Wasi(args=[f"{prog}.wasm", *args], env=ENV, stdin=stdin, stdout=out.append, stderr=out.append,
+    w = Wasi2(args=[f"{prog}.wasm", *args], env=ENV, stdin=stdin, stdout=out.append, stderr=out.append,
              clock=lambda: 1_800_000_000 * 10**9, random=lambda n: bytes((37 * i + 11) & 255 for i in range(n)))
     try:
         r = {"code": run_model(wasm, w, max_pages=64)}
@@ -199,6 +226,17 @@ def board_script(cs, copies: int, nctx_hint: int, tcs) -> str:
     lines += ["wait", f"# 7. rings (D-086): {RINGS} lockbench ping-pong programs of 4 threads at once"]
     for k in range(RINGS):
         lines.append(f"{run} ./lockbench.wasm pingpong 4 {RING_N} < /dev/null > res/ring{k}.txt 2> res/ring{k}.err &")
+    lines += ["wait", "# 8. the file system: each program in a directory of its own, all at once"]
+    for prog in FILES:
+        for k in range(2):
+            lines.append(f"( mkdir res/fs{k}-{prog} && cd res/fs{k}-{prog} && {run} ../../{prog}.wasm . < /dev/null "
+                         f"> ../fs{k}-{prog}.txt 2> ../fs{k}-{prog}.err; ls -A . >> ../fs{k}-{prog}.err ) &")
+    lines += ["wait", "# 9. cabi_realloc's cases (tests/sw/p2_cases.py), all at once, more than contexts"]
+    from p2_cases import ARGS, CASES
+    for k in range(2):
+        for name in CASES:
+            lines.append(f"( {run} /usr/local/bin/wpu-run ./{name}.wpu {' '.join(ARGS)} < /dev/null "
+                         f"> res/re{k}-{name}.txt 2> res/re{k}-{name}.err; echo $? > res/re{k}-{name}.rc ) &")
     lines += ["wait",
               'sudo journalctl -u wpu-mgrd --since "$since" --no-pager -o cat > res/daemon.log',
               "systemctl is-active wpu-mgrd > res/active.txt"]
@@ -232,6 +270,14 @@ def main() -> int:
         (stage / f"{prog}.wasm").chmod(0o755)
     (stage / "lockbench.wasm").write_bytes(wasm_of("lockbench").read_bytes())
     (stage / "lockbench.wasm").chmod(0o755)
+    from p2_cases import ARGS, CASES, expected
+    from p2_cases import write as write_p2
+    for p in write_p2(OUT / "p2").values():
+        (stage / p.name).write_bytes(p.read_bytes())
+    want_files = {prog: wasmtime_files(prog) for prog in FILES}
+    for prog in FILES:
+        (stage / f"{prog}.wasm").write_bytes(wasm_of(prog).read_bytes())
+        (stage / f"{prog}.wasm").chmod(0o755)
     (stage / "run.sh").write_text(board_script(cs, a.copies, 8, tcs))
     (stage / "one.sh").write_text(ONE.format(env=" ".join(f"{k}={shlex.quote(v)}" for k, v in ENV.items())))
     subprocess.run(["ssh", a.board, f"rm -rf {REMOTE} && mkdir -p {REMOTE}"], check=True)
@@ -290,6 +336,24 @@ def main() -> int:
         # the killed one: whatever it printed before the kill, a prefix
         if out.read_bytes() != ref and not ref.startswith(out.read_bytes()):
             bad.append(f"{out.stem}: output differs from primes {STOP_N} alone")
+
+    for prog, w in want_files.items():
+        for k in range(2):
+            n += 1
+            f = res / f"fs{k}-{prog}.txt"
+            err = f.with_suffix(".err").read_text(errors="replace").strip()
+            # (.err: also what it left in its directory)
+            if f.read_bytes() != w or err:
+                bad.append(f"fs{k} {prog}: output differs from Wasmtime's, or files were left ({f}); {err[-200:]}")
+
+    for name, (_, _, w) in CASES.items():
+        for k in range(2):
+            n += 1
+            f = res / f"re{k}-{name}.txt"
+            rc, err = int(f.with_suffix(".rc").read_text()), f.with_suffix(".err").read_text(errors="replace")
+            ok = rc == w if isinstance(w, int) else rc == 128 and w in err
+            if not ok or f.read_bytes() != expected(name, [f"{name}.wpu", *ARGS]):
+                bad.append(f"re{k} {name}: status {rc}, want {w}; {f.read_bytes()[-80:]!r} {err.strip()[-200:]}")
 
     rings = []
     for k in range(RINGS):

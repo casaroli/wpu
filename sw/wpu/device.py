@@ -914,6 +914,9 @@ class Device:
                                          "HC_KIND", "HC_IDX", "HC_NARGS", "HC_NRES")}
         sp = hc >> 16 if hc >> 16 != 0xFFFF else keep["SP"]
         base = sp + max(keep["HC_NARGS"], keep["HC_NRES"])
+        if base + len(args) > self.reg("STACK_LIM"):
+            self.host_trap(Trap.STACK_OVERFLOW)      # (the port does not check the region)
+            raise NestedTrap(S_TRAPPED)
         self.wr64_block(self.STACK + 8 * base, [a & vmask(t) for a, t in zip(args, ptypes)])
         self.set("SP", base + len(args))
         self.set("ENTRY", entry)

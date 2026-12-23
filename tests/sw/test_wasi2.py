@@ -10,6 +10,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import p2_cases
 import pytest
 import wasmtime
 
@@ -134,3 +135,40 @@ def test_bad_handle_traps():
         w.get(h, "output-stream")
     with pytest.raises(AbiTrap):
         w.get(w.new("pollable", None), "output-stream")
+
+
+def test_no_import_from_realloc():
+    """The canonical ABI: cabi_realloc may not leave its component. The list comes
+    before its strings."""
+    w = Wasi2(args=["a", "bc"])
+    seen = []
+    now = w.grant("wasi:clocks/monotonic-clock@0.2.0", "now")
+
+    class Mem:
+        def size(self): return 1 << 16
+        def write(self, a, d): pass
+        def put(self, a, fmt, *v): pass
+    w.bind(Mem(), lambda name, a: seen.append(a[2:]) or [4096])
+    w.grant("wasi:cli/environment@0.2.0", "get-arguments")([64])
+    assert seen == [[4, 16], [1, 1], [1, 2]]
+    w.bind(Mem(), lambda name, a: now([]))
+    with pytest.raises(AbiTrap):
+        w.grant("wasi:cli/environment@0.2.0", "get-arguments")([64])
+    assert len(now([])) == 1                    # allowed again
+
+
+@pytest.mark.parametrize("name", p2_cases.CASES)
+def test_realloc_cases(name):
+    """cabi_realloc that grows the memory, traps, calls an import, gives bad addresses."""
+    want = p2_cases.CASES[name][2]
+    out: list[bytes] = []
+    args = [name, *p2_cases.ARGS]
+    img = Image.from_bytes(p2_cases.image(name))
+    w = Wasi2(args=args, stdout=out.append)
+    if isinstance(want, int):
+        assert run_model(img, w, max_pages=64) == want
+    else:
+        with pytest.raises(TrapError) as e:
+            run_model(img, w, max_pages=64)
+        assert e.value.code.name == want
+    assert b"".join(out) == p2_cases.expected(name, args)

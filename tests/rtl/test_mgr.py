@@ -14,6 +14,9 @@ then invalidate) runs here as on the board.
 - file_system: tests/wasi/files.c in a worker with a preopened directory prints
   exactly what it prints under wasmtime with the same directory preopened, and
   leaves the directory empty (escape attempts included).
+- wasi_p2: programs built for wasm32-wasip2 (R3: components; results put in their
+  memory by their own cabi_realloc, D-095) print and exit as under the model, and
+  files.c as under wasmtime.
 - demo: the R1 demo, small (`demo --quick`): seven tenants at once.
 
     .venv/bin/pytest -q tests/rtl/test_mgr.py
@@ -27,6 +30,7 @@ import socket
 import struct
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -39,6 +43,7 @@ from cocotb.task import bridge, resume  # noqa: E402
 from test_shell import BOARD, BUILD_ID, _setup  # noqa: E402
 
 BUILD = ROOT / "build" / "sim" / "mgr"
+RUN = Path(os.environ.get("WPU_RUN_DIR", BUILD))    # one simulation's own files
 MGR_DIR = ROOT / "sw" / "wpu-mgr"
 MGR = MGR_DIR / "target" / "release" / "wpu-mgr"
 PROGS = ROOT / "build" / "board" / "wasi"
@@ -158,9 +163,10 @@ def _run_mgr(dut, t, args, env=None, opts=()):
 def _model(prog: str, argv, stdin: bytes, env: dict | None = None):
     """The same program under the Python model: (status or trap name, output)."""
     from wpu.model import TrapError
-    from wpu.wasi import Wasi, run_model
+    from wpu.wasi import run_model
+    from wpu.wasi2 import Wasi2                 # serves preview 1 as well
     out: list[bytes] = []
-    w = Wasi(args=argv, env=env, stdin=stdin, stdout=out.append, stderr=out.append,
+    w = Wasi2(args=argv, env=env, stdin=stdin, stdout=out.append, stderr=out.append,
              clock=lambda: 1_800_000_000 * 10**9,
              random=lambda n: bytes((37 * i + 11) & 255 for i in range(n)))
     try:
@@ -179,9 +185,9 @@ async def wasi_programs(dut):
         for mode, opts, env in (("worker", (), {}), ("inproc", ("--inproc",), {}),
                                 ("port", (), {"WPU_MGR_PORT_ONLY": "1"})):
             for prog, argv, stdin in CASES:
-                (BUILD / "stdin").write_bytes(stdin)
+                (RUN / "stdin").write_bytes(stdin)
                 code, out, err, nreq = _run_mgr(
-                    dut, t, ["run", "--fixed", "--stats", "--stdin", str(BUILD / "stdin"),
+                    dut, t, ["run", "--fixed", "--stats", "--stdin", str(RUN / "stdin"),
                              str(IMAGES / f"{prog}.wpu"), *argv[1:]], env, opts)
                 want, want_out = _model(prog, argv, stdin)
                 stats = err.decode().strip().splitlines()
@@ -208,7 +214,7 @@ def _wasmtime_files(d: Path) -> bytes:
     cfg = wasmtime.WasiConfig()
     cfg.argv = ["files"]
     cfg.preopen_dir(str(d), "/data")
-    out = BUILD / "files-wasmtime.txt"
+    out = RUN / "files-wasmtime.txt"
     cfg.stdout_file = cfg.stderr_file = str(out)
     store.set_wasi(cfg)
     linker = wasmtime.Linker(eng)
@@ -227,7 +233,7 @@ async def file_system(dut):
     t = await _setup(dut)
 
     def body():
-        d = BUILD / "fsdata"
+        d = RUN / "fsdata"
         shutil.rmtree(d, ignore_errors=True)
         d.mkdir()
         want = _wasmtime_files(d)
@@ -237,6 +243,59 @@ async def file_system(dut):
         dut._log.info(f"files: exit {code}, {nreq} requests; {err.decode().strip()[-200:]}")
         assert (code, out) == (0, want), (code, out.decode()[-600:], err.decode()[-400:])
         assert not any(d.iterdir()), list(d.iterdir())
+
+    await bridge(body)()
+
+
+@cocotb.test()
+async def wasi_p2(dut):
+    import shutil
+    sys.path.insert(0, str(ROOT / "tests" / "sw"))
+    t = await _setup(dut)
+
+    def body():
+        bad = []
+        for mode, opts, env in (("worker", (), {}), ("inproc", ("--inproc",), {}),
+                                ("port", (), {"WPU_MGR_PORT_ONLY": "1"})):
+            for prog, args, stdin in (("textstats", [], TEXT), ("textstats", [], b""), ("primes", ["60"], b"")):
+                if mode != "worker" and not stdin:
+                    continue
+                (RUN / "stdin").write_bytes(stdin)
+                code, out, err, nreq = _run_mgr(
+                    dut, t, ["run", "--fixed", "--stats", "--stdin", str(RUN / "stdin"),
+                             str(IMAGES / "p2" / f"{prog}.wpu"), *args], env, opts)
+                want = _model(f"p2/{prog}", [prog, *args], stdin)
+                dut._log.info(f"p2 {mode} {prog}: exit {code}, {nreq} requests; {err.decode().strip()[-200:]}")
+                # (the model's output has stderr in it, in order: so has a failure's here)
+                if code != want[0] or (code == 0 and out != want[1]):
+                    bad.append((mode, prog, code, out[:300], want, err[-400:]))
+        # cabi_realloc's own cases (tests/sw/p2_cases.py): it grows the memory, traps,
+        # calls an import, gives bad addresses
+        from p2_cases import ARGS, CASES, expected, write
+        for name, img in write(IMAGES / "p2").items():
+            args = ARGS[:20]                 # 21 blocks and argv[0]: two rounds
+            code, out, err, nreq = _run_mgr(dut, t, ["run", "--stats", str(img), *args])
+            want = CASES[name][2]
+            dut._log.info(f"p2 {name}: exit {code}, {nreq} requests; {err.decode().strip()[-200:]}")
+            ok = code == want if isinstance(want, int) else code == 128 and want in err.decode()
+            if not ok or out != expected(name, [name, *args]):
+                bad.append((name, code, want, out[-300:], err[-400:]))
+        d = RUN / "fsdata2"
+        shutil.rmtree(d, ignore_errors=True)
+        d.mkdir()
+        want = subprocess.run(["wasmtime", "run", "--dir", f"{d}::/data", str(PROGS / "p2/files.wasm")],
+                              capture_output=True)
+        assert want.returncode == 0 and not any(d.iterdir())
+        code, out, err, nreq = _run_mgr(dut, t, ["run", "--stats", "--dir", f"{d}::/data",
+                                                 str(IMAGES / "p2/files.wpu")])
+        dut._log.info(f"p2 files: exit {code}, {nreq} requests; {err.decode().strip()[-200:]}")
+        if (code, out) != (0, want.stdout):
+            bad.append(("files", code, out.decode(), want.stdout.decode(), err[-400:]))
+        if any(d.iterdir()):
+            bad.append(("files left", list(d.iterdir())))
+        for b in bad:
+            dut._log.error(repr(b))
+        assert not bad
 
     await bridge(body)()
 
@@ -286,8 +345,8 @@ async def _daemon(dut, iso: list[str], want_swaps: bool = True):
     import threading
     import time
     t = await _setup(dut)
-    sock = BUILD / "wpu.sock"
-    cache = BUILD / "cache"
+    sock = RUN / "wpu.sock"
+    cache = RUN / "cache"
     shutil.rmtree(cache, ignore_errors=True)
     sock.unlink(missing_ok=True)                 # a killed earlier run leaves it
     env = {"PATH": os.environ["PATH"], "WPU_SOCKET": str(sock), "WPU_NO_SANDBOX": "1",
@@ -300,6 +359,8 @@ async def _daemon(dut, iso: list[str], want_swaps: bool = True):
         (IMAGES / "textstats.wpu", [], TEXT),
         (IMAGES / "primes.wpu", ["300"], b""),
         (IMAGES / "segments.wpu", [], b""),
+        # WASI 0.2 (R3): its cabi_realloc runs inside host calls, swaps or not
+        (IMAGES / "p2/textstats.wpu", [], TEXT),
     ]
     if only:
         runs = [r for r in runs if r[0].stem in only]
@@ -335,17 +396,6 @@ async def _daemon(dut, iso: list[str], want_swaps: bool = True):
                         break
                     time.sleep(0.1)
                 ps = [(r, client(r[0], r[1])) for r in runs]
-                if quick:
-                    for r, p in ps:
-                        out, err = p.communicate(r[2], timeout=1800)
-                        want, want_out = _model(r[0].stem, [r[0].name, *r[1]], r[2], env)
-                        dut._log.info(f"daemon {r[0].name}: exit {p.returncode}; {err.decode().strip()[-160:]}")
-                        if isinstance(want, int):
-                            if (p.returncode, out) != (want, want_out):
-                                bad.append((r[0].name, p.returncode, out[:300], want_out[:300], err[-300:]))
-                        elif not (p.returncode == 128 and want in err.decode()):
-                            bad.append((r[0].name, p.returncode, err[-300:]))
-                    return
                 res = {}
 
                 def talk(i, r, p):
@@ -367,6 +417,8 @@ async def _daemon(dut, iso: list[str], want_swaps: bool = True):
                             bad.append((path.name, code, out[:300], want_out[:300], err[-300:]))
                     elif not (code == 128 and want in err.decode()):
                         bad.append((path.name, code, err[-300:]))
+                if quick:
+                    return
                 if len(list((cache / "wpu").glob("*.wpu"))) != 1:
                     bad.append(("cache", list(cache.iterdir())))
                 # killed clients: their contexts are halted and given back
@@ -457,11 +509,11 @@ async def daemon_threads(dut):
     sys.path.insert(0, str(ROOT / "tests" / "sw"))
     from daemon_threads import PROGRAMS, write
     t = await _setup(dut)
-    sock = BUILD / "wpu-threads.sock"
-    cache = BUILD / "cache-threads"
+    sock = RUN / "wpu-threads.sock"
+    cache = RUN / "cache-threads"
     shutil.rmtree(cache, ignore_errors=True)
     sock.unlink(missing_ok=True)
-    wasm = write(BUILD / "threads")
+    wasm = write(RUN / "threads")
     env = {"PATH": os.environ["PATH"], "WPU_SOCKET": str(sock), "WPU_NO_SANDBOX": "1",
            "XDG_CACHE_HOME": str(cache), "WPU_CONVERTER": str(ROOT / "tools" / "wpu_convert.py")}
     pth = ROOT / "build" / "board" / "wasi" / "pthreads.wasm"
@@ -551,13 +603,16 @@ async def daemon_threads(dut):
 
 
 def test_mgr_verilator():
-    from cocotb_tools.runner import get_runner
+    from cocotb_tools.runner import get_results, get_runner
     BUILD.mkdir(parents=True, exist_ok=True)
     subprocess.run(["make", "-s", "wasi-progs"], cwd=ROOT, check=True)
     subprocess.run([sys.executable, str(ROOT / "tools" / "wpu_convert.py"),
                     *[str(PROGS / f"{p}.wasm")
                       for p in sorted({c[0] for c in CASES} | {"spin", "files"})],
                     "-o", str(IMAGES)], check=True, stdout=subprocess.DEVNULL)
+    subprocess.run([sys.executable, str(ROOT / "tools" / "wpu_convert.py"),
+                    *[str(PROGS / "p2" / f"{p}.wasm") for p in ("textstats", "primes", "files")],
+                    "-o", str(IMAGES / "p2")], check=True, stdout=subprocess.DEVNULL)
     cargo = os.environ.get("CARGO", str(Path.home() / ".cargo" / "bin" / "cargo"))
     subprocess.run([cargo, "build", "-q", "--release"], cwd=MGR_DIR, check=True)
     runner = get_runner("verilator")
@@ -574,5 +629,34 @@ def test_mgr_verilator():
         build_dir=BUILD,
         always=True,
     )
-    runner.test(hdl_toplevel="wpu_shell_tb", test_module="test_mgr", test_dir=Path(__file__).parent,
-                build_dir=BUILD, testcase=os.environ.get("WPU_TESTCASE") or None)
+
+
+    # each test in a simulation of its own, WPU_JOBS at once (the longest first), its
+    # log in build/sim/mgr/run-TEST/sim.log; WPU_TESTCASE=a,b picks some
+    assert sorted(TESTS) == sorted(re.findall(r"@cocotb.test\(\)\nasync def (\w+)", Path(__file__).read_text()))
+    names = [x for x in os.environ.get("WPU_TESTCASE", "").split(",") if x] or TESTS
+    jobs = int(os.environ.get("WPU_JOBS", min(3, max(1, (os.cpu_count() or 2) - 1))))
+
+    def one(name: str) -> str | None:
+        run = BUILD / f"run-{name}"
+        run.mkdir(exist_ok=True)
+        (run / "results.xml").unlink(missing_ok=True)
+        r = get_runner("verilator")
+        try:
+            r.test(hdl_toplevel="wpu_shell_tb", hdl_toplevel_lang="verilog", test_module="test_mgr",
+                   test_dir=Path(__file__).parent, build_dir=BUILD, test_filter=rf"\.{name}$", extra_env={"WPU_RUN_DIR": str(run)},
+                   results_xml=str(run / "results.xml"), log_file=run / "sim.log")
+        except SystemExit:
+            log = (run / "sim.log").read_text(errors="replace").splitlines()
+            return f"{name}:\n" + "\n".join([ln[:1000] for ln in log if "ERROR" in ln][:20] or log[-20:])
+        if get_results(run / "results.xml")[0] != 1:        # (a name that matches none runs none)
+            return f"{name}: not one test ran"
+        return None
+
+    with ThreadPoolExecutor(jobs) as ex:
+        bad = [e for e in ex.map(one, names) if e]
+    assert not bad, "\n".join(bad)
+
+
+# every cocotb test above, the longest first
+TESTS = ["daemon_threads", "daemon", "daemon_slots", "wasi_programs", "wasi_p2", "file_system", "demo"]

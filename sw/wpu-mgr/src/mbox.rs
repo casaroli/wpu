@@ -5,6 +5,9 @@
 //!   broker: CALL ─▶ worker serves; for memory it cannot reach itself:
 //!                   worker: MEMOP ─▶ broker copies ─▶ MEMDONE ─▶ worker ...
 //!           worker: DONE ─▶ broker writes the results, resumes the context
+//!                   or, for results that need memory of the program's (WASI 0.2):
+//!                   ALLOC ─▶ broker runs the program's cabi_realloc (D-095)
+//!                   ─▶ ALLOCATED ─▶ worker writes them ... ALLOC or DONE
 //!   broker: QUIT ─▶ the worker exits
 //!
 //! A program with threads (R2) has a slot like this per thread, one after another
@@ -26,6 +29,11 @@ pub const MEMOP: u32 = 2;
 pub const MEMDONE: u32 = 3;
 pub const DONE: u32 = 4;
 pub const QUIT: u32 = 5;
+/// `results[..nres]`: the blocks to allocate, align << 32 | size each
+pub const ALLOC: u32 = 6;
+/// `results`: their addresses; `mem_size` and `direct` as for CALL (the memory may
+/// have grown)
+pub const ALLOCATED: u32 = 7;
 
 pub const MAX_ARGS: usize = 64;
 pub const MAX_RESULTS: usize = 16;
@@ -53,13 +61,13 @@ pub const M_WRITE: u32 = 2;
 #[repr(C)]
 pub struct Mbox {
     pub state: AtomicU32,
-    // CALL (broker → worker)
+    // CALL, ALLOCATED (broker → worker)
     pub idx: u32,
     pub nargs: u32,
     pub mem_size: u32,
     /// 1: DDR is current, the worker may use its mapping of the slice directly
     pub direct: u32,
-    // DONE (worker → broker)
+    // DONE, ALLOC (worker → broker)
     pub status: u32,
     pub code: u32,
     pub nres: u32,

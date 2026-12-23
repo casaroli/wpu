@@ -17,6 +17,7 @@ use std::io::Read;
 use crate::guest::{self, Fault, GuestMem};
 use crate::mbox::{self, Shared};
 use crate::wasi::Wasi;
+use crate::wasi2::{Lower, Served};
 use crate::wpu::HostResult;
 
 pub const EMPTY_ROOT: &str = "/run/wpu-mgr/empty";
@@ -346,11 +347,11 @@ pub fn serve(mb: &Shared, slice: Option<Slice>, w: &std::sync::Mutex<Wasi>, aliv
         if mb.wait_tick(&[mbox::CALL, mbox::QUIT], alive, ms, &mut || {}) != Some(mbox::CALL) {
             return;
         }
-        let t0 = std::time::Instant::now();
+        let mut t0 = std::time::Instant::now();
         crate::mark::mark(crate::mark::M::CCall, mb.m().idx as u64, 0);
-        let (idx, args, size, direct) = {
+        let (idx, args) = {
             let m = mb.m();
-            (m.idx, m.args[..(m.nargs as usize).min(mbox::MAX_ARGS)].to_vec(), m.mem_size, m.direct != 0)
+            (m.idx, m.args[..(m.nargs as usize).min(mbox::MAX_ARGS)].to_vec())
         };
         let stdin = w.lock().unwrap().reads_stdin(idx, &args);
         let _reader = stdin.map(|fd| {
@@ -358,25 +359,64 @@ pub fn serve(mb: &Shared, slice: Option<Slice>, w: &std::sync::Mutex<Wasi>, aliv
             wait_input(fd);
             g
         });
-        mbox::pass();
-        let mut w = w.lock().unwrap();
-        let (r, dirty, wr) = match slice {
-            Some(Slice(base, len)) if direct && size as u64 <= len => {
-                let mut mem = SliceMem { base, size, dirty: false, wr: Vec::new(), wr_bytes: 0 };
-                let r = w.serve(idx, &args, &mut mem);
-                (r, mem.dirty, mem.wr)
+        // results that had to wait for memory of the program's (WASI 0.2), now with it
+        let mut lower: Option<Lower> = None;
+        let r = loop {
+            mbox::pass();
+            let mut step = |mem: &mut dyn GuestMem| match lower.take() {
+                Some(l) => (Served::Done(crate::wasi2::lowered(l, mem)), None),
+                None => {
+                    let mut w = w.lock().unwrap();
+                    (w.serve(idx, &args, mem), w.take_nap())
+                }
+            };
+            let (size, direct) = (mb.m().mem_size, mb.m().direct != 0);
+            let ((r, nap), dirty, wr) = match slice {
+                Some(Slice(base, len)) if direct && size as u64 <= len => {
+                    let mut mem = SliceMem { base, size, dirty: false, wr: Vec::new(), wr_bytes: 0 };
+                    let r = step(&mut mem);
+                    (r, mem.dirty, mem.wr)
+                }
+                _ => (step(&mut BrokerMem { mb, size }), false, Vec::new()),
+            };
+            if let Some(d) = nap {
+                std::thread::sleep(d);
             }
-            _ => (w.serve(idx, &args, &mut BrokerMem { mb, size }), false, Vec::new()),
+            let m = mb.m();
+            m.dirty = dirty as u32;
+            m.nw = wr.len() as u32;
+            m.wr[..wr.len()].copy_from_slice(&wr);
+            match r {
+                Served::Done(r) => break r,
+                // (nothing written yet)
+                Served::Wait(u) => {
+                    crate::wasi2::wait(u);
+                    if !alive() {
+                        return;
+                    }
+                }
+                Served::Guest(mut l) => {
+                    loop {
+                        let req = l.requests();
+                        if req.is_empty() {
+                            break;
+                        }
+                        let m = mb.m();
+                        m.nres = req.len() as u32;
+                        m.results[..req.len()].copy_from_slice(&req);
+                        m.svc_ns = t0.elapsed().as_nanos().min(u32::MAX as u128) as u32;
+                        mb.post(mbox::ALLOC);
+                        if mb.wait_tick(&[mbox::ALLOCATED, mbox::QUIT], alive, ms, &mut || {}) != Some(mbox::ALLOCATED) {
+                            return; // the program ended in its cabi_realloc
+                        }
+                        t0 = std::time::Instant::now();
+                        l.given(&m.results[..(m.nres as usize).min(mbox::MAX_RESULTS)]);
+                    }
+                    lower = Some(l);
+                }
+            }
         };
-        let nap = w.take_nap();
-        drop(w);
-        if let Some(d) = nap {
-            std::thread::sleep(d);
-        }
         let m = mb.m();
-        m.dirty = dirty as u32;
-        m.nw = wr.len() as u32;
-        m.wr[..wr.len()].copy_from_slice(&wr);
         match r {
             HostResult::Ok(v) => {
                 m.status = mbox::R_OK;
@@ -391,7 +431,7 @@ pub fn serve(mb: &Shared, slice: Option<Slice>, w: &std::sync::Mutex<Wasi>, aliv
                 m.status = mbox::R_TRAP;
                 m.code = c;
             }
-            HostResult::Fail(_) => unreachable!(),
+            HostResult::Guest(_) | HostResult::Fail(_) => unreachable!(),
         }
         m.svc_ns = t0.elapsed().as_nanos().min(u32::MAX as u128) as u32;
         crate::mark::mark(crate::mark::M::CDone, idx as u64, 0);
@@ -534,11 +574,12 @@ mod nr {
     /// tgkill, getrandom, close, restart_syscall (a call interrupted by a stop, D-071);
     /// the file system (fs.rs): openat2 (not openat), read, pread64, pwrite64, lseek,
     /// fstat, newfstatat, statx, getdents64, mkdirat, unlinkat, symlinkat, linkat,
-    /// renameat, renameat2, readlinkat, ftruncate, fallocate, fsync, fdatasync, utimensat, fcntl
+    /// renameat, renameat2, readlinkat, ftruncate, fallocate, fsync, fdatasync, utimensat, fcntl,
+    /// pwritev2 (an append stream's writes)
     pub const ALLOWED: &[u32] = &[64, 66, 98, 113, 114, 115, 101, 124, 93, 94, 215, 216, 214, 233, 226, 139,
                                   135, 132, 134, 178, 172, 131, 278, 57, 128,
                                   437, 63, 67, 68, 62, 80, 79, 291, 61, 34, 35, 36, 37, 38, 276, 78, 46, 47,
-                                  82, 83, 88, 25];
+                                  82, 83, 88, 25, 287];
 }
 
 #[cfg(target_arch = "aarch64")]

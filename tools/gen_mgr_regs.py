@@ -79,7 +79,7 @@ def render() -> str:
         L.append(f"    pub const {n}: u8 = {getattr(im, n)};")
     for i, n in enumerate(("S_CODE", "S_TYPES", "S_FUNCS", "S_IMPORTS", "S_TABLE", "S_MEMORY",
                            "S_GLOBALS", "S_DATA", "S_EXPORTS", "S_START", "S_PCMAP", "S_CUSTOM",
-                           "S_ELEMS", "S_SEGS", "S_ESEGS")):
+                           "S_ELEMS", "S_SEGS", "S_ESEGS", "S_COMPONENT")):
         assert getattr(im, n) == i + 1
         L.append(f"    pub const {n}: u32 = {i + 1};")
     L.append("}")

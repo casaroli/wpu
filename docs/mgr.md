@@ -2,7 +2,7 @@
 
 `sw/wpu-mgr` is the manager in Rust: it runs on the board's A53 as a static binary,
 loads converted programs into hardware contexts, serves their host calls and runs
-WASI preview 1 for them. The Python manager (`sw/wpu`) stays as the reference and
+WASI for them (preview 1, and 0.2 since R3). The Python manager (`sw/wpu`) stays as the reference and
 drives the simulation; the converter stays in Python and runs offline
 (`tools/wpu_convert.py`, `.wasm` → `.wpu`).
 
@@ -22,7 +22,9 @@ sudo ./wpu-mgr run [--env K=V] [--stdin F|-] [--pages N] [--fuel N] [--stats] pr
 | `src/image.rs` | the `.wpu` format (`sw/wpu/image.py`) |
 | `src/transport.rs` | `Board` (registers through `/dev/mem`, linear memory in a CMA buffer from zocl) and `Sim` (a socket to cocotb) |
 | `src/wpu.rs` | pools, shared code regions, instantiation, calls, the host-call loop, linear-memory access |
-| `src/wasi.rs` | WASI preview 1, a port of `sw/wpu/wasi.py` (no file system yet), over any `GuestMem` |
+| `src/wasi.rs` | WASI preview 1, a port of `sw/wpu/wasi.py`, over any `GuestMem` |
+| `src/wasi2.rs` | WASI 0.2 (R3, D-096): the canonical ABI's lowering, handles, streams, `poll`, the file system |
+| `src/fs.rs` | the file system's operations, confined to the preopened directories, and preview 1's functions on them |
 | `src/broker.rs`, `src/mbox.rs` | the broker's side of a tenant's worker; the shared mailbox, and in it a program's gate (D-091) |
 | `src/worker.rs` | the worker process: WASI for one tenant, its sandbox, its view of memory |
 | `src/main.rs` | `info`, `run`, `demo` (the R1 demo), `bench`, `daemon`, `exec`; `--inproc` keeps WASI in the manager |
@@ -101,9 +103,16 @@ with the mailbox on fd 3 and its setup (arguments, environment, stdin, imports, 
 memory slice, its uid) on stdin.
 
 - **Mailbox** (`mbox.rs`): a memfd both map. A state word moves the turn (CALL,
-  MEMOP, MEMDONE, DONE, QUIT) with release/acquire ordering and a futex; each side
+  MEMOP, MEMDONE, ALLOC, ALLOCATED, DONE, QUIT) with release/acquire ordering and a futex; each side
   spins briefly before sleeping. The broker notices a dead worker (`waitid`
   WNOWAIT) and fails the call.
+- **Results that need memory** (WASI 0.2, D-095): the worker answers ALLOC with up to
+  16 blocks (alignment, size) instead of DONE. The broker runs the program's
+  `cabi_realloc` for each in the stopped context (`Program::allocate_in_guest`), then
+  posts ALLOCATED with their addresses and the memory's size, which may have grown.
+  The worker writes the results there, and answers DONE (or ALLOC again, if more
+  blocks are left). `get-environment` is one such round trip per 16 blocks, not one
+  per string.
 - **Memory:** the worker maps its tenant's region (64 KiB-aligned in the buffer) from
   `/dev/mem` and closes it. The mapping is device memory, so it copies with aligned
   accesses. The broker tells it per call whether DDR is current (the drain check
@@ -186,7 +195,8 @@ and the daemon's log must show swaps, the pause, the halt, and no errors. Then t
 threaded programs (R2: `tests/sw/daemon_threads.py`, pthreads in C, Rust std
 threads) alone and all at once, each checked by its exit status or exact output,
 and the log must show waits the daemon kept. The
-simulation (`tests/rtl/test_mgr.py`, about 75 minutes) stays the gate for RTL changes
+simulation (`tests/rtl/test_mgr.py`, seven simulations, up to three at
+once, about 50 minutes) stays the gate for RTL changes
 and before a Vivado build: it checks the manager against the RTL itself, deterministic,
 with the paths the board no longer takes (memory through the mailbox).
 

@@ -31,6 +31,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::broker::Req;
 use crate::image::Image;
 use crate::mbox::{self, Shared};
 use crate::sched::Sched;
@@ -40,7 +41,7 @@ use crate::wpu::{Host, HostResult, Limits, Mem, Outcome, Program, Seed, Wpu};
 
 pub const SOCKET: &str = "/run/wpu/wpu.sock";
 /// 2: threads (R2), a mailbox slot per thread
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 pub const MAX_IMAGE: usize = 64 << 20;
 
 pub const K_DONE: u32 = 0;
@@ -388,8 +389,9 @@ pub fn proc_stopped(pid: i32) -> bool {
     }
 }
 
-impl Host for ClientHost {
-    fn call(&mut self, idx: u32, args: &[u64], mem: &mut Mem) -> HostResult {
+impl ClientHost {
+    /// Post `req` to the client and serve it until it answers.
+    fn ask(&mut self, req: Req, mem: &mut Mem) -> HostResult {
         // a call that blocks (stdin, a stopped client) gives the context to a waiting
         // program or thread (D-072), and to its program's next turn when its turn
         // ends meanwhile (D-087); the thread is idle from then on
@@ -407,10 +409,18 @@ impl Host for ClientHost {
             }
         };
         mem.waker(Some(self.mb.state_addr()));
-        let r = crate::broker::call(&self.mb, prog.mapped, &mut self.memops, idx, args, mem, &|| !prog.gone(),
-                                    &mut idle);
+        let r = crate::broker::ask(&self.mb, prog.mapped, &mut self.memops, req, mem, &|| !prog.gone(), &mut idle);
         mem.waker(None);
         r.unwrap_or_else(|| HostResult::Fail("the program's process ended".into()))
+    }
+}
+
+impl Host for ClientHost {
+    fn call(&mut self, idx: u32, args: &[u64], mem: &mut Mem) -> HostResult {
+        self.ask(Req::Call(idx, args), mem)
+    }
+    fn resume(&mut self, at: &[u64], mem: &mut Mem) -> HostResult {
+        self.ask(Req::Memory(at), mem)
     }
     fn cancelled(&mut self) -> bool {
         self.prog.gone()
@@ -853,7 +863,7 @@ fn run_program(wpu: &Arc<Wpu>, sched: &Arc<Sched>, id: u64, p: &mut Program, s: 
                                grants, lim, mb, nslots, sock: s.as_raw_fd(), mapped, pid, who: who.to_string(),
                                handles: Mutex::new(Vec::new()) });
     let mut host = prog.host(0);
-    let o = p.run_start(&mut host).and_then(|_| p.call_export("_start", &[], None, &mut host));
+    let o = p.run_start(&mut host).and_then(|_| p.run_main(None, &mut host));
     drop(host);
     // `_start` returned or the program ended otherwise: every thread ends (within a
     // tick) before the main thread's memory goes

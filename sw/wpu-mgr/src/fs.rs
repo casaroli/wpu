@@ -1,4 +1,5 @@
-//! The WASI file system (preview 1), in a tenant's worker only (D-066).
+//! The WASI file system, in a tenant's worker only (D-066): preview 1's functions, and
+//! the operations WASI 0.2's use too (wasi2.rs).
 //!
 //! Guest fds 3.. are preopened directories, then what the program opens. Every path
 //! is resolved by the kernel with `openat2(RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS)`
@@ -21,17 +22,17 @@ pub const EINVAL: u64 = 28;
 pub const ENOTDIR: u64 = 54;
 pub const ENOTCAPABLE: u64 = 76;
 const EISDIR: u64 = 31;
-const ENAMETOOLONG: u64 = 37;
+pub const ENAMETOOLONG: u64 = 37;
 const EPERM: u64 = 63;
 
 // WASI filetypes
 const FT_UNKNOWN: u8 = 0;
-const FT_DIRECTORY: u8 = 3;
+pub const FT_DIRECTORY: u8 = 3;
 const FT_REGULAR: u8 = 4;
 const FT_SYMLINK: u8 = 7;
 
 const RIGHTS_ALL: u64 = (1 << 29) - 1;
-const MAX_PATH: usize = 4096;
+pub const MAX_PATH: usize = 4096;
 /// The most one read moves: a system call is a step of the client's (D-091)
 const IO_CHUNK: usize = crate::mbox::SYS_STEP;
 
@@ -51,11 +52,11 @@ pub fn errno(e: i32) -> u64 {
     }) as u64
 }
 
-fn last_err() -> u64 {
+pub fn last_err() -> u64 {
     errno(std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO))
 }
 
-fn ft_of_mode(m: u32) -> u8 {
+pub fn ft_of_mode(m: u32) -> u8 {
     match m & libc::S_IFMT {
         libc::S_IFBLK => 1,
         libc::S_IFCHR => 2,
@@ -125,9 +126,130 @@ pub struct Fs {
     fds: BTreeMap<u32, Fd>,
 }
 
-fn close(fd: i32) {
+pub fn close(fd: i32) {
     unsafe {
         libc::close(fd);
+    }
+}
+
+// ------------------------------------------------------------------ operations, for
+// preview 1 (below) and WASI 0.2 (wasi2.rs); errors are preview 1's errno
+
+pub fn fstat(fd: i32) -> Result<libc::stat, u64> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } != 0 { Err(last_err()) } else { Ok(st) }
+}
+
+/// `r` of a system call: its error, if it failed.
+fn done(r: i32) -> Result<(), u64> {
+    if r != 0 { Err(last_err()) } else { Ok(()) }
+}
+
+/// Open the parent of `path` beneath `dir`; returns (parent fd, last component).
+fn parent(dir: i32, path: &[u8]) -> Result<(i32, CString), u64> {
+    let trimmed: &[u8] = {
+        let mut e = path.len();
+        while e > 1 && path[e - 1] == b'/' {
+            e -= 1;
+        }
+        &path[..e]
+    };
+    let (head, last) = match trimmed.iter().rposition(|&c| c == b'/') {
+        Some(i) => (&trimmed[..i.max(1)], &trimmed[i + 1..]),
+        None => (&b"."[..], trimmed),
+    };
+    if last.is_empty() || last == b"." || last == b".." {
+        return Err(if last.is_empty() { ENOTCAPABLE } else { EPERM });
+    }
+    let last = CString::new(last).map_err(|_| EINVAL)?;
+    Ok((open_beneath(dir, head, libc::O_PATH | libc::O_DIRECTORY, 0)?, last))
+}
+
+/// `f` on the parent of `path` (beneath `dir`) and the last component.
+fn on_name(dir: i32, path: &[u8], f: impl FnOnce(i32, *const libc::c_char) -> i32) -> Result<(), u64> {
+    let (pfd, last) = parent(dir, path)?;
+    let r = done(f(pfd, last.as_ptr()));
+    close(pfd);
+    r
+}
+
+/// `on_name` for two names: old and new.
+fn on_names(od: i32, old: &[u8], nd: i32, new: &[u8],
+            f: impl FnOnce(i32, *const libc::c_char, i32, *const libc::c_char) -> i32) -> Result<(), u64> {
+    let (p1, l1) = parent(od, old)?;
+    let r = parent(nd, new).and_then(|(p2, l2)| {
+        let r = done(f(p1, l1.as_ptr(), p2, l2.as_ptr()));
+        close(p2);
+        r
+    });
+    close(p1);
+    r
+}
+
+pub fn mkdir_at(dir: i32, path: &[u8]) -> Result<(), u64> {
+    on_name(dir, path, |p, c| unsafe { libc::mkdirat(p, c, 0o777) })
+}
+pub fn unlink_at(dir: i32, path: &[u8]) -> Result<(), u64> {
+    on_name(dir, path, |p, c| unsafe { libc::unlinkat(p, c, 0) })
+}
+pub fn rmdir_at(dir: i32, path: &[u8]) -> Result<(), u64> {
+    on_name(dir, path, |p, c| unsafe { libc::unlinkat(p, c, libc::AT_REMOVEDIR) })
+}
+pub fn rename_at(od: i32, old: &[u8], nd: i32, new: &[u8]) -> Result<(), u64> {
+    on_names(od, old, nd, new, |p1, c1, p2, c2| unsafe { libc::renameat(p1, c1, p2, c2) })
+}
+pub fn link_at(od: i32, old: &[u8], nd: i32, new: &[u8]) -> Result<(), u64> {
+    on_names(od, old, nd, new, |p1, c1, p2, c2| unsafe { libc::linkat(p1, c1, p2, c2, 0) })
+}
+pub fn symlink_at(target: &[u8], dir: i32, path: &[u8]) -> Result<(), u64> {
+    let t = CString::new(target).map_err(|_| EINVAL)?;
+    on_name(dir, path, |p, c| unsafe { libc::symlinkat(t.as_ptr(), p, c) })
+}
+pub fn set_times_at(dir: i32, path: &[u8], follow: bool, ts: &[libc::timespec; 2]) -> Result<(), u64> {
+    let fl = if follow { 0 } else { libc::AT_SYMLINK_NOFOLLOW };
+    on_name(dir, path, |p, c| unsafe { libc::utimensat(p, c, ts.as_ptr(), fl) })
+}
+
+/// Where the symlink at `path` points, at most `max` bytes of it.
+pub fn readlink_at(dir: i32, path: &[u8], max: usize) -> Result<Vec<u8>, u64> {
+    let mut buf = vec![0u8; max.min(MAX_PATH)];
+    let mut n = 0;
+    on_name(dir, path, |p, c| {
+        let r = unsafe { libc::readlinkat(p, c, buf.as_mut_ptr() as _, buf.len()) };
+        n = r.max(0) as usize;
+        r.min(0) as i32
+    })?;
+    buf.truncate(n);
+    Ok(buf)
+}
+
+pub fn stat_at(dir: i32, path: &[u8], follow: bool) -> Result<libc::stat, u64> {
+    let h = open_beneath(dir, path, libc::O_PATH | if follow { 0 } else { libc::O_NOFOLLOW }, 0)?;
+    let st = fstat(h);
+    close(h);
+    st
+}
+
+/// Open `path` beneath `dir` with `fl` (O_*); returns the descriptor, and whether it
+/// is a directory's.
+pub fn open_at(dir: i32, path: &[u8], mut fl: i32) -> Result<(i32, bool), u64> {
+    if fl & libc::O_CREAT != 0 && fl & libc::O_DIRECTORY != 0 {
+        return Err(EINVAL); // (kernels before 6.4 would create a file, then fail)
+    }
+    if fl & (libc::O_CREAT | libc::O_TRUNC) != 0 && fl & libc::O_ACCMODE == libc::O_RDONLY {
+        fl = (fl & !libc::O_ACCMODE) | libc::O_RDWR; // create/truncate needs write
+    }
+    let h = match open_beneath(dir, path, fl, 0o666) {
+        // a directory opened without O_DIRECTORY for reading: open it as one
+        Err(EISDIR) => open_beneath(dir, path, libc::O_RDONLY | libc::O_DIRECTORY | (fl & libc::O_NOFOLLOW), 0)?,
+        r => r?,
+    };
+    match fstat(h) {
+        Ok(st) => Ok((h, ft_of_mode(st.st_mode) == FT_DIRECTORY)),
+        Err(e) => {
+            close(h);
+            Err(e)
+        }
     }
 }
 
@@ -139,6 +261,11 @@ impl Fs {
                                           rights: (RIGHTS_ALL, RIGHTS_ALL) });
         }
         Fs { fds }
+    }
+
+    /// The preopened directories: (host descriptor, guest name).
+    pub fn preopens(&self) -> impl Iterator<Item = (i32, &[u8])> {
+        self.fds.values().filter_map(|f| f.preopen.as_deref().map(|n| (f.host, n)))
     }
 
     fn get(&self, fd: u32) -> Result<&Fd, u64> {
@@ -161,26 +288,6 @@ impl Fs {
         Ok(Ok(v))
     }
 
-    /// Open the parent of `path` beneath `dir`; returns (parent fd, last component).
-    fn parent(dir: i32, path: &[u8]) -> Result<(i32, Vec<u8>), u64> {
-        let trimmed: &[u8] = {
-            let mut e = path.len();
-            while e > 1 && path[e - 1] == b'/' {
-                e -= 1;
-            }
-            &path[..e]
-        };
-        let (head, last) = match trimmed.iter().rposition(|&c| c == b'/') {
-            Some(i) => (&trimmed[..i.max(1)], &trimmed[i + 1..]),
-            None => (&b"."[..], trimmed),
-        };
-        if last.is_empty() || last == b"." || last == b".." {
-            return Err(if last.is_empty() { ENOTCAPABLE } else { EPERM });
-        }
-        let pfd = open_beneath(dir, head, libc::O_PATH | libc::O_DIRECTORY, 0)?;
-        Ok((pfd, last.to_vec()))
-    }
-
     fn filestat(st: &libc::stat) -> [u8; 64] {
         let mut b = [0u8; 64];
         b[0..8].copy_from_slice(&(st.st_dev as u64).to_le_bytes());
@@ -193,11 +300,6 @@ impl Fs {
         b[48..56].copy_from_slice(&ns(st.st_mtime, st.st_mtime_nsec).to_le_bytes());
         b[56..64].copy_from_slice(&ns(st.st_ctime, st.st_ctime_nsec).to_le_bytes());
         b
-    }
-
-    fn fstat(fd: i32) -> Result<libc::stat, u64> {
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe { libc::fstat(fd, &mut st) } != 0 { Err(last_err()) } else { Ok(st) }
     }
 
     fn times(atim: u64, mtim: u64, fl: u64) -> Result<[libc::timespec; 2], u64> {
@@ -280,25 +382,8 @@ impl Fs {
                 if fdflags & 4 != 0 { fl |= libc::O_NONBLOCK; }
                 if fdflags & 16 != 0 { fl |= libc::O_SYNC; }
                 if dirflags & 1 == 0 { fl |= libc::O_NOFOLLOW; }
-                if fl & (libc::O_CREAT | libc::O_TRUNC) != 0 && fl & libc::O_ACCMODE == libc::O_RDONLY {
-                    fl = (fl & !libc::O_ACCMODE) | libc::O_RDWR; // create/truncate needs write
-                }
-                let h = match open_beneath(dir, &p, fl, 0o666) {
-                    Ok(h) => h,
-                    // a directory opened without O_DIRECTORY for reading: open it as one
-                    Err(e) if e == EISDIR => tri!(open_beneath(dir, &p, libc::O_RDONLY | libc::O_DIRECTORY
-                                                               | (fl & libc::O_NOFOLLOW), 0)),
-                    Err(e) => return Ok(Some(e)),
-                };
-                let st = match Self::fstat(h) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        close(h);
-                        return Ok(Some(e));
-                    }
-                };
-                let n = self.new_fd(Fd { host: h, dir: ft_of_mode(st.st_mode) == FT_DIRECTORY, preopen: None,
-                                         rights: (base, inh) });
+                let (h, is_dir) = tri!(open_at(dir, &p, fl));
+                let n = self.new_fd(Fd { host: h, dir: is_dir, preopen: None, rights: (base, inh) });
                 m.put32(a32(8), n)?;
                 SUCCESS
             }
@@ -425,7 +510,7 @@ impl Fs {
             }
             "fd_fdstat_get" => {
                 let e = tri!(self.get(fd));
-                let st = tri!(Self::fstat(e.host));
+                let st = tri!(fstat(e.host));
                 let fl = unsafe { libc::fcntl(e.host, libc::F_GETFL) };
                 let mut flags = 0u16;
                 if fl & libc::O_APPEND != 0 { flags |= 1; }
@@ -457,7 +542,7 @@ impl Fs {
                 }
             }
             "fd_filestat_get" => {
-                let st = tri!(Self::fstat(tri!(self.get(fd)).host));
+                let st = tri!(fstat(tri!(self.get(fd)).host));
                 m.write(a32(1), &Self::filestat(&st))?;
                 SUCCESS
             }
@@ -498,40 +583,26 @@ impl Fs {
             "path_filestat_get" => {
                 let dir = tri!(self.dir(fd));
                 let p = path!(a32(2), a32(3));
-                let nofollow = if a32(1) & 1 == 0 { libc::O_NOFOLLOW } else { 0 };
-                let h = tri!(open_beneath(dir, &p, libc::O_PATH | nofollow, 0));
-                let st = Self::fstat(h);
-                close(h);
-                m.write(a32(4), &Self::filestat(&tri!(st)))?;
+                let st = tri!(stat_at(dir, &p, a32(1) & 1 != 0));
+                m.write(a32(4), &Self::filestat(&st))?;
                 SUCCESS
             }
             "path_filestat_set_times" => {
                 let dir = tri!(self.dir(fd));
                 let p = path!(a32(2), a32(3));
                 let ts = tri!(Self::times(a64(4), a64(5), a64(6)));
-                let (pfd, last) = tri!(Self::parent(dir, &p));
-                let c = CString::new(last).unwrap();
-                let fl = if a32(1) & 1 == 0 { libc::AT_SYMLINK_NOFOLLOW } else { 0 };
-                let r = unsafe { libc::utimensat(pfd, c.as_ptr(), ts.as_ptr(), fl) };
-                let e = if r != 0 { last_err() } else { SUCCESS };
-                close(pfd);
-                e
+                tri!(set_times_at(dir, &p, a32(1) & 1 != 0, &ts));
+                SUCCESS
             }
             "path_create_directory" | "path_unlink_file" | "path_remove_directory" => {
                 let dir = tri!(self.dir(fd));
                 let p = path!(a32(1), a32(2));
-                let (pfd, last) = tri!(Self::parent(dir, &p));
-                let c = CString::new(last).unwrap();
-                let r = unsafe {
-                    match f {
-                        "path_create_directory" => libc::mkdirat(pfd, c.as_ptr(), 0o777),
-                        "path_unlink_file" => libc::unlinkat(pfd, c.as_ptr(), 0),
-                        _ => libc::unlinkat(pfd, c.as_ptr(), libc::AT_REMOVEDIR),
-                    }
-                };
-                let e = if r != 0 { last_err() } else { SUCCESS };
-                close(pfd);
-                e
+                tri!(match f {
+                    "path_create_directory" => mkdir_at(dir, &p),
+                    "path_unlink_file" => unlink_at(dir, &p),
+                    _ => rmdir_at(dir, &p),
+                });
+                SUCCESS
             }
             "path_rename" | "path_link" => {
                 let link = f == "path_link";
@@ -541,53 +612,24 @@ impl Fs {
                     (fd, a32(1), a32(2), a32(3), a32(4), a32(5))
                 };
                 let (od, nd) = (tri!(self.dir(ofd)), tri!(self.dir(nfd)));
-                let (opath, npath) = (path!(op, on), path!(np, nn));
-                let (p1, l1) = tri!(Self::parent(od, &opath));
-                let (p2, l2) = match Self::parent(nd, &npath) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        close(p1);
-                        return Ok(Some(e));
-                    }
-                };
-                let (c1, c2) = (CString::new(l1).unwrap(), CString::new(l2).unwrap());
-                let r = unsafe {
-                    if link {
-                        libc::linkat(p1, c1.as_ptr(), p2, c2.as_ptr(), 0)
-                    } else {
-                        libc::renameat(p1, c1.as_ptr(), p2, c2.as_ptr())
-                    }
-                };
-                let e = if r != 0 { last_err() } else { SUCCESS };
-                close(p1);
-                close(p2);
-                e
+                let (old, new) = (path!(op, on), path!(np, nn));
+                tri!(if link { link_at(od, &old, nd, &new) } else { rename_at(od, &old, nd, &new) });
+                SUCCESS
             }
             "path_symlink" => {
                 let target = path!(a32(0), a32(1));
                 let dir = tri!(self.dir(a32(2)));
                 let p = path!(a32(3), a32(4));
-                let (pfd, last) = tri!(Self::parent(dir, &p));
-                let (t, c) = (CString::new(target).unwrap(), CString::new(last).unwrap());
-                let r = unsafe { libc::symlinkat(t.as_ptr(), pfd, c.as_ptr()) };
-                let e = if r != 0 { last_err() } else { SUCCESS };
-                close(pfd);
-                e
+                tri!(symlink_at(&target, dir, &p));
+                SUCCESS
             }
             "path_readlink" => {
                 let dir = tri!(self.dir(fd));
                 let p = path!(a32(1), a32(2));
-                let (pfd, last) = tri!(Self::parent(dir, &p));
-                let c = CString::new(last).unwrap();
-                let mut buf = vec![0u8; (a32(4) as usize).min(MAX_PATH)];
-                let r = unsafe { libc::readlinkat(pfd, c.as_ptr(), buf.as_mut_ptr() as _, buf.len()) };
-                let e = if r < 0 { last_err() } else { SUCCESS };
-                close(pfd);
-                if r >= 0 {
-                    m.write(a32(3), &buf[..r as usize])?;
-                    m.put32(a32(5), r as u32)?;
-                }
-                e
+                let t = tri!(readlink_at(dir, &p, a32(4) as usize));
+                m.write(a32(3), &t)?;
+                m.put32(a32(5), t.len() as u32)?;
+                SUCCESS
             }
             _ => return Ok(None),
         };
@@ -597,7 +639,7 @@ impl Fs {
 
 /// Every entry of a directory, in the order the kernel lists it: (inode, WASI type,
 /// name). `.` and `..` included, as wasmtime lists them.
-fn read_dir(dirfd: i32) -> Result<Vec<(u64, u8, Vec<u8>)>, u64> {
+pub fn read_dir(dirfd: i32) -> Result<Vec<(u64, u8, Vec<u8>)>, u64> {
     let d = unsafe { libc::fcntl(dirfd, libc::F_DUPFD_CLOEXEC, 0) };
     if d < 0 {
         return Err(last_err());

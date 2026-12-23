@@ -36,6 +36,7 @@ mod sha256;
 mod threads;
 mod transport;
 mod wasi;
+mod wasi2;
 mod worker;
 mod wpu;
 
@@ -113,6 +114,12 @@ impl Host for Hosted {
         match self {
             Hosted::InProc(w) => w.call(idx, args, mem),
             Hosted::Worker(h, _) => h.call(idx, args, mem),
+        }
+    }
+    fn resume(&mut self, at: &[u64], mem: &mut Mem) -> HostResult {
+        match self {
+            Hosted::InProc(w) => w.resume(at, mem),
+            Hosted::Worker(h, _) => h.resume(at, mem),
         }
     }
 }
@@ -273,7 +280,7 @@ fn cmd_run(wpu: Arc<Wpu>, mut a: Vec<String>) -> Result<u8, String> {
     argv.extend(a[1..].iter().cloned());
     let t0 = Instant::now();
     let (mut p, mut host) = launch(&wpu, img, ctx, lim, Spec { args: argv, env, stdin, fixed, dirs }, Out::Inherit)?;
-    let o = p.call_export("_start", &[], fuel, &mut host)?;
+    let o = p.run_main(fuel, &mut host)?;
     let dt = t0.elapsed();
     let memops = host.memops();
     host.finish();
@@ -355,7 +362,7 @@ fn tenant_run(wpu: &Arc<Wpu>, dir: &str, t: &Tenant, ctx: u32) -> Result<Run, St
 impl Run {
     fn go(&mut self, fuel: Option<u64>) -> Result<(), String> {
         let t0 = Instant::now();
-        let o = self.p.call_export("_start", &[], fuel, self.host.as_mut().unwrap())?;
+        let o = self.p.run_main(fuel, self.host.as_mut().unwrap())?;
         self.seconds = t0.elapsed().as_secs_f64();
         self.result = result_key(&o);
         Ok(())
@@ -448,7 +455,7 @@ fn cmd_bench(wpu: Arc<Wpu>, dir: &str) -> Result<u8, String> {
         let (mut p, mut host) = launch(&wpu, img, 0, Limits { max_pages: 1, ..Limits::default() }, spec, Out::Discard)?;
         let c0 = p.cycles();
         let t0 = Instant::now();
-        let o = p.call_export("_start", &[], None, &mut host)?;
+        let o = p.run_main(None, &mut host)?;
         let dt = t0.elapsed().as_secs_f64();
         host.finish();
         let core = (p.cycles() - c0) as f64 / 100e6;

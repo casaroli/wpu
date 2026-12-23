@@ -59,6 +59,15 @@ impl WorkerHost {
 
 impl Host for WorkerHost {
     fn call(&mut self, idx: u32, args: &[u64], mem: &mut Mem) -> HostResult {
+        self.ask(Req::Call(idx, args), mem)
+    }
+    fn resume(&mut self, at: &[u64], mem: &mut Mem) -> HostResult {
+        self.ask(Req::Memory(at), mem)
+    }
+}
+
+impl WorkerHost {
+    fn ask(&mut self, req: Req, mem: &mut Mem) -> HostResult {
         let pid = self.child.id() as i32;
         let alive = move || unsafe {
             // exited (even unreaped)? WNOWAIT leaves it for `Child::wait`
@@ -66,44 +75,62 @@ impl Host for WorkerHost {
             libc::waitid(libc::P_PID, pid as libc::id_t, &mut si,
                          libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) == 0 && si.si_pid() == 0
         };
-        match call(&self.mb, self.has_slice, &mut self.memops, idx, args, mem, &alive, &mut |_| {}) {
+        match ask(&self.mb, self.has_slice, &mut self.memops, req, mem, &alive, &mut |_| {}) {
             Some(r) if self.alive() => r,
             _ => self.died(),
         }
     }
 }
 
-/// Hand host call `idx` to the other side of mailbox `mb` and serve its memory
-/// requests until it answers. None: the other side is gone (`alive` said so).
-/// `idle` runs every 10 ms while the call waits for the other side (it may park the
-/// program, D-072).
-pub fn call(mb: &Shared, has_slice: bool, memops: &mut u64, idx: u32, args: &[u64], mem: &mut Mem,
-            alive: &dyn Fn() -> bool, idle: &mut dyn FnMut(&mut Mem)) -> Option<HostResult> {
-    if args.len() > mbox::MAX_ARGS {
-        return Some(HostResult::Trap(trap::IMPORT_DENIED));
-    }
-    {
+/// What the broker asks the other side of the mailbox.
+pub enum Req<'a> {
+    /// serve host call `idx` with these arguments
+    Call(u32, &'a [u64]),
+    /// go on with the call that answered `HostResult::Guest`: the addresses of the
+    /// blocks it asked for
+    Memory(&'a [u64]),
+}
+
+/// Hand `req` to the other side of mailbox `mb` and serve its memory requests until it
+/// answers. None: the other side is gone (`alive` said so). `idle` runs every 10 ms
+/// while the call waits for the other side (it may park the program, D-072).
+pub fn ask(mb: &Shared, has_slice: bool, memops: &mut u64, req: Req, mem: &mut Mem,
+           alive: &dyn Fn() -> bool, idle: &mut dyn FnMut(&mut Mem)) -> Option<HostResult> {
+    let (post, idx) = {
         let m = mb.m();
-        m.idx = idx;
-        m.nargs = args.len() as u32;
-        m.args[..args.len()].copy_from_slice(args);
+        let post = match req {
+            Req::Call(_, args) if args.len() > mbox::MAX_ARGS => return Some(HostResult::Trap(trap::IMPORT_DENIED)),
+            Req::Call(idx, args) => {
+                m.idx = idx;
+                m.nargs = args.len() as u32;
+                m.args[..args.len()].copy_from_slice(args);
+                mbox::CALL
+            }
+            Req::Memory(at) => {
+                let n = at.len().min(mbox::MAX_RESULTS);
+                m.results[..n].copy_from_slice(&at[..n]);
+                m.nres = n as u32;
+                mbox::ALLOCATED
+            }
+        };
         m.mem_size = mem.size();
         let t = std::time::Instant::now();
         m.direct = (has_slice && mem.direct()) as u32;
         mem.prof_add(2, t);
         m.dirty = 0;
         m.nw = 0;
-    }
+        (post, m.idx)
+    };
     let prof = mem.profiling();
     let (t_post, mut memop_ns) = (std::time::Instant::now(), 0u64);
     crate::mark::mark(crate::mark::M::Post, idx as u64, 0);
-    mb.post(mbox::CALL);
-    loop {
-        match mb.wait_tick(&[mbox::MEMOP, mbox::DONE], alive, 10, &mut || idle(mem)) {
+    mb.post(post);
+    let answer = loop {
+        match mb.wait_tick(&[mbox::MEMOP, mbox::DONE, mbox::ALLOC], alive, 10, &mut || idle(mem)) {
             None => return None,
-            Some(mbox::DONE) => {
+            Some(s @ (mbox::DONE | mbox::ALLOC)) => {
                 crate::mark::mark(crate::mark::M::Done, idx as u64, 0);
-                break;
+                break s;
             }
             Some(_) => {
                 // a memory request: within the call's memory, at most the data area
@@ -121,7 +148,7 @@ pub fn call(mb: &Shared, has_slice: bool, memops: &mut u64, idx: u32, args: &[u6
                 memop_ns += t_op.elapsed().as_nanos() as u64;
             }
         }
-    }
+    };
     let m = mb.m();
     if prof {
         let total = t_post.elapsed().as_nanos() as u64;
@@ -140,8 +167,12 @@ pub fn call(mb: &Shared, has_slice: bool, memops: &mut u64, idx: u32, args: &[u6
             }
         }
     }
+    let results = |m: &mbox::Mbox| Results::from_slice(&m.results[..(m.nres as usize).min(mbox::MAX_RESULTS)]);
+    if answer == mbox::ALLOC {
+        return Some(HostResult::Guest(results(m)));
+    }
     let r = match m.status {
-        mbox::R_OK => HostResult::Ok(Results::from_slice(&m.results[..(m.nres as usize).min(mbox::MAX_RESULTS)])),
+        mbox::R_OK => HostResult::Ok(results(m)),
         mbox::R_EXIT => HostResult::Exit(m.code),
         _ => HostResult::Trap(m.code),
     };

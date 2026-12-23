@@ -170,6 +170,8 @@ pub fn main(a: Vec<String>) -> Result<u8, String> {
     argv.extend(a[1..].iter().cloned());
     let env: Vec<(String, String)> = std::env::vars().collect();
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    // (isatty needs an ioctl, which the sandbox refuses)
+    let tty = [0, 1, 2].map(|fd| unsafe { libc::isatty(fd) } == 1);
     let pre = sandbox(&cwd)?;
     let sink = |fd: i32| -> crate::wasi::Sink {
         Box::new(move |b: &[u8]| {
@@ -188,6 +190,7 @@ pub fn main(a: Vec<String>) -> Result<u8, String> {
     let mut w = Wasi::new(argv, env, Vec::new(), sink(1), sink(2));
     w.stdin_fd = Some(0); // live, as a native program reads it
     w.fs = Some(crate::fs::Fs::new(vec![crate::fs::Preopen { guest: ".".into(), host_fd: pre }]));
+    w.p2.tty = tty;
     w.bind_names(&imports);
     let sock = s.as_raw_fd();
     if nslots == 1 {

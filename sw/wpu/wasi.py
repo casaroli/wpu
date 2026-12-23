@@ -362,12 +362,12 @@ def _status(img, results) -> int:
     return 1 if img.component is not None and results and results[0] & 0xFF else 0
 
 
-def run_model(module: bytes, wasi: Wasi, max_pages: int = 256, **kw) -> int:
+def run_model(module, wasi: Wasi, max_pages: int = 256, **kw) -> int:
     """Run a wasip1 command (its `_start`) or a WASI 0.2 program (wasi:cli/run) on
-    the reference model; returns the exit status."""
+    the reference model; returns the exit status. `module`: Wasm, or an Image."""
     from .convert import convert
     from .model import Context
-    img = convert(module)
+    img = convert(bytes(module)) if isinstance(module, (bytes, bytearray)) else module
     by = {f"{im.module}.{im.name}": im.wasm_index for im in img.imports}
     ctx = Context(img, imports={by[k]: f for k, f in _grants(img, wasi).items()},
                   max_pages=max_pages, **kw)

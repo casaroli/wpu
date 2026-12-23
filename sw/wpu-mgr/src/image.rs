@@ -37,6 +37,15 @@ pub struct Export {
     pub index: u32,
 }
 
+/// A WASI 0.2 program (R3): the program module of a component.
+#[derive(Debug, Clone)]
+pub struct Component {
+    /// the export that is wasi:cli/run
+    pub run: String,
+    /// its cabi_realloc's index, if it has one: (i32, i32, i32, i32) -> i32
+    pub realloc: Option<u32>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Image {
     pub code: Vec<u8>,
@@ -58,6 +67,7 @@ pub struct Image {
     pub esegs: Vec<Vec<(u32, u16)>>,
     pub exports: Vec<Export>,
     pub start: Option<u32>,
+    pub component: Option<Component>,
 }
 
 /// Mask of a value of type `t` in a 64-bit slot.
@@ -124,6 +134,7 @@ impl Image {
             return Err(format!("unsupported image format version {ver}"));
         }
         let mut img = Image::default();
+        let mut comp = None;
         for _ in 0..nsec {
             let sid = r.u32()?;
             let n = r.u32()? as usize;
@@ -207,6 +218,7 @@ impl Image {
                     }
                 }
                 S_START => img.start = Some(s.u32()?),
+                S_COMPONENT => comp = Some((s.str()?, s.str()?)),
                 _ => {} // pc map, custom sections: debugging only
             }
         }
@@ -214,6 +226,19 @@ impl Image {
             if t.params.len() > 255 || t.results.len() > 15 {
                 return Err(format!("type {i}: too many params/results"));
             }
+        }
+        if let Some((run, realloc)) = comp {
+            let of = |name: &str| img.export_func(name).and_then(|i| Some((i, img.func(i)?.1)));
+            match of(&run) {
+                Some((_, t)) if t.params.is_empty() && t.results == [I32] => {}
+                _ => return Err(format!("component: no export {run} that returns an i32")),
+            }
+            let realloc = match (realloc.is_empty(), of(&realloc)) {
+                (true, _) => None,
+                (_, Some((i, t))) if t.params == [I32; 4] && t.results == [I32] => Some(i),
+                _ => return Err(format!("component: {realloc} is not a realloc")),
+            };
+            img.component = Some(Component { run, realloc });
         }
         Ok(img)
     }

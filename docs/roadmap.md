@@ -52,7 +52,7 @@ timeline
 | **R1** | Memory in DDR, profile v1, floats, WASI p1, native manager, `./prog.wasm`, swapping | **done** |
 | **R2** | Threads on one core: atomics, wait/notify, wasi-threads (VERSION 9, 10) | **done** |
 | — | Isolation between programs on a shared core: slots in the core, the save engine (D-089 to D-093, VERSION 11, 12) | **done** (board; simulation, proof and 83 mutants, 23 Dec) |
-| R3 | Component model, WASI 0.2/0.3, signals | **next** |
+| R3 | Component model, WASI 0.2/0.3, signals | **under way**: WASI 0.2 programs run ([r3.md](r3.md) §4); compositions next |
 | R4 | Several cores | planned |
 | R5 | Clock: 250–300 MHz | planned |
 | R6 | AWS EC2 F2 instances (D-094) | planned |

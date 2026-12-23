@@ -59,7 +59,7 @@ class Wasi2(Wasi):
         self.call: Callable[[str, list[int]], list[int]] | None = None
         self.handles: list = [None]          # 0 is never a handle
         self.free: list[int] = []
-        self.stdin_closed = False
+        self.in_realloc = False             # the program's cabi_realloc runs (D-095)
 
     def bind(self, memory, call=None) -> None:
         super().bind(memory)
@@ -76,6 +76,8 @@ class Wasi2(Wasi):
         key = f"{iface}.{name}"
 
         def host(args: list[int]) -> list[int]:
+            if self.in_realloc:             # cabi_realloc may not leave its component
+                raise AbiTrap(f"{key} called from cabi_realloc")
             self.calls[key] = self.calls.get(key, 0) + 1
             r = f(self, *args)
             return [] if r is None else [r]
@@ -107,7 +109,11 @@ class Wasi2(Wasi):
         """cabi_realloc(0, 0, align, size) in the program (D-095)."""
         if self.call is None:
             raise AbiTrap("the program cannot be called (no realloc)")
-        p = self.call(self.realloc_name, [0, 0, align, size])[0] & 0xFFFF_FFFF
+        self.in_realloc = True
+        try:
+            p = self.call(self.realloc_name, [0, 0, align, size])[0] & 0xFFFF_FFFF
+        finally:
+            self.in_realloc = False
         if p % align or p + size > self.mem.size():
             raise AbiTrap(f"cabi_realloc gave {p:#x} for {size} bytes (align {align})")
         return p
@@ -121,9 +127,13 @@ class Wasi2(Wasi):
         """A list of fixed-size elements, already laid out."""
         return self.put_bytes(b"".join(elems), align)[0], len(elems)
 
-    def strings(self, items: list[bytes]) -> list[bytes]:
-        """Each string in the program's memory, as its (ptr, len) pair."""
-        return [struct.pack("<II", *self.put_bytes(s)) for s in items]
+    def put_strings(self, items: list[bytes], per: int = 1) -> tuple[int, int]:
+        """A list of strings, `per` to an element: the list is allocated first, then
+        its strings in order (the canonical ABI's order)."""
+        p = self.alloc(4, 8 * len(items))
+        for i, x in enumerate(items):
+            self.mem.put(p + 8 * i, "II", *self.put_bytes(x))
+        return p, len(items) // per
 
     def stream_error(self, ret: int, at: int, closed: bool = True) -> None:
         self.mem.put(ret, "B", ERR)
@@ -146,18 +156,13 @@ fn = _p2(P2)
 # ---------------------------------------------------------------------- wasi:cli
 @fn("wasi:cli/environment", "get-arguments")
 def _get_arguments(w: Wasi2, ret):
-    p, n = w.put_list(w.strings(w.args), 4)
-    w.mem.put(ret, "II", p, n)
+    w.mem.put(ret, "II", *w.put_strings(w.args))
 
 
 @fn("wasi:cli/environment", "get-environment")
 def _get_environment(w: Wasi2, ret):
-    pairs = []
-    for kv in w.env:
-        k, _, v = kv.partition(b"=")
-        pairs.append(b"".join(w.strings([k, v])))
-    p, n = w.put_list(pairs, 4)
-    w.mem.put(ret, "II", p, n)
+    kv = [x.partition(b"=") for x in w.env]
+    w.mem.put(ret, "II", *w.put_strings([s for k, _, v in kv for s in (k, v)], 2))
 
 
 @fn("wasi:cli/environment", "initial-cwd")

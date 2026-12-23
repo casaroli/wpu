@@ -1,4 +1,4 @@
-# WASI preview 1 on the WPU (R1)
+# WASI on the WPU: preview 1 (R1) and 0.2 (R3)
 
 Unmodified programs built for `wasm32-wasip1` run on the WPU: an ordinary C program
 built with wasi-sdk at default flags, and an ordinary Rust program built with cargo.
@@ -39,6 +39,36 @@ functions and their behaviour are the same.
 | file system | `fd_prestat_*`, `path_*`, `fd_readdir`, `fd_pread`/`pwrite`/`seek`/`filestat_*`, ... | native manager, in the tenant's sandboxed worker (`docs/mgr.md`): preopened directories (`--dir`, `--dir-ro`); the Python manager has none (BADF / NOTCAPABLE) |
 | time, random | `clock_time_get`, `clock_res_get`, `random_get` | can be replaced by deterministic sources (tests) |
 | scheduling, exit | `sched_yield`, `poll_oneoff` (clock subscriptions only), `proc_exit`, `proc_raise` (NOSYS) | |
+
+## WASI 0.2 (R3, D-095, D-096)
+
+Programs built for `wasm32-wasip2` (Rust `cargo build --target wasm32-wasip2`, C with
+wasi-sdk `--target=wasm32-wasip2`) are components. They run the same way,
+`./prog.wasm`, and print what they print under Wasmtime. The design is in
+[r3.md](r3.md).
+
+- **Conversion.** `sw/wpu/component.py` takes the program module out of the component,
+  checks its canonical options, and the image notes its two entry points: the
+  `wasi:cli/run` export and the module's `cabi_realloc`.
+- **The run's end.** `wasi:cli/run` returns a `result`: Ok exits with 0, Err with 1.
+  `exit` and `exit-with-code` end the program as `proc_exit` does.
+- **Results in the program's memory.** A function that returns a list or string asks
+  the manager for memory; the manager calls the program's `cabi_realloc` in the
+  stopped context (a nested call, D-095) and the function writes there. As the
+  canonical ABI says, a list is allocated before its strings, and an import called
+  from `cabi_realloc` traps.
+- **Traps.** A bad handle, a pointer out of the memory or misaligned, and a string
+  that is not UTF-8 trap `UNREACHABLE`, where preview 1 answers with an errno.
+
+| Interface | Served | Notes |
+|---|---|---|
+| `wasi:cli` | arguments, environment, exit, stdio, terminals | `wpu-run`: a terminal if the stream is one |
+| `wasi:io` | streams, `poll`, errors | writes are made at once, so a flush has nothing left to do; a file's error comes back with the write that failed |
+| `wasi:clocks`, `wasi:random` | all | |
+| `wasi:filesystem` | all | the native manager only (`fs.rs`'s sandboxed operations); the Python manager has no preopened directories |
+| `wasi:sockets`, `wasi:http` | no | a call traps `IMPORT_DENIED` |
+
+Any 0.2.x version of an interface is served: its minor versions only add.
 
 ## Floats
 
@@ -106,9 +136,8 @@ model.
 
 ## Limits (to do)
 
-- No file system: preopens and `path_*` come next, backed by a directory per tenant.
+- The Python manager has no file system; the native one has ([mgr.md](mgr.md)).
 - The bytes WASI writes into linear memory are not in the host-call log, so replay
   of a WASI program is not exact yet (D-019).
 - Memory access goes through the host port, one 32-bit word per transaction. Direct
   DDR access from the manager is the R1 follow-up (`roadmap.md` §4).
-- The manager is Python. The native manager is the last R1 item.

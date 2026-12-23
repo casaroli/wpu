@@ -1,13 +1,15 @@
 //! WASI preview 1 (wasi_snapshot_preview1), as sw/wpu/wasi.py has it: arguments,
 //! environment, stdin/stdout/stderr, clocks, random bytes, sched_yield, poll_oneoff
-//! on clocks, proc_exit. No file system yet (D-065: it comes next, here only).
-//! Unknown functions are not granted: calling one traps IMPORT_DENIED in hardware.
+//! on clocks, proc_exit; the file system is fs.rs's. WASI 0.2's functions (R3) are in
+//! wasi2.rs, on the same state. Unknown functions are not granted: calling one traps
+//! IMPORT_DENIED in hardware.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::image::Image;
 use crate::guest::{Fault, GuestMem};
+use crate::wasi2::Served;
 use crate::wpu::{Host, HostResult, Mem, Results};
 
 pub const MODULE: &str = "wasi_snapshot_preview1";
@@ -57,6 +59,8 @@ pub struct Wasi {
     /// preopened directories and open files (workers only; None: no file system)
     pub fs: Option<crate::fs::Fs>,
     pub calls: HashMap<&'static str, u64>,
+    /// what WASI 0.2 programs have besides (R3)
+    pub p2: crate::wasi2::State,
     start: Instant,
     /// poll_oneoff leaves its sleep in `nap` instead of sleeping (threads, R2: the
     /// caller sleeps without holding the Wasi others use)
@@ -70,7 +74,8 @@ impl Wasi {
             args: args.into_iter().map(String::into_bytes).collect(),
             env: env.into_iter().map(|(k, v)| format!("{k}={v}").into_bytes()).collect(),
             stdin, stdin_pos: 0, stdin_fd: None, stdout, stderr, clock: None, random: None,
-            bound: HashMap::new(), fs: None, calls: HashMap::new(), start: Instant::now(),
+            bound: HashMap::new(), fs: None, calls: HashMap::new(), p2: Default::default(),
+            start: Instant::now(),
             defer_sleep: false, nap: None,
         }
     }
@@ -90,19 +95,35 @@ impl Wasi {
     pub fn bind_names(&mut self, names: &[(u32, String)]) {
         self.bound.clear();
         for (idx, n) in names {
-            if let Some(f) = FUNCS.iter().find(|f| **f == n.as_str()) {
+            if let Some(f) = FUNCS.iter().chain(crate::wasi2::FUNCS).find(|f| **f == n.as_str()) {
                 self.bound.insert(*idx, f);
             }
         }
     }
 
-    /// The image's WASI imports: (host-call index, function name).
+    /// The image's WASI imports that are served: (host-call index, function name; a
+    /// WASI 0.2 function's as in `wasi2::FUNCS`).
     pub fn imports_of(img: &Image) -> Vec<(u32, String)> {
-        img.imports.iter().filter(|im| im.module == MODULE && FUNCS.contains(&im.name.as_str()))
-            .map(|im| (im.wasm_index, im.name.clone())).collect()
+        img.imports.iter().filter_map(|im| {
+            let f = if im.module == MODULE {
+                FUNCS.iter().find(|f| **f == im.name).copied()
+            } else {
+                crate::wasi2::func(&im.module, &im.name)
+            };
+            f.map(|f| (im.wasm_index, f.to_string()))
+        }).collect()
     }
 
-    fn now(&self, clock_id: u64) -> u64 {
+    /// Up to `n` bytes of a stdin that is all there.
+    pub fn stdin_take(&mut self, n: usize) -> Vec<u8> {
+        let end = (self.stdin_pos + n).min(self.stdin.len());
+        let b = self.stdin[self.stdin_pos..end].to_vec();
+        self.stdin_pos = end;
+        b
+    }
+
+    /// The clock `clock_id` in ns: 0 real time, else monotonic.
+    pub fn now(&self, clock_id: u64) -> u64 {
         if clock_id == 0 {
             self.clock.unwrap_or_else(|| {
                 SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0)
@@ -208,10 +229,8 @@ impl Wasi {
                 } else {
                     let mut total = 0u32;
                     for (p, ln) in Self::iovs(m, a32(1), a32(2))? {
-                        let end = (self.stdin_pos + ln as usize).min(self.stdin.len());
-                        let chunk = self.stdin[self.stdin_pos..end].to_vec();
+                        let chunk = self.stdin_take(ln as usize);
                         m.write(p, &chunk)?;
-                        self.stdin_pos = end;
                         total += chunk.len() as u32;
                         if chunk.len() < ln as usize {
                             break;
@@ -337,7 +356,7 @@ impl Wasi {
 
 /// Random bytes from the kernel (getrandom: no file to open, so it works inside the
 /// worker's and wpu-run's sandboxes). Never answers with fewer bytes than asked.
-fn os_random(n: usize) -> Vec<u8> {
+pub fn os_random(n: usize) -> Vec<u8> {
     let mut b = vec![0u8; n];
     let mut got = 0;
     while got < n {
@@ -356,20 +375,36 @@ fn os_random(n: usize) -> Vec<u8> {
 
 impl Host for Wasi {
     fn call(&mut self, idx: u32, args: &[u64], mem: &mut Mem) -> HostResult {
-        self.serve(idx, args, mem)
+        loop {
+            match self.serve(idx, args, mem) {
+                Served::Done(r) => return r,
+                Served::Guest(l) => return self.finish2(l, mem),
+                Served::Wait(u) => crate::wasi2::wait(u),
+            }
+        }
+    }
+    fn resume(&mut self, at: &[u64], mem: &mut Mem) -> HostResult {
+        let Some(mut l) = self.p2.pending.take() else {
+            return HostResult::Fail("no call waits for memory".into());
+        };
+        l.given(at);
+        self.finish2(l, mem)
     }
 }
 
 impl Wasi {
     /// Serve host call `idx` against `mem`.
-    pub fn serve(&mut self, idx: u32, args: &[u64], mem: &mut dyn GuestMem) -> HostResult {
+    pub fn serve(&mut self, idx: u32, args: &[u64], mem: &mut dyn GuestMem) -> Served {
         let Some(&f) = self.bound.get(&idx) else {
-            return HostResult::Trap(crate::regs::trap::IMPORT_DENIED);
+            return Served::Done(HostResult::Trap(crate::regs::trap::IMPORT_DENIED));
         };
         *self.calls.entry(f).or_insert(0) += 1;
-        match self.dispatch(f, args, mem) {
+        if f.contains('#') {
+            return self.serve2(f, args, mem);
+        }
+        Served::Done(match self.dispatch(f, args, mem) {
             Ok(r) => r,
             Err(Fault) => HostResult::Ok(Results::from_slice(if f == "proc_exit" { &[] } else { &[EFAULT] })),
-        }
+        })
     }
 }

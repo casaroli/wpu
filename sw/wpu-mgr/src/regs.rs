@@ -233,4 +233,5 @@ pub mod image {
     pub const S_ELEMS: u32 = 13;
     pub const S_SEGS: u32 = 14;
     pub const S_ESEGS: u32 = 15;
+    pub const S_COMPONENT: u32 = 16;
 }
