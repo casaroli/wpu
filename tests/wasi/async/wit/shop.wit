@@ -23,3 +23,7 @@ world shelf-w {
 world order-w {
   import shelf;
 }
+/// a program whose run is async: it can be told to end
+world stay-w {
+  export wasi:cli/run@0.3.0;
+}

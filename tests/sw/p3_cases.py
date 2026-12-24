@@ -192,6 +192,7 @@ CASES: dict[str, str] = {
 
 # run lifted async: `start` gives the first callback code, `back` the ones after
 TASK = """(import "[export]wasi:cli/run@0.3.0" "[task-return]run" (func $return (param i32)))
+  (import "[export]$root" "[task-cancel]" (func $cancelled))
   (import "$root" "[thread-yield]" (func $yield (result i32)))"""
 ASYNC = """  (global $s (mut i32) (i32.const 0)) (global $k (mut i32) (i32.const 0))
   (func $timer (call $join (i32.shr_u (call $later (i64.const 2000000)) (i32.const 4)) (global.get $s)))
@@ -216,6 +217,21 @@ TASKS: dict[str, tuple[str, str]] = {
     "task-code": ("(i32.const 3)", "unreachable"),                                         # traps
 }
 NAMES = [*CASES, *TASKS]
+# A signal cancels the program's task (D-102): each prints a line, then waits for ever, and
+# is told by an event (6). Wasmtime's command line has no such thing: no case of NAMES.
+READY = f"(global.set $s (call $new)) (call $log (i32.const 1)) (call $print) {WAITING}"
+SIGNALS: dict[str, tuple[str, str]] = {
+    "sig-cancel": (READY, "(call $log (local.get 0)) (call $print) (call $cancelled) (i32.const 0)"),
+    "sig-return": (READY, "(call $log (local.get 0)) (call $print) (call $return (i32.const 0)) (i32.const 0)"),
+    # says goodbye for a while first, waiting again
+    "sig-later": (READY, f"""(call $log (local.get 0))
+      (if (i32.eq (local.get 0) (i32.const 6)) (then (call $timer) (return {WAITING})))
+      (call $tdrop (local.get 1)) (call $print) (call $cancelled) (i32.const 0)"""),
+    # takes no notice, and is never done: a second signal ends it (the board's case only)
+    "sig-deaf": (READY, f"""(if (i32.eq (local.get 0) (i32.const 1)) (then (call $tdrop (local.get 1))))
+      (call $timer) {WAITING}"""),
+    "sig-unasked": ("(call $cancelled) (i32.const 0)", "unreachable"),               # traps
+}
 # Where the manager differs from Wasmtime 52, on purpose: a wait that nothing can end
 # traps (Wasmtime waits for ever), and a task that goes on after it returned runs to
 # its end (Wasmtime's command line stops at the return, and loses what it still prints).
@@ -243,7 +259,7 @@ def all_cases(names=None, make=None, tag: str = "p3") -> dict[str, tuple[bytes, 
 
 
 def build(name: str) -> bytes:
-    src = HEAD % TASK + ASYNC % TASKS[name] if name in TASKS else HEAD % "" + SYNC % CASES[name]
+    src = HEAD % TASK + ASYNC % (TASKS | SIGNALS)[name] if name in TASKS or name in SIGNALS else HEAD % "" + SYNC % CASES[name]
     with tempfile.TemporaryDirectory() as x:
         d = Path(x)
         for f, text in WIT.items():

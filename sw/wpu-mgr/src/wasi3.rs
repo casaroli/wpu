@@ -17,7 +17,8 @@
 //!
 //! Nothing sleeps in a host call: `turn`, with no program running, moves what the host
 //! can move, and goes on with one task whose event has come, or sleeps until input
-//! comes or the next timer. If nothing could ever come, it traps.
+//! comes or the next timer. If nothing could ever come, it traps. A signal cancels the
+//! program's own task, if that can be told (signal.rs, D-102).
 //!
 //! The host functions take and return component values (canon.rs), unlike 0.2's, whose
 //! lowering is written out.
@@ -620,6 +621,8 @@ pub struct Tasks<'a> {
     /// run's status, once it has one; whether it is over
     status: Option<u32>,
     over: bool,
+    /// run's task, if a signal can cancel it and none has
+    main: Option<usize>,
 }
 
 /// What is owed to a program that is stopped in a host call which waits for the one that
@@ -635,7 +638,7 @@ enum Owe<'a> {
 impl Tasks<'_> {
     pub fn new(n: usize) -> Self {
         Tasks { list: Slab::default(), inst: (0..n).map(|_| Inst::default()).collect(), waiting: Vec::new(),
-                stack: Vec::new(), owed: Vec::new(), status: None, over: false }
+                stack: Vec::new(), owed: Vec::new(), status: None, over: false, main: None }
     }
 
     /// Whether program `p` is stopped in a host call below the one that is served.
@@ -810,6 +813,14 @@ impl<'a> Client<'a> {
     /// With no program running: one task goes on, or time passes.
     fn turn(&mut self) -> Result<(), Bad> {
         mbox::pass();
+        if let (Some(t), Some(_)) = (self.tasks.main, crate::signal::asked()) {
+            self.tasks.main = None;
+            let k = self.tasks.list.get(t)?;
+            k.cancel = true;
+            if k.wait.is_some_and(|w| w.1) && self.go(t)? {
+                return Ok(());
+            }
+        }
         for p in 0..self.comp.progs.len() {
             self.step(p)?;
         }
@@ -822,9 +833,16 @@ impl<'a> Client<'a> {
                 due = Some(due.map_or(d, |x| x.min(d)));
             }
         }
-        // (a wait that nothing can end traps)
-        let u = self.wasi.lock().unwrap().next(due).ok_or(Bad::Trap)?;
-        wasi2::wait(u);
+        let next = self.wasi.lock().unwrap().next(due);
+        let mut told = false;
+        if let Some(t) = self.tasks.main {
+            told = self.tasks.list.get(t)?.wait.is_some_and(|w| w.1);
+        }
+        match next {
+            Some(u) => wasi2::wait(u),
+            None if told => crate::signal::sleep(wasi2::WAIT_MAX),
+            None => return Err(Bad::Trap), // (a wait that nothing can end, not even a signal)
+        }
         if (self.alive)() { Ok(()) } else { Err(Bad::Over) }
     }
 
@@ -968,8 +986,10 @@ impl<'a> Client<'a> {
         let Some(c) = k.callee else {
             self.tasks.status = match v {
                 Some(Val::Case(c @ (0 | 1), _)) => Some(c),
+                None if cancelled => Some(crate::signal::ended()),
                 _ => return Err(Bad::Trap),
             };
+            self.tasks.main = None;
             return Ok(());
         };
         self.st(|s| {
@@ -1073,6 +1093,10 @@ impl<'a> Client<'a> {
         let t = self.tasks.list.add(Task { prog: p, run, callback, callee: None, caller: p, call: 0, args: Vec::new(),
                                            ret: None, storage: Vec::new(), returned: false, cancel: false,
                                            told: false, wait: None });
+        if callback.is_some() {
+            crate::signal::catch();
+            self.tasks.main = Some(t);
+        }
         self.enter(t)?;
         while !self.tasks.over {
             self.turn()?;

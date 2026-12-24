@@ -99,7 +99,7 @@ const READ_MAX: u64 = 1 << 16;
 const MAX_HANDLES: usize = 1 << 16;
 /// How long a wait lasts at most before its call is served again (whoever waits looks
 /// meanwhile whether the daemon is still there)
-const WAIT_MAX: Duration = Duration::from_secs(1);
+pub const WAIT_MAX: Duration = Duration::from_secs(1);
 
 // stream-error's cases
 const LAST_OPERATION_FAILED: u32 = 0;
@@ -143,7 +143,7 @@ pub fn wait(u: Until) {
         Some(fd) => {
             input_ready(fd, d.as_nanos().div_ceil(1_000_000) as i32);
         }
-        None => std::thread::sleep(d),
+        None => crate::signal::sleep(d),
     }
 }
 

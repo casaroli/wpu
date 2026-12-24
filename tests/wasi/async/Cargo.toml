@@ -1,5 +1,5 @@
 [workspace]
-members = ["shelf", "order"]
+members = ["shelf", "order", "stay"]
 resolver = "3"
 
 [profile.release]

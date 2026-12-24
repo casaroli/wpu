@@ -65,10 +65,9 @@ This is a research prototype.
 
 **Under way: the component model (R3).** WASI 0.2 and 0.3 programs run, and
 so do components made of several programs, each in a hardware context of its own,
-that call each other's async functions ([docs/r3.md](docs/r3.md)). Signals come
-next, then several cores (R4), a faster clock (R5) and the WPU on AWS F2
-instances (R6). See
-[the roadmap](docs/roadmap.md).
+that call each other's async functions, and SIGTERM ends a program cleanly
+([docs/r3.md](docs/r3.md)). Next come several cores (R4), a faster clock (R5) and
+the WPU on AWS F2 instances (R6). See [the roadmap](docs/roadmap.md).
 
 ## Start here
 

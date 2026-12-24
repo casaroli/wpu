@@ -102,3 +102,22 @@ def test_calls_between_programs(tmp_path, name):
     got, want = _model(data), _wasmtime(tmp_path / "c.wasm")
     assert got[:2] == want[:2]
     assert want[0] == "trap" or len(want[1]) >= 4
+
+
+@pytest.mark.parametrize("name,sig,want", [
+    ("sig-cancel", 15, (143, [1, 1, 6])), ("sig-cancel", 2, (130, [1, 1, 6])), ("sig-return", 15, (0, [1, 1, 6])),
+    ("sig-later", 15, (143, [1, 1, 6, 1])), ("sig-unasked", 0, ("trap", [])),
+    ("sig-cancel", None, ("trap", [1])),         # no signal can come: nothing ends the wait
+])
+def test_signals(name, sig, want):
+    """A signal cancels the program's own task, which is told and ends as it likes (D-102)."""
+    out: list[bytes] = []
+    w = Wasi2(stdout=out.append)
+    if sig is not None:
+        w.signal = lambda: sig if out else 0     # (once it has printed its first line)
+    try:
+        end = compose.model(p3_cases.build(name), w).run()
+    except (TrapError, AbiTrap):
+        end = "trap"
+    b = b"".join(out)
+    assert (end, [int.from_bytes(b[i:i + 4], "little") for i in range(0, len(b), 4)]) == want

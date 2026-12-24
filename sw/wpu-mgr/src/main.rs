@@ -35,6 +35,7 @@ mod mbox;
 mod regs;
 mod sched;
 mod sha256;
+mod signal;
 mod threads;
 mod transport;
 mod wasi;

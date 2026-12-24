@@ -24,7 +24,9 @@ The gate for software-only changes to the daemon and wpu-run; the simulation
      gives bad addresses;
    - compositions (D-098): programs of one component that call each other
      (tests/sw/compose_cases.py), one at a time, and COMP_LANES at a time; with them
-     the rules of WASI 0.3's async ABI (tests/sw/p3_cases.py, p3_compose.py).
+     the rules of WASI 0.3's async ABI (tests/sw/p3_cases.py, p3_compose.py);
+   - signals (D-102, tools/board/signals.py): SIGTERM, SIGINT and SIGHUP to programs that
+     can be told, and to one that cannot.
 3. Every output and status equal to the model's (threaded programs: the status
    each program computes from its own checks; pthreads: its exact output; files.c:
    what it prints under Wasmtime); the
@@ -264,7 +266,7 @@ def board_script(cs, copies: int, nctx_hint: int, tcs, comps) -> str:
               *(f"( for c in {' '.join(list(comps)[k::4])}; do comp 9 $c; done ) &" for k in range(4)), "wait",
               f"comps='{' '.join(comps)}'", "for c in $comps; do comp 0 $c; done",
               f"for k in $(seq {COMP_LANES}); do ( for c in $comps; do comp $k $c; done ) & done"]
-    lines += ["wait",
+    lines += ["wait", "# 11. signals (D-102)", "python3 signals.py . > res/signals.txt 2>&1", "wait",
               'sudo journalctl -u wpu-mgrd --since "$since" --no-pager -o cat > res/daemon.log',
               "systemctl is-active wpu-mgrd > res/active.txt"]
     out = []
@@ -313,6 +315,13 @@ def main() -> int:
     for name, (data, *_) in comps.items():
         (stage / f"comp-{name}.wasm").write_bytes(data)
         (stage / f"comp-{name}.wasm").chmod(0o755)
+    for name in p3_cases.SIGNALS:
+        (stage / f"{name}.wasm").write_bytes(p3_cases.build(name))
+        (stage / f"{name}.wasm").chmod(0o755)
+    for prog in ("p3-stay", "spin"):
+        (stage / f"{prog}.wasm").write_bytes(wasm_of(prog).read_bytes())
+        (stage / f"{prog}.wasm").chmod(0o755)
+    (stage / "signals.py").write_bytes((ROOT / "tools/board/signals.py").read_bytes())
     want_files = {prog: wasmtime_files(prog) for prog in FILES}
     for prog in FILES:
         (stage / f"{prog}.wasm").write_bytes(wasm_of(prog).read_bytes())
@@ -407,6 +416,11 @@ def main() -> int:
             ok = rc == w if isinstance(w, int) else rc == 128 and w in err
             if not ok or f.read_bytes() != o:
                 bad.append(f"c{k} {name}: status {rc}, want {w}; {f.read_bytes()[-80:]!r} {err.strip()[-200:]}")
+
+    said = (res / "signals.txt").read_text(errors="replace").splitlines()
+    n += len([x for x in said if x.startswith(("ok ", "BAD"))])
+    if not said or not said[-1].endswith(" 0 bad"):
+        bad += [f"signals: {x}" for x in said if not x.startswith("ok ")] or ["signals: nothing said"]
 
     rings = []
     for k in range(RINGS):

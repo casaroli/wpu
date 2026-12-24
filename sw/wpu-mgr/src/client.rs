@@ -243,7 +243,10 @@ pub fn main(a: Vec<String>) -> Result<u8, String> {
     }
     match f.kind {
         daemon::K_DONE => Ok(0),
-        daemon::K_EXIT => Ok(f.code.min(255) as u8),
+        daemon::K_EXIT => {
+            crate::signal::pass_on();
+            Ok(f.code.min(255) as u8)
+        }
         daemon::K_TRAP => {
             eprintln!("{path}: trap {} at {:#x}", f.msg, f.pc);
             Ok(128)

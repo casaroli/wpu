@@ -60,6 +60,9 @@ class Wasi2(Wasi):
         self.handles: list = [None]          # 0 is never a handle
         self.free: list[int] = []
         self.in_realloc = False             # the program's cabi_realloc runs (D-095)
+        # the signal that asks the program to end, once it has come (else 0); None: none
+        # can come (D-102)
+        self.signal: Callable[[], int] | None = None
 
     def bind(self, memory, call=None) -> None:
         super().bind(memory)

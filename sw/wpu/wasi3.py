@@ -222,6 +222,8 @@ class Task:
         if self in self.inst.w.lent.values():
             raise AbiTrap("a borrowed handle kept past its call")
         self.returned = True
+        if self.inst.sched.main is self:
+            self.inst.sched.main = None
         self.returns(v, cancelled)
 
     def end(self) -> None:
@@ -240,6 +242,7 @@ class Sched:
 
     def __init__(self, parts: list[Async]):
         self.parts, self.waiting = parts, []
+        self.main: Task | None = None             # run's, if a signal can cancel it and none has
         for p in parts:
             p.sched = self
 
@@ -248,12 +251,20 @@ class Sched:
             p.step()
 
     def turn(self) -> None:
-        """With no program running: one task goes on, or time passes."""
+        """With no program running: one task goes on, or time passes. A signal cancels
+        the program's own task, if that can be told (D-102)."""
+        t = self.main
+        if t is not None and t.inst.w.signal():
+            self.main, t.cancel = None, 1
+            if t.wait is not None and t.wait.cancellable and t.go():
+                return
         self.step()
         if any(t.go() for t in list(self.waiting)):
             return
         times = [r.due for p in self.parts for _, r, _ in p.pending] + \
             [t.wait.due for t in self.waiting if t.wait.due is not None]
+        if self.main is not None and self.main.wait.cancellable:
+            times.append(time.monotonic_ns() + 10_000_000)     # (a signal may come)
         if not times:                             # (the model's stdin is all there)
             raise AbiTrap("a wait that nothing can end")
         time.sleep(max(0, min(times) - time.monotonic_ns()) / 1e9)
@@ -496,7 +507,10 @@ class Async:
     def main(self, name: str, callback: str | None, async_: bool) -> int:
         """wasi:cli/run's run: its status."""
         out: list = []
-        t = Task(self, canon.Func((), ("result", None, None), async_), lambda v, _: out.append(v[0]), callback)
+        t = Task(self, canon.Func((), ("result", None, None), async_),
+                 lambda v, cancelled: out.append(128 + self.w.signal() if cancelled else v[0]), callback)
+        if callback is not None and self.w.signal is not None:
+            self.sched.main = t
         t.begin(name, list)
         while not t.over:
             self.sched.turn()

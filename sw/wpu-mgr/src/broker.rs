@@ -129,6 +129,9 @@ pub fn ask(mb: &Shared, has_slice: bool, memops: &mut u64, req: Req, mem: &mut M
            alive: &dyn Fn() -> bool, idle: &mut dyn FnMut(&mut Mem)) -> Option<HostResult> {
     let mut alone = Others { me: 0, with: &mut |_, _| false };
     match exchange(mb, has_slice, memops, req, mem, &mut alone, alive, idle)? {
+        // (only a composition's program may be left in a call, D-101: nobody would go on
+        // with this one)
+        Answer::Host(HostResult::Leave) => Some(HostResult::Fail("a call left by its host".into())),
         Answer::Host(r) => Some(r),
         _ => Some(HostResult::Fail("not a composition".into())),
     }

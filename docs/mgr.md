@@ -238,8 +238,9 @@ with the paths the board no longer takes (memory through the mailbox).
   HALT and waits; continued: RESUME with the context's generation, and the program
   goes on where it stopped (no RTL change: HALTED + RESUME is how the debugger
   continues). A stop that comes during a host call needs nothing: the call waits in
-  the mailbox for the stopped client. Logged as `paused` / `continued`. Other
-  signals reach no Wasm program before R3 (WASI p1 has none); a fatal one ends
+  the mailbox for the stopped client. Logged as `paused` / `continued`. SIGTERM,
+  SIGINT and SIGHUP cancel the task of a WASI 0.3 program that can be told (D-102,
+  `r3.md` §8, `signal.rs`): the client's business alone. For any other program they end
   wpu-run, which ends the program as above.
 - **Privileges:** wpu-mgrd starts as root to open what needs it (the register
   window through `/dev/mem`, the zocl render node, the UIO interrupt, the socket),
