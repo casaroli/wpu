@@ -1054,7 +1054,8 @@ impl Program {
                 got[i] = b; // a thread: the main thread's memory
                 continue;
             }
-            let b = if i == P_MEM {
+            // (a program without a memory needs no buffer: a region of none, in the window)
+            let b = if i == P_MEM && self.sizes[i] > 0 {
                 match self.wpu.t.alloc_mem(self.sizes[i] as u64) {
                     Some(Ok(off)) => {
                         self.own_mem = true;
@@ -1495,6 +1496,49 @@ impl Program {
         }
         crate::mark::mark(crate::mark::M::Unpark1, c as u64, 0);
         Ok(true)
+    }
+
+    // ------------------------------------------- a composition's programs (D-098)
+    /// Into a context, if it was swapped out; false: the owner left.
+    pub fn resident(&mut self, host: &mut dyn Host) -> Result<bool, String> {
+        Ok(!self.is_parked() || self.park_in(host)?)
+    }
+
+    /// The last call returned: it may be swapped out, or called again.
+    pub fn returned(&mut self) {
+        if !self.is_parked() {
+            self.set(r::STATE, S_READY);
+        }
+    }
+
+    pub fn exported(&self, func: u32) -> bool {
+        self.img.exports.iter().any(|e| e.kind == 0 && e.index == func)
+    }
+
+    /// cabi_realloc for each of `reqs` (align << 32 | size), in a program that is not
+    /// in a call; the addresses.
+    pub fn realloc_each(&mut self, reqs: &[u64], host: &mut dyn Host) -> Result<Outcome, String> {
+        let Some(f) = self.img.component.as_ref().and_then(|c| c.realloc) else {
+            return Err("a value needs memory of a program without cabi_realloc".into());
+        };
+        let mut at = Vec::with_capacity(reqs.len());
+        for req in reqs {
+            self.nested = true; // (it may not call out, as in a host call)
+            let o = self.call_index(f, &[0, 0, req >> 32, req & 0xFFFF_FFFF], None, host);
+            self.nested = false;
+            match o? {
+                Outcome::Done(v) => at.push(v.first().copied().unwrap_or(0)),
+                o => return Ok(o),
+            }
+        }
+        Ok(Outcome::Done(at))
+    }
+
+    /// `f` on the program's memory, while it does not run (swapped out or not).
+    pub fn with_mem(&mut self, f: &mut dyn FnMut(&mut Mem)) {
+        let mut m = Mem::begin(self);
+        f(&mut m);
+        m.end();
     }
 
     /// The window offset of this program's own memory buffer (D-070), if it has one.
@@ -2368,7 +2412,10 @@ const DRAIN_CYCLES: u32 = 200_000;
 
 impl<'a> Mem<'a> {
     fn begin(p: &'a mut Program) -> Mem<'a> {
-        let size = p.reg(r::MEM);
+        let size = match &p.parked {
+            Some(pk) => pk.regs.iter().find(|x| x.0 == r::MEM).map_or(0, |x| x.1),
+            None => p.reg(r::MEM),
+        };
         let hw = p.group.as_ref().and_then(|g| g.iso.get()).and_then(|t| t.1.dom());
         Mem { p, size, direct: None, dirty: false, aside: false, hw }
     }

@@ -22,7 +22,9 @@
 //! runs as root.
 
 mod broker;
+mod canon;
 mod client;
+mod compose;
 mod daemon;
 mod fs;
 mod guest;

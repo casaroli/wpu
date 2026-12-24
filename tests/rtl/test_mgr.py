@@ -483,6 +483,96 @@ async def _daemon(dut, iso: list[str], want_swaps: bool = True):
     await bridge(body)()
 
 
+@cocotb.test()
+async def compositions(dut):
+    """Compositions (R3 step B, D-098) under the daemon: programs of one component
+    call each other through the client. Each ends as on the model; the ones over
+    random types compare both memories (compose_cases.py). Two contexts, so programs
+    of a composition are swapped (one has three), alone and beside another: programs
+    sharing the contexts, then in the core's slots (as `daemon_slots`)."""
+    import shutil
+    import threading
+    import time
+    sys.path.insert(0, str(ROOT))
+    from tests.sw import compose_cases as cc
+    from wpu import compose
+    t = await _setup(dut)
+    d = RUN / "comp"
+    shutil.rmtree(d, ignore_errors=True)
+    d.mkdir()
+    sock = d / "wpu.sock"
+    env = {"PATH": os.environ["PATH"], "WPU_SOCKET": str(sock), "WPU_NO_SANDBOX": "1"}
+    progs = {}
+    for name, (data, *want) in cc.all_cases(range(-len(cc.EDGES), 6)).items():
+        progs[name] = want
+        (d / f"{name}.wpu").write_bytes(compose.file_bytes(data))
+
+    bad: list = []
+
+    def daemon(iso, alone, beside):
+        sock.unlink(missing_ok=True)    # (the clients wait for this daemon's)
+        srv = Server(dut, t)
+        sock.unlink(missing_ok=True)    # (the one before: clients wait for this daemon's)
+        log: list[str] = []
+        p = subprocess.Popen([str(MGR), "--sim", f"127.0.0.1:{srv.port}", "daemon", "--no-irq", "--contexts", "2",
+                              "--alive", "2", "--socket", str(sock), *iso], stdin=subprocess.DEVNULL,
+                             stderr=subprocess.PIPE, text=True, env={**os.environ, "WPU_SWAP_CHECK": "1"})
+        threading.Thread(target=lambda: log.extend(ln.rstrip() for ln in p.stderr), daemon=True).start()
+
+        def run(name):
+            c = subprocess.run([str(MGR), "exec", "--stats", str(d / f"{name}.wpu")], stdin=subprocess.DEVNULL,
+                               capture_output=True, env=env, timeout=1800)
+            end, out, calls = progs[name]
+            err = c.stderr.decode()
+            dut._log.info(f"composition {name}: exit {c.returncode}; {err.strip()[-120:]}")
+            ok = c.returncode == end if isinstance(end, int) else c.returncode == 128 and end in err
+            if not ok or c.stdout != out:
+                bad.append((name, c.returncode, c.stdout, err[-300:], progs[name]))
+
+        def clients():
+            try:
+                for _ in range(600):
+                    if sock.exists():
+                        break
+                    time.sleep(0.1)
+                for name in alone:
+                    run(name)
+                # two at a time, on the same two contexts
+                ths = [threading.Thread(target=run, args=(n,)) for n in beside]
+                for x in ths:
+                    x.start()
+                for x in ths:
+                    x.join()
+            except Exception as e:      # noqa: BLE001 - reported below
+                bad.append(("clients", repr(e)))
+            finally:
+                p.terminate()
+        th = threading.Thread(target=clients)
+        th.start()
+        srv.serve()
+        th.join()
+        p.wait(timeout=60)
+        for ln in log:
+            if "swap]" not in ln and "[park]" not in ln:
+                dut._log.info(ln)
+        bad.extend(("swap", ln) for ln in log if ln.startswith("[swap]") and not ln.endswith(": ok"))
+        ends = [int(m.group(1)) for ln in log if (m := re.search(r"(\d+) calls between programs", ln))]
+        # (the daemon counts post-returns and destructors too)
+        want = [progs[n][2] for n in alone]
+        if len(ends) != len(alone) + len(beside) or any(a < w for a, w in zip(ends, want)):
+            bad.append(("calls between programs", want, ends))
+
+    def body():
+        side = ["resource", "stream", "resource"]
+        daemon(["--isolate", "off"], list(progs), side)
+        daemon(["--isolate", "slots", "--slot-len", "40000"], ["type-1", "trap"], side)
+        for b in bad:
+            dut._log.error(repr(b))
+        assert not bad
+
+    await bridge(body)()
+
+
 def _work(i: int) -> int:
     x = i
     for _ in range(16):
@@ -659,4 +749,5 @@ def test_mgr_verilator():
 
 
 # every cocotb test above, the longest first
-TESTS = ["daemon_threads", "daemon", "daemon_slots", "wasi_programs", "wasi_p2", "file_system", "demo"]
+TESTS = ["daemon_threads", "daemon", "daemon_slots", "wasi_programs", "compositions", "wasi_p2", "file_system",
+         "demo"]

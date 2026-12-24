@@ -24,6 +24,8 @@ sudo ./wpu-mgr run [--env K=V] [--stdin F|-] [--pages N] [--fuel N] [--stats] pr
 | `src/wpu.rs` | pools, shared code regions, instantiation, calls, the host-call loop, linear-memory access |
 | `src/wasi.rs` | WASI preview 1, a port of `sw/wpu/wasi.py`, over any `GuestMem` |
 | `src/wasi2.rs` | WASI 0.2 (R3, D-096): the canonical ABI's lowering, handles, streams, `poll`, the file system |
+| `src/canon.rs` | the canonical ABI for calls between programs (R3, D-098): types, lifting, lowering |
+| `src/compose.rs` | compositions (D-098): the converter's file, `wpu-run`'s side of a call between programs, the daemon's side |
 | `src/fs.rs` | the file system's operations, confined to the preopened directories, and preview 1's functions on them |
 | `src/broker.rs`, `src/mbox.rs` | the broker's side of a tenant's worker; the shared mailbox, and in it a program's gate (D-091) |
 | `src/worker.rs` | the worker process: WASI for one tenant, its sandbox, its view of memory |
@@ -113,6 +115,11 @@ memory slice, its uid) on stdin.
   The worker writes the results there, and answers DONE (or ALLOC again, if more
   blocks are left). `get-environment` is one such round trip per 16 blocks, not one
   per string.
+- **Compositions** (D-098): the worker (`wpu-run`) maps every program's memory. To call
+  another program it answers RUN (program, export, arguments) instead of DONE; the
+  daemon runs the export in that program's context and posts RAN with the results, or
+  CALL first if the program itself makes a host call: calls nest. ALLOC names the
+  program too (`r3.md` §5).
 - **Memory:** the worker maps its tenant's region (64 KiB-aligned in the buffer) from
   `/dev/mem` and closes it. The mapping is device memory, so it copies with aligned
   accesses. The broker tells it per call whether DDR is current (the drain check

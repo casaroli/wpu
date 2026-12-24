@@ -310,3 +310,41 @@ copied memory buffer would help), WALI only behind a per-syscall allowlist, off 
 default. **Answer:** WASI first, as it is the more standardized; R3 stays
 the component model with WASI 0.2/0.3, and D-056 stands (WASIX and WALI not
 planned).
+
+## Reading a program's memory (24 Dec 2026)
+
+Measured with compositions (`r3.md` §5): the manager reads a program's memory at 28 ns
+a byte (about 35 MB/s) and writes it at 0.9 ns. The buffer is mapped uncached, and the
+A53 waits for DDR on every load. It limits a program's output and every list passed
+between programs. Ways out, not tried yet:
+
+- **A second, cached and read-only mapping** of the buffer, with each line cleaned and
+  invalidated (`dc civac`, allowed in user mode) before it is read. Writes stay on the
+  uncached mapping: a cached write would put back a whole line and undo what another
+  thread of the program just stored beside it. No hardware change; needs the kernel's
+  buffer mapped twice with different attributes, which has to be checked with care.
+- **The WPU's DDR port on a coherent port** (HPC with snooping): the A53 then caches the
+  memory and the hardware keeps it right, in both directions. Costs latency on each
+  WPU miss, to be measured; a new bitstream.
+- **A copy engine beside the core**, for calls between programs only (R4).
+
+## A board with DDR on the PL, or for a radio too (24 Dec 2026)
+
+**Question:** the KR260's memory is on the ARM side, as the Ultra96's. Which board has
+DDR wired to the FPGA, and could the same board carry a radio front end?
+
+| Board | Memory on the PL | FMC | Price (Dec 2026, distributors) |
+|---|---|---|---|
+| KR260 | none | none | $405–480 |
+| ZCU104 (ZU7EV) | an empty SODIMM socket (4 GB 1Rx8 recommended: Micron MTA8ATF51264HZ-2G6B1) | one LPC, 1 transceiver | $1,790–2,030 |
+| ZCU106 (ZU7EV) | 2 GB, 64-bit, soldered | two HPC, 8 and 1 transceivers | $3,450–3,750 |
+
+- **For the WPU:** memory of its own (no Linux traffic beside it, so no contention or
+  timing seen through it), and bandwidth for several cores. The cost: the ARM reaches
+  the programs' memory through the FPGA, so a copy engine is needed. One core at
+  100 MHz moves 1.6 GB/s at most, under a tenth of either board's memory.
+- **For a radio:** AD9361/AD9364 cards (FMCOMMS3, FMCOMMS4; 70 MHz to 6 GHz) use LVDS
+  pins, which an LPC has. Analog Devices does not list the ZCU104 or ZCU106 as
+  carriers: its design would have to be ported.
+- R6 (AWS F2) also has its memory on the PL, by the hour. D-004 (KR260) stands until
+  changed.

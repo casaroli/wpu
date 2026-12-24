@@ -319,3 +319,49 @@ def stream(d: Path) -> bytes:
     drops the borrowed handle; writes a line itself; lends it again, then gives it away:
     the library writes the last line and drops it."""
     return _compose(d, STREAM_WITS, {"lib": STREAM_LIB, "prog": STREAM_PROG})
+
+
+# ----------------------------------------------------------------- all of them
+def all_cases(seeds) -> dict[str, tuple[bytes, int | str, bytes, int]]:
+    """Every composition, by name: the component, how it ends on the model (a status or
+    a trap's name), what it prints and the calls between its programs. `seeds`: the
+    random types (below 0: EDGES)."""
+    import tempfile
+    from wpu import compose
+    from wpu.model import TrapError
+    from wpu.wasi2 import Wasi2
+    src = (Path(__file__).parent / "compose_resource.wat").read_text()
+    out: dict = {}
+
+    def add(name: str, data: bytes):
+        said: list = []
+        r = compose.model(data, Wasi2(stdout=said.append), max_pages=2)
+        try:
+            end = r.run()
+        except TrapError as e:
+            end = e.code.name
+        out[name] = data, end, b"".join(said), r.calls
+        return r
+    for name, old, new in (("resource", "", ""),
+                           ("away", "(call $drop (local.get $b))", "(call $drop (local.get $a))"),
+                           ("lentgiven", "(call $two (local.get $a) (call $make (i32.const 44)))",
+                            "(call $two (local.get $a) (local.get $a))"),
+                           ("trap", "(call $drop (local.get $h)) (local.get $r)", "unreachable")):
+        assert not old or src.count(old) == 1
+        add(name, subprocess.run(["wasm-tools", "parse", "-"], input=(src.replace(old, new) if old else src).encode(),
+                                 check=True, capture_output=True).stdout)
+    with tempfile.TemporaryDirectory() as x:
+        add("stream", stream(Path(x)))
+    for seed in seeds:
+        t = EDGES[seed] if seed < 0 else random_type(random.Random(seed))
+        with tempfile.TemporaryDirectory() as x:
+            try:
+                m = add(f"type{seed}", build(t, seed, Path(x)))
+            except OverflowError:
+                continue
+            h = int.from_bytes(m.parts[-1].mem.read(0, 4), "little")
+            add(f"type{seed}", build(t, seed, Path(x), h))
+    assert [out[k][1] for k in ("resource", "away", "lentgiven", "trap", "stream")] \
+        == [0, "UNREACHABLE", "UNREACHABLE", "UNREACHABLE", 0]
+    assert all(v[1] == 0 for k, v in out.items() if k.startswith("type"))
+    return out

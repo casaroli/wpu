@@ -40,7 +40,7 @@ pub struct Export {
 /// A WASI 0.2 program (R3): the program module of a component.
 #[derive(Debug, Clone)]
 pub struct Component {
-    /// the export that is wasi:cli/run
+    /// the export that is wasi:cli/run; empty: another program of a composition
     pub run: String,
     /// its cabi_realloc's index, if it has one: (i32, i32, i32, i32) -> i32
     pub realloc: Option<u32>,
@@ -231,6 +231,7 @@ impl Image {
             let of = |name: &str| img.export_func(name).and_then(|i| Some((i, img.func(i)?.1)));
             match of(&run) {
                 Some((_, t)) if t.params.is_empty() && t.results == [I32] => {}
+                None if run.is_empty() => {}
                 _ => return Err(format!("component: no export {run} that returns an i32")),
             }
             let realloc = match (realloc.is_empty(), of(&realloc)) {

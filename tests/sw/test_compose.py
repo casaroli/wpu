@@ -105,6 +105,15 @@ def test_refused(text, why):
 
 
 @needs_tools
+def test_manager_files(tmp_path):
+    """The native manager's test files (compose.rs) are what the converter makes now."""
+    made = {"resource": wat((HERE / "compose_resource.wat").read_text()), "variant": cc.build(cc.EDGES[11], 1, tmp_path)}
+    for name, data in made.items():
+        f = HERE.parents[1] / "sw" / "wpu-mgr" / "testdata" / f"{name}.wpu"
+        assert compose.file_bytes(data) == f.read_bytes(), f"write {f} again"
+
+
+@needs_tools
 def test_damaged(tmp_path):
     """Any byte changed: refused, or linked; never another exception."""
     from wpu.convert import ConvertError

@@ -91,7 +91,8 @@ impl Wasi {
     }
 
     /// Bind host-call indexes to WASI functions by name (a worker gets them from the
-    /// broker); unknown names are left out.
+    /// broker); unknown names are left out. In a composition an index has its
+    /// program's number above bit 16 (compose.rs).
     pub fn bind_names(&mut self, names: &[(u32, String)]) {
         self.bound.clear();
         for (idx, n) in names {

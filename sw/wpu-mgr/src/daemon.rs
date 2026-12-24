@@ -13,6 +13,8 @@
 //!           u32 flags ([7:0] most threads, the main one included; 0: MAX_THREADS),
 //!           u32 len, image
 //!   daemon: u32 status (0 ok), u32 ctx, u32 len, message  [+ the mailbox fd when ok]
+//!           (a composition, "WPUC", D-098: the message has a byte for each program,
+//!           1 if its memory's fd follows the mailbox's)
 //!   ... host calls through the mailbox ...
 //!   daemon: u32 kind, u32 code, u32 pc, u32 len, u64 retired, u64 host_calls,
 //!           u64 host_ns, message
@@ -31,7 +33,8 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::broker::Req;
+use crate::broker::{Answer, Others, Req};
+use crate::compose::{self, CompHost, Composition};
 use crate::image::Image;
 use crate::mbox::{self, Shared};
 use crate::sched::Sched;
@@ -185,7 +188,7 @@ struct Prog {
 
 /// One thread of a client's program: host calls go through its mailbox slot to the
 /// client.
-struct ClientHost {
+pub struct ClientHost {
     prog: Arc<Prog>,
     mb: Shared,
     slot: usize,
@@ -390,6 +393,52 @@ pub fn proc_stopped(pid: i32) -> bool {
 }
 
 impl ClientHost {
+    /// The client maps the program's memory.
+    pub fn mapped(&self) -> bool {
+        self.prog.mapped
+    }
+
+    /// A context, if one is free now (`Sched::take_now`).
+    pub fn take_now(&mut self) -> Option<u32> {
+        let c = self.prog.sched.take_now(self.prog.id)?;
+        if self.idle {
+            self.idle = false;
+            self.prog.sched.active(self.prog.id, true);
+        }
+        Some(c)
+    }
+
+    /// `ask` for a program of a composition: `rest` gives back the contexts the others
+    /// hold.
+    pub fn ask_with(&mut self, req: Req, mem: &mut Mem, others: &mut Others,
+                    rest: &mut dyn FnMut(&mut dyn FnMut(u32))) -> Answer {
+        let (prog, t0) = (self.prog.clone(), std::time::Instant::now());
+        let idle_now = &mut self.idle;
+        let mut idle = |m: &mut Mem| {
+            let (s, id) = (&prog.sched, prog.id);
+            if !(s.releasing(id) || t0.elapsed() >= crate::wpu::BLOCKED && s.contended(id)) {
+                return;
+            }
+            let mut give = |c| {
+                if !*idle_now {
+                    *idle_now = true;
+                    s.active(id, false);
+                }
+                s.give_back(id, c);
+            };
+            rest(&mut give);
+            if !m.is_parked()
+                && let Ok(c) = m.park() {
+                give(c);
+            }
+        };
+        mem.waker(Some(self.mb.state_addr()));
+        let r = crate::broker::exchange(&self.mb, prog.mapped, &mut self.memops, req, mem, others, &|| !prog.gone(),
+                                        &mut idle);
+        mem.waker(None);
+        r.unwrap_or_else(|| Answer::Host(HostResult::Fail("the program's process ended".into())))
+    }
+
     /// Post `req` to the client and serve it until it answers.
     fn ask(&mut self, req: Req, mem: &mut Mem) -> HostResult {
         // a call that blocks (stdin, a stopped client) gives the context to a waiting
@@ -695,7 +744,7 @@ fn serve_client(wpu: &Arc<Wpu>, sched: &Arc<Sched>, mut s: UnixStream, who: &str
     let mut b = vec![0u8; len];
     s.read_exact(&mut b).map_err(|e| format!("image: {e}"))?;
     s.set_read_timeout(None).ok();
-    let img = match Image::parse(&b) {
+    let img = match Loaded::parse(&b) {
         Ok(i) => i,
         Err(e) => return reply(&s, 1, 0, &format!("image: {e}"), &[]),
     };
@@ -720,8 +769,11 @@ fn serve_client(wpu: &Arc<Wpu>, sched: &Arc<Sched>, mut s: UnixStream, who: &str
         }
     };
     let threads = if threads == 0 { MAX_THREADS } else { threads.min(MAX_THREADS) };
-    let (r, held) = run(wpu, sched, id, img, ctx, if max_pages > 0 { max_pages } else { share }, threads, &mut s,
-                        who);
+    let pages = if max_pages > 0 { max_pages } else { share };
+    let (r, held) = match img {
+        Loaded::One(img) => run(wpu, sched, id, *img, ctx, pages, threads, &mut s, who),
+        Loaded::Many(c) => run_comp(wpu, sched, id, c, ctx, pages, &mut s, who),
+    };
     if let Some(c) = held {
         sched.give_back(id, c);
     }
@@ -733,6 +785,148 @@ fn serve_client(wpu: &Arc<Wpu>, sched: &Arc<Sched>, mut s: UnixStream, who: &str
         }
     });
     r
+}
+
+/// What a client sends: a program, or a composition.
+enum Loaded {
+    One(Box<Image>),
+    Many(Composition),
+}
+
+impl Loaded {
+    fn parse(b: &[u8]) -> Result<Loaded, String> {
+        if b.starts_with(compose::MAGIC) {
+            return Composition::parse(b).map(Loaded::Many);
+        }
+        Image::parse(b).map(|i| Loaded::One(Box::new(i)))
+    }
+}
+
+/// Run a composition (D-098): its programs loaded one after another, each into a
+/// context, all of them one program to the scheduler.
+#[allow(clippy::too_many_arguments)]
+fn run_comp(wpu: &Arc<Wpu>, sched: &Arc<Sched>, id: u64, c: Composition, ctx: u32, pages: u32,
+            s: &mut UnixStream, who: &str) -> (Result<(), String>, Option<u32>) {
+    let n = c.progs.len();
+    let lim = Limits { max_pages: (pages / n as u32).clamp(1, 65536), dom: sched.dom(id).unwrap_or(0),
+                       ..Limits::default() };
+    let grants: Vec<Vec<u32>> = (0..n).map(|i| c.grants(i)).collect();
+    let start = c.start;
+    let imgs: Vec<Arc<Image>> = c.progs.into_iter().map(|p| Arc::new(p.img)).collect();
+    let (t0, mut held, mut said) = (std::time::Instant::now(), Some(ctx), false);
+    // each program loaded in `held`, then swapped out: a composition holds one context
+    // while it waits for another only if it can give it back
+    let progs = loop {
+        let mut progs: Vec<Program> = Vec::new();
+        let mut bad = None;
+        for (img, g) in imgs.iter().zip(&grants) {
+            let Some(c) = held else { break };
+            match Program::new_arc(wpu.clone(), img.clone(), c, g, lim).and_then(|mut p| p.park().map(|_| p)) {
+                Ok(p) => progs.push(p),
+                Err(e) => {
+                    bad = Some(e);
+                    break;
+                }
+            }
+        }
+        match bad {
+            None => break progs,
+            // no buffer for a memory now (D-070): every one of its own goes back first
+            Some(e) if e.contains(crate::wpu::NO_BUFFER)
+                && (sched.with_mem.load(Ordering::Acquire) > 0 || t0.elapsed() < MEM_GRACE) => {
+                drop(progs);
+                if !said {
+                    eprintln!("wpu-mgrd: {who}: waiting for memory ({e})");
+                    said = true;
+                }
+                if let Some(c) = held.take() {
+                    sched.give_back(id, c);
+                }
+                std::thread::sleep(Duration::from_millis(100));
+                match sched.take(id, Some(s.as_raw_fd()), &|| false) {
+                    Ok(Some(c)) => held = Some(c),
+                    Ok(None) => return (Err("the client left while waiting for memory".into()), None),
+                    Err(e) => return (Err(e), None),
+                }
+            }
+            Some(e) => {
+                drop(progs);
+                return (reply(s, 1, ctx, &e, &[]), held);
+            }
+        }
+    };
+    if sched.isolation() != crate::sched::Isolation::Off {
+        for p in &progs {
+            let _ = p.group().iso.set((id, Arc::new(SchedTurn { sched: sched.clone(), id })));
+        }
+    }
+    let own = progs.iter().any(|p| p.own_mem().is_some());
+    if own {
+        sched.with_mem.fetch_add(1, Ordering::AcqRel);
+    }
+    if let Some(c) = held {
+        sched.give_back(id, c);
+    }
+    let r = run_comp_in(wpu, sched, id, progs, start, lim, s, who);
+    if own {
+        sched.with_mem.fetch_sub(1, Ordering::AcqRel);
+    }
+    (r, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_comp_in(wpu: &Arc<Wpu>, sched: &Arc<Sched>, id: u64, progs: Vec<Program>, start: usize, lim: Limits,
+               s: &mut UnixStream, who: &str) -> Result<(), String> {
+    let (mb, mbfd) = Shared::create_n("wpu-mailbox", 1)?;
+    let mbfd = unsafe { std::os::fd::OwnedFd::from_raw_fd(mbfd) };
+    if sched.isolation().gated() {
+        let gate = crate::mbox::Gate::map(mbfd.as_raw_fd())?;
+        sched.set_gate(id, Box::new(move |open| gate.set(open)));
+    }
+    // every program's memory for the client to map, or none (a program without a
+    // memory needs none)
+    let n = progs.len();
+    let mems: Vec<_> = progs.iter().map(|p| p.own_mem().and_then(|o| wpu.t.export_mem(o))).collect();
+    let mapped = mems.iter().zip(&progs).all(|(m, p)| m.is_some() || p.img.memory.is_none());
+    let mut fds = vec![mbfd.as_raw_fd()];
+    fds.extend(mems.iter().flatten().map(|f| f.as_raw_fd()));
+    let flags: String = mems.iter().map(|m| if m.is_some() { '\x01' } else { '\0' }).collect();
+    reply(s, 0, 0, &flags, &fds)?;
+    drop(mbfd);
+    drop(mems);
+    eprintln!("wpu-mgrd: {who}: started, a composition of {n} programs");
+    let main = &progs[start];
+    let g = main.group().clone();
+    let prog = Arc::new(Prog { wpu: wpu.clone(), sched: sched.clone(), id, group: g.clone(), img: main.img.clone(),
+                               grants: Vec::new(), lim, mb, nslots: 1, sock: s.as_raw_fd(), mapped,
+                               pid: peer_pid(s.as_raw_fd()), who: who.to_string(), handles: Mutex::new(Vec::new()) });
+    let mut host = CompHost::new(prog.host(0), progs);
+    let o = host.run(start);
+    host.give_rest();
+    let e = end_of(&o);
+    g.finish(e.clone());
+    prog.mb.post(mbox::QUIT);
+    let (progs, calls) = host.finish();
+    let mut f = Final { kind: e.kind, code: e.code, pc: e.pc, msg: e.msg, ..Final::default() };
+    let mut swaps = 0;
+    for p in &progs {
+        if let Some(r) = p.prof_report() {
+            eprintln!("wpu-mgrd: {who}: {r}");
+        }
+        p.group().account(p);
+        let st = p.group().lock();
+        f.retired += st.retired;
+        f.host_calls += st.host_calls;
+        f.host_ns += st.host_ns;
+        swaps += st.swaps;
+    }
+    drop(progs);
+    eprintln!("wpu-mgrd: {who}: ended: kind {} code {} {}; {} instructions, {} host calls, {calls} calls between \
+               programs, {swaps} swaps, {} turns ended", f.kind, f.code, f.msg, f.retired, f.host_calls,
+              sched.turns_of(id));
+    let _ = s.write_all(&f.encode());
+    prog.mb.unmap(1);
+    Ok(())
 }
 
 /// Run one client's program from context `ctx`; also returns the context it holds at

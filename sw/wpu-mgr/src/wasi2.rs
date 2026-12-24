@@ -173,13 +173,13 @@ pub struct Lower {
 
 impl Lower {
     /// A result `out` for the return area at `ret`.
-    fn new(ret: u32, align: u32, out: Vec<u8>) -> Lower {
+    pub fn new(ret: u32, align: u32, out: Vec<u8>) -> Lower {
         Lower { blocks: Vec::new(), at: Vec::new(), ret, out: Block { align, data: out, ptrs: Vec::new() } }
     }
 
     /// A list of `n` elements, laid out in `data`: its (address, length) goes at `off`
     /// of block `of` (None: the return area). Returns the block's number.
-    fn list(&mut self, of: Option<usize>, off: usize, align: u32, data: Vec<u8>, n: usize) -> usize {
+    pub fn list(&mut self, of: Option<usize>, off: usize, align: u32, data: Vec<u8>, n: usize) -> usize {
         let k = self.blocks.len();
         let b = match of {
             Some(i) => &mut self.blocks[i],
@@ -189,6 +189,25 @@ impl Lower {
         b.ptrs.push((off, k));
         self.blocks.push(Block { align, data, ptrs: Vec::new() });
         k
+    }
+
+    /// A block nothing points to yet; its number.
+    pub fn block(&mut self, align: u32, data: Vec<u8>) -> usize {
+        self.blocks.push(Block { align, data, ptrs: Vec::new() });
+        self.blocks.len() - 1
+    }
+
+    /// The bytes of block `of` (None: the return area).
+    pub fn data(&mut self, of: Option<usize>) -> &mut Vec<u8> {
+        match of {
+            Some(i) => &mut self.blocks[i].data,
+            None => &mut self.out.data,
+        }
+    }
+
+    /// The address block `k` was given.
+    pub fn address(&self, k: usize) -> u32 {
+        self.at.get(k).copied().unwrap_or(0)
     }
 
     fn bytes(&mut self, of: Option<usize>, off: usize, data: Vec<u8>) {
@@ -247,7 +266,7 @@ fn rec(n: usize, fields: &[(usize, &[u8])]) -> Vec<u8> {
 
 // ------------------------------------------------------------------- resources
 /// An open file or directory, closed with its last handle.
-struct File(i32);
+pub struct File(i32);
 
 impl Drop for File {
     fn drop(&mut self) {
@@ -255,12 +274,12 @@ impl Drop for File {
     }
 }
 
-enum Input {
+pub enum Input {
     Stdin,
     File(Arc<File>, u64),
 }
 
-enum Output {
+pub enum Output {
     Stdout,
     Stderr,
     /// at an offset, or (None) at the file's end
@@ -268,20 +287,20 @@ enum Output {
 }
 
 #[derive(Clone, Copy)]
-enum Pollable {
+pub enum Pollable {
     Ready,
     /// ns of the monotonic clock
     At(u64),
     Stdin,
 }
 
-struct Desc {
+pub struct Desc {
     f: Arc<File>,
     dir: bool,
     flags: u32,
 }
 
-enum Res {
+pub enum Res {
     Input(Input),
     Output(Output),
     Pollable(Pollable),
@@ -292,13 +311,44 @@ enum Res {
     Error(u8),
     TermIn,
     TermOut,
+    // in a composition (D-098):
+    /// a resource a program defines, by its number, and what it stands for there
+    Guest(u32, u32),
+    /// one lent for the call the program is in
+    GuestLent(u32, u32),
+    /// a WASI resource lent for the call: the handle (program, handle) that has it
+    Lent(usize, u32),
 }
 
-/// The state WASI 0.2 adds: the program's one table of handles.
+/// A resource type of a composition.
+pub struct ResDef {
+    /// the component that defines it; None: a WASI resource, `name`
+    pub owner: Option<u32>,
+    pub name: String,
+    /// its destructor: a program's function
+    pub dtor: Option<(u32, u32)>,
+}
+
+/// A program's handles.
 #[derive(Default)]
-pub struct State {
+struct Table {
     res: Vec<Option<Res>>,
     free: Vec<u32>,
+    /// handles lent to it for the call it is in, not dropped yet
+    lent: u32,
+    /// its handles lent in the call it makes
+    lending: Vec<u32>,
+}
+
+/// The state WASI 0.2 adds: the handles, a table for each program (one, but for a
+/// composition).
+#[derive(Default)]
+pub struct State {
+    tabs: Vec<Table>,
+    /// the program whose call is served
+    cur: usize,
+    /// a composition's resource types
+    pub defs: Vec<ResDef>,
     /// stdin is at its end
     eof: bool,
     /// stdin, stdout and stderr are terminals
@@ -319,33 +369,160 @@ macro_rules! getter {
 }
 
 impl State {
-    fn new(&mut self, r: Res) -> Result<u32, Fault> {
-        if self.res.is_empty() {
-            self.res.push(None); // 0 is never a handle
-        }
-        if let Some(h) = self.free.pop() {
-            self.res[h as usize] = Some(r);
-            return Ok(h);
-        }
-        if self.res.len() > MAX_HANDLES {
-            return Err(Fault);
-        }
-        self.res.push(Some(r));
-        Ok(self.res.len() as u32 - 1)
+    /// The next calls are program `i`'s.
+    pub fn select(&mut self, i: usize) {
+        self.cur = i;
+        self.table(i);
     }
 
+    fn table(&mut self, i: usize) -> &mut Table {
+        while self.tabs.len() <= i {
+            self.tabs.push(Table::default());
+        }
+        &mut self.tabs[i]
+    }
+
+    fn new(&mut self, r: Res) -> Result<u32, Fault> {
+        self.new_in(self.cur, r)
+    }
+
+    fn new_in(&mut self, i: usize, r: Res) -> Result<u32, Fault> {
+        let t = self.table(i);
+        if t.res.is_empty() {
+            t.res.push(None); // 0 is never a handle
+        }
+        if let Some(h) = t.free.pop() {
+            t.res[h as usize] = Some(r);
+            return Ok(h);
+        }
+        if t.res.len() > MAX_HANDLES {
+            return Err(Fault);
+        }
+        t.res.push(Some(r));
+        Ok(t.res.len() as u32 - 1)
+    }
+
+    /// The entry handle `h` has: a lent one's is its owner's.
     fn at(&mut self, h: u32) -> Option<&mut Option<Res>> {
-        self.res.get_mut(h as usize)
+        let (i, h) = match self.entry(self.cur, h) {
+            Some(Res::Lent(i, h)) => (*i, *h),
+            _ => (self.cur, h),
+        };
+        self.table(i).res.get_mut(h as usize)
+    }
+
+    fn entry(&self, i: usize, h: u32) -> Option<&Res> {
+        self.tabs.get(i)?.res.get(h as usize)?.as_ref()
+    }
+
+    /// Take handle `h` out of table `i`.
+    fn take(&mut self, i: usize, h: u32) -> Option<Res> {
+        let t = self.table(i);
+        let r = t.res.get_mut(h as usize)?.take()?;
+        t.free.push(h);
+        if matches!(r, Res::Lent(..) | Res::GuestLent(..)) {
+            t.lent -= 1;
+        }
+        Some(r)
     }
 
     /// Drop handle `h`, which must be of the kind `is` says.
     fn drop(&mut self, h: u32, is: fn(&Res) -> bool) -> R {
         match self.at(h) {
-            Some(e) if e.as_ref().is_some_and(is) => *e = None,
+            Some(e) if e.as_ref().is_some_and(is) => {}
             _ => return Err(Fault),
         }
-        self.free.push(h);
+        self.take(self.cur, h);
         Ok(Served::none())
+    }
+
+    // ---------------------------------------------- handles between programs (D-098)
+    /// Whether `x` is a resource of type `r` (a lent WASI one: what it stands for).
+    fn is(&self, x: &Res, r: u32) -> bool {
+        let Some(d) = self.defs.get(r as usize) else { return false };
+        let name = match x {
+            Res::Guest(k, _) | Res::GuestLent(k, _) => return *k == r,
+            Res::Lent(i, h) => return self.entry(*i, *h).is_some_and(|x| !matches!(x, Res::Lent(..)) && self.is(x, r)),
+            Res::Input(_) => "input-stream",
+            Res::Output(_) => "output-stream",
+            Res::Pollable(_) => "pollable",
+            Res::Desc(_) => "descriptor",
+            Res::Dir(_) => "directory-entry-stream",
+            Res::Error(_) => "error",
+            Res::TermIn => "terminal-input",
+            Res::TermOut => "terminal-output",
+        };
+        d.owner.is_none() && d.name == name
+    }
+
+    /// Program `i` gives its handle `h` away: the resource, out of its table.
+    pub fn lift_own(&mut self, i: usize, h: u32, r: u32) -> Result<Res, Fault> {
+        match self.entry(i, h) {
+            Some(x) if self.is(x, r) && !matches!(x, Res::Lent(..) | Res::GuestLent(..)) => {}
+            _ => return Err(Fault),
+        }
+        if self.tabs[i].lending.contains(&h) {
+            return Err(Fault);
+        }
+        self.take(i, h).ok_or(Fault)
+    }
+
+    /// Program `i` lends what handle `h` has, for the call it makes (`call_over`).
+    pub fn lift_borrow(&mut self, i: usize, h: u32, r: u32) -> Result<Res, Fault> {
+        let x = match self.entry(i, h) {
+            Some(x) if self.is(x, r) => match x {
+                Res::Guest(k, rep) | Res::GuestLent(k, rep) => Res::GuestLent(*k, *rep),
+                Res::Lent(j, k) => Res::Lent(*j, *k),
+                _ => Res::Lent(i, h),
+            },
+            _ => return Err(Fault),
+        };
+        self.tabs[i].lending.push(h);
+        Ok(x)
+    }
+
+    pub fn lower_own(&mut self, i: usize, x: Res) -> Result<u32, Fault> {
+        self.new_in(i, x)
+    }
+
+    /// A handle of program `i` for what it is lent, or, if the resource is its own,
+    /// what that stands for.
+    pub fn lower_borrow(&mut self, i: usize, x: Res, own: bool) -> Result<u32, Fault> {
+        if let (Res::GuestLent(_, rep), true) = (&x, own) {
+            return Ok(*rep);
+        }
+        let h = self.new_in(i, x)?;
+        self.tabs[i].lent += 1;
+        Ok(h)
+    }
+
+    /// The call `from` made into `to` returned: every handle lent to `to` must have
+    /// been dropped; `from`'s are its own again.
+    pub fn call_over(&mut self, from: usize, to: usize) -> Result<(), Fault> {
+        self.table(from).lending.clear();
+        if self.table(to).lent != 0 { Err(Fault) } else { Ok(()) }
+    }
+
+    /// resource.new, resource.rep and resource.drop of type `r`, by program `i`; a
+    /// drop answers what the destructor gets.
+    pub fn res_new(&mut self, i: usize, r: u32, rep: u32) -> Result<u32, Fault> {
+        self.new_in(i, Res::Guest(r, rep))
+    }
+    pub fn res_rep(&mut self, i: usize, r: u32, h: u32) -> Result<u32, Fault> {
+        match self.entry(i, h) {
+            Some(Res::Guest(k, rep) | Res::GuestLent(k, rep)) if *k == r => Ok(*rep),
+            _ => Err(Fault),
+        }
+    }
+    pub fn res_drop(&mut self, i: usize, r: u32, h: u32) -> Result<Option<u32>, Fault> {
+        match self.entry(i, h) {
+            Some(x) if self.is(x, r) => {}
+            _ => return Err(Fault),
+        }
+        Ok(match self.take(i, h) {
+            Some(Res::Guest(_, rep)) => Some(rep),
+            _ => None,
+        })
     }
 
     getter!(input, Input, Input);

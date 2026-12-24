@@ -89,6 +89,36 @@ pub enum Req<'a> {
     /// go on with the call that answered `HostResult::Guest`: the addresses of the
     /// blocks it asked for
     Memory(&'a [u64]),
+    /// go on with the call that answered `Answer::Run` or `Answer::Alloc`: what the
+    /// function returned, and its program's memory: size, and whether DDR has it
+    Ran { out: &'a [u64], size: u32, direct: bool },
+}
+
+/// What the other side answers: the call's end (or a wish for memory), or, in a
+/// composition (D-098), something to run in another program first.
+pub enum Answer {
+    Host(HostResult),
+    Run { prog: u32, func: u32, args: Vec<u64> },
+    Alloc { prog: u32, reqs: Vec<u64> },
+}
+
+/// The other programs of a composition: `with(i, f)` runs `f` on the memory of program
+/// `i`, unless that is in a call; `me` is the caller.
+pub struct Others<'a> {
+    pub me: u32,
+    #[allow(clippy::type_complexity)]
+    pub with: &'a mut dyn FnMut(u32, &mut dyn FnMut(&mut Mem)) -> bool,
+}
+
+impl Others<'_> {
+    /// `f` on program `i`'s memory, the caller's being `mem`; false: it has none now.
+    fn on(&mut self, i: u32, mem: &mut Mem, f: &mut dyn FnMut(&mut Mem)) -> bool {
+        if i == self.me {
+            f(mem);
+            return true;
+        }
+        (self.with)(i, f)
+    }
 }
 
 /// Hand `req` to the other side of mailbox `mb` and serve its memory requests until it
@@ -96,12 +126,27 @@ pub enum Req<'a> {
 /// while the call waits for the other side (it may park the program, D-072).
 pub fn ask(mb: &Shared, has_slice: bool, memops: &mut u64, req: Req, mem: &mut Mem,
            alive: &dyn Fn() -> bool, idle: &mut dyn FnMut(&mut Mem)) -> Option<HostResult> {
+    let mut alone = Others { me: 0, with: &mut |_, _| false };
+    match exchange(mb, has_slice, memops, req, mem, &mut alone, alive, idle)? {
+        Answer::Host(r) => Some(r),
+        _ => Some(HostResult::Fail("not a composition".into())),
+    }
+}
+
+/// `ask` for a program of a composition, whose other programs are `others`.
+#[allow(clippy::too_many_arguments)]
+pub fn exchange(mb: &Shared, has_slice: bool, memops: &mut u64, req: Req, mem: &mut Mem, others: &mut Others,
+                alive: &dyn Fn() -> bool, idle: &mut dyn FnMut(&mut Mem)) -> Option<Answer> {
     let (post, idx) = {
         let m = mb.m();
+        let mut ran = None;
         let post = match req {
-            Req::Call(_, args) if args.len() > mbox::MAX_ARGS => return Some(HostResult::Trap(trap::IMPORT_DENIED)),
+            Req::Call(_, args) if args.len() > mbox::MAX_ARGS => {
+                return Some(Answer::Host(HostResult::Trap(trap::IMPORT_DENIED)));
+            }
             Req::Call(idx, args) => {
                 m.idx = idx;
+                m.prog = others.me;
                 m.nargs = args.len() as u32;
                 m.args[..args.len()].copy_from_slice(args);
                 mbox::CALL
@@ -112,10 +157,17 @@ pub fn ask(mb: &Shared, has_slice: bool, memops: &mut u64, req: Req, mem: &mut M
                 m.nres = n as u32;
                 mbox::ALLOCATED
             }
+            Req::Ran { out, size, direct } => {
+                let n = out.len().min(mbox::MAX_RESULTS);
+                m.results[..n].copy_from_slice(&out[..n]);
+                m.nres = n as u32;
+                ran = Some((size, direct));
+                mbox::RAN
+            }
         };
-        m.mem_size = mem.size();
         let t = std::time::Instant::now();
-        m.direct = (has_slice && mem.direct()) as u32;
+        let (size, direct) = ran.unwrap_or_else(|| (mem.size(), has_slice && mem.direct()));
+        (m.mem_size, m.direct) = (size, direct as u32);
         mem.prof_add(2, t);
         m.dirty = 0;
         m.nw = 0;
@@ -126,9 +178,9 @@ pub fn ask(mb: &Shared, has_slice: bool, memops: &mut u64, req: Req, mem: &mut M
     crate::mark::mark(crate::mark::M::Post, idx as u64, 0);
     mb.post(post);
     let answer = loop {
-        match mb.wait_tick(&[mbox::MEMOP, mbox::DONE, mbox::ALLOC], alive, 10, &mut || idle(mem)) {
+        match mb.wait_tick(&[mbox::MEMOP, mbox::DONE, mbox::ALLOC, mbox::RUN], alive, 10, &mut || idle(mem)) {
             None => return None,
-            Some(s @ (mbox::DONE | mbox::ALLOC)) => {
+            Some(s @ (mbox::DONE | mbox::ALLOC | mbox::RUN)) => {
                 crate::mark::mark(crate::mark::M::Done, idx as u64, 0);
                 break s;
             }
@@ -138,11 +190,14 @@ pub fn ask(mb: &Shared, has_slice: bool, memops: &mut u64, req: Req, mem: &mut M
                 let t_op = std::time::Instant::now();
                 let m = mb.m();
                 let (a, n) = (m.m_addr, (m.m_len as usize).min(mbox::DATA));
-                let ok = if m.m_op == mbox::M_READ {
-                    mem.read_into(a, &mut m.data[..n]).is_ok()
-                } else {
-                    mem.write(a, &m.data[..n]).is_ok()
-                };
+                let mut ok = false;
+                others.on(m.prog, mem, &mut |mem| {
+                    ok = if m.m_op == mbox::M_READ {
+                        mem.read_into(a, &mut m.data[..n]).is_ok()
+                    } else {
+                        mem.write(a, &m.data[..n]).is_ok()
+                    };
+                });
                 m.m_fault = !ok as u32;
                 mb.post(mbox::MEMDONE);
                 memop_ns += t_op.elapsed().as_nanos() as u64;
@@ -157,19 +212,32 @@ pub fn ask(mb: &Shared, has_slice: bool, memops: &mut u64, req: Req, mem: &mut M
         mem.prof_ns(4, svc);
         mem.prof_ns(7, memop_ns);
     }
-    if m.dirty != 0 {
-        mem.mark_dirty();
-    } else {
-        // a few small writes: through the WPU's port, so its cache sees them
-        for &[a, n] in &m.wr[..(m.nw as usize).min(mbox::MAX_WRITES)] {
-            if mem.rewrite(a, n.min(mbox::WRITES_BYTES)).is_err() {
-                mem.mark_dirty();
+    if m.dirty != 0 || m.nw != 0 {
+        let (dirty, wr) = (m.dirty != 0, &m.wr[..(m.nw as usize).min(mbox::MAX_WRITES)]);
+        others.on(m.wprog, mem, &mut |mem| {
+            if dirty {
+                return mem.mark_dirty();
             }
-        }
+            // a few small writes: through the WPU's port, so its cache sees them
+            for &[a, n] in wr {
+                if mem.rewrite(a, n.min(mbox::WRITES_BYTES)).is_err() {
+                    mem.mark_dirty();
+                }
+            }
+        });
     }
     let results = |m: &mbox::Mbox| Results::from_slice(&m.results[..(m.nres as usize).min(mbox::MAX_RESULTS)]);
     if answer == mbox::ALLOC {
-        return Some(HostResult::Guest(results(m)));
+        let r = results(m);
+        return Some(if m.prog == others.me {
+            Answer::Host(HostResult::Guest(r))
+        } else {
+            Answer::Alloc { prog: m.prog, reqs: r.to_vec() }
+        });
+    }
+    if answer == mbox::RUN {
+        let args = m.args[..(m.nargs as usize).min(mbox::MAX_ARGS)].to_vec();
+        return Some(Answer::Run { prog: m.prog, func: m.idx, args });
     }
     let r = match m.status {
         mbox::R_OK => HostResult::Ok(results(m)),
@@ -177,7 +245,7 @@ pub fn ask(mb: &Shared, has_slice: bool, memops: &mut u64, req: Req, mem: &mut M
         _ => HostResult::Trap(m.code),
     };
     m.state.store(mbox::IDLE, std::sync::atomic::Ordering::Release);
-    Some(r)
+    Some(Answer::Host(r))
 }
 
 impl Drop for WorkerHost {

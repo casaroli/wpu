@@ -18,7 +18,6 @@ use crate::guest::{self, Fault, GuestMem};
 use crate::mbox::{self, Shared};
 use crate::wasi::Wasi;
 use crate::wasi2::{Lower, Served};
-use crate::wpu::HostResult;
 
 pub const EMPTY_ROOT: &str = "/run/wpu-mgr/empty";
 
@@ -138,7 +137,7 @@ impl<'a> Cur<'a> {
 // ------------------------------------------------------------------ memory
 /// The tenant's memory through the worker's own mapping of its slice (device memory:
 /// aligned accesses only).
-struct SliceMem {
+pub struct SliceMem {
     base: *mut u8,
     size: u32,
     /// too much written to list: the broker invalidates the WPU's cache
@@ -146,6 +145,28 @@ struct SliceMem {
     /// what was written, while it is little (mbox::MAX_WRITES, WRITES_BYTES)
     wr: Vec<[u32; 2]>,
     wr_bytes: u32,
+}
+
+impl SliceMem {
+    pub fn new(base: *mut u8, size: u32) -> SliceMem {
+        SliceMem { base, size, dirty: false, wr: Vec::new(), wr_bytes: 0 }
+    }
+
+    /// What was written, into the mailbox for its next message (in a composition:
+    /// program `prog`'s memory); after an earlier report, the whole memory.
+    pub fn report(self, mb: &Shared, prog: u32) {
+        let m = mb.m();
+        if !self.dirty && self.wr.is_empty() {
+            return;
+        }
+        m.wprog = prog;
+        if self.dirty || m.dirty != 0 || m.nw != 0 {
+            (m.dirty, m.nw) = (1, 0);
+        } else {
+            m.nw = self.wr.len() as u32;
+            m.wr[..self.wr.len()].copy_from_slice(&self.wr);
+        }
+    }
 }
 
 impl GuestMem for SliceMem {
@@ -222,14 +243,17 @@ unsafe fn dev_write(dst: *mut u8, src: &[u8]) {
 }
 
 /// The tenant's memory through the broker (simulation, or DDR not current).
-struct BrokerMem<'a> {
-    mb: &'a Shared,
-    size: u32,
+pub struct BrokerMem<'a> {
+    pub mb: &'a Shared,
+    pub size: u32,
+    /// whose memory, in a composition
+    pub prog: u32,
 }
 
 impl BrokerMem<'_> {
     fn op(&self, op: u32, addr: u32, len: usize) -> Result<(), Fault> {
         let m = self.mb.m();
+        m.prog = self.prog;
         m.m_op = op;
         m.m_addr = addr;
         m.m_len = len as u32;
@@ -373,11 +397,11 @@ pub fn serve(mb: &Shared, slice: Option<Slice>, w: &std::sync::Mutex<Wasi>, aliv
             let (size, direct) = (mb.m().mem_size, mb.m().direct != 0);
             let ((r, nap), dirty, wr) = match slice {
                 Some(Slice(base, len)) if direct && size as u64 <= len => {
-                    let mut mem = SliceMem { base, size, dirty: false, wr: Vec::new(), wr_bytes: 0 };
+                    let mut mem = SliceMem::new(base, size);
                     let r = step(&mut mem);
                     (r, mem.dirty, mem.wr)
                 }
-                _ => (step(&mut BrokerMem { mb, size }), false, Vec::new()),
+                _ => (step(&mut BrokerMem { mb, size, prog: 0 }), false, Vec::new()),
             };
             if let Some(d) = nap {
                 std::thread::sleep(d);
@@ -416,23 +440,8 @@ pub fn serve(mb: &Shared, slice: Option<Slice>, w: &std::sync::Mutex<Wasi>, aliv
                 }
             }
         };
+        mb.answer(r);
         let m = mb.m();
-        match r {
-            HostResult::Ok(v) => {
-                m.status = mbox::R_OK;
-                m.nres = v.len().min(mbox::MAX_RESULTS) as u32;
-                m.results[..m.nres as usize].copy_from_slice(&v[..m.nres as usize]);
-            }
-            HostResult::Exit(c) => {
-                m.status = mbox::R_EXIT;
-                m.code = c;
-            }
-            HostResult::Trap(c) => {
-                m.status = mbox::R_TRAP;
-                m.code = c;
-            }
-            HostResult::Guest(_) | HostResult::Fail(_) => unreachable!(),
-        }
         m.svc_ns = t0.elapsed().as_nanos().min(u32::MAX as u128) as u32;
         crate::mark::mark(crate::mark::M::CDone, idx as u64, 0);
         mb.post(mbox::DONE);

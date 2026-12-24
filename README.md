@@ -63,9 +63,9 @@ This is a research prototype.
 - With the core's slots (VERSION 12, the default), four 4-thread programs at once
   on 8 contexts take 0.39 to 0.80 s each, and the spy above learns nothing.
 
-**Under way: the component model (R3).** WASI 0.2 programs run
-([docs/r3.md](docs/r3.md)); components made of several programs and WASI 0.3 come
-next. Then several cores (R4), a
+**Under way: the component model (R3).** WASI 0.2 programs run, and
+so do components made of several programs, each in a hardware context of its own
+([docs/r3.md](docs/r3.md)); WASI 0.3 comes next. Then several cores (R4), a
 faster clock (R5) and the WPU on AWS F2 instances (R6). See
 [the roadmap](docs/roadmap.md).
 

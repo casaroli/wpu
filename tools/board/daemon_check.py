@@ -21,7 +21,9 @@ The gate for software-only changes to the daemon and wpu-run; the simulation
      microseconds at a time makes them crawl (D-086: 58 s each, against under 1 s);
    - the file system: files.c for WASI preview 1 and 0.2, two of each at once;
    - WASI 0.2 programs whose cabi_realloc grows the memory, traps, calls an import or
-     gives bad addresses.
+     gives bad addresses;
+   - compositions (D-098): programs of one component that call each other
+     (tests/sw/compose_cases.py), one at a time, then COMP_LANES at a time.
 3. Every output and status equal to the model's (threaded programs: the status
    each program computes from its own checks; pthreads: its exact output; files.c:
    what it prints under Wasmtime); the
@@ -50,6 +52,8 @@ OUT = ROOT / "build" / "board-daemon"
 # 0.8 s on VERSION 10 with D-086; 58 s when every waiting thread was parked at a tick)
 RINGS, RING_N, RING_MAX_S = 4, 20000, 5.0
 REMOTE = "/tmp/wpu-daemon-check"
+# phase 10: random component types, and compositions at once
+COMP_SEEDS, COMP_LANES = 40, 6
 
 # a fixed environment, the same for the model and the board (env -i)
 ENV = {"HOME": "/tmp", "USER": "wpu-check", "LANG": "C", "PATH": "/usr/bin:/bin"}
@@ -166,7 +170,7 @@ echo $? > res/$tag-$name.rc
 """
 
 
-def board_script(cs, copies: int, nctx_hint: int, tcs) -> str:
+def board_script(cs, copies: int, nctx_hint: int, tcs, comps) -> str:
     """The shell script that runs everything on the board into $REMOTE/res."""
     env = " ".join(f"{k}={shlex.quote(v)}" for k, v in ENV.items())
     run = f"env -i {env}"
@@ -237,6 +241,11 @@ def board_script(cs, copies: int, nctx_hint: int, tcs) -> str:
         for name in CASES:
             lines.append(f"( {run} /usr/local/bin/wpu-run ./{name}.wpu {' '.join(ARGS)} < /dev/null "
                          f"> res/re{k}-{name}.txt 2> res/re{k}-{name}.err; echo $? > res/re{k}-{name}.rc ) &")
+    lines += ["wait", "# 10. compositions (D-098): each alone (also converts it), then lanes of all of them",
+              f"comp() {{ {run} ./comp-$2.wasm < /dev/null > res/c$1-$2.txt 2> res/c$1-$2.err; "
+              "echo $? > res/c$1-$2.rc; }",
+              f"comps='{' '.join(comps)}'", "for c in $comps; do comp 0 $c; done",
+              f"for k in $(seq {COMP_LANES}); do ( for c in $comps; do comp $k $c; done ) & done"]
     lines += ["wait",
               'sudo journalctl -u wpu-mgrd --since "$since" --no-pager -o cat > res/daemon.log',
               "systemctl is-active wpu-mgrd > res/active.txt"]
@@ -274,11 +283,16 @@ def main() -> int:
     from p2_cases import write as write_p2
     for p in write_p2(OUT / "p2").values():
         (stage / p.name).write_bytes(p.read_bytes())
+    import compose_cases
+    comps = compose_cases.all_cases(range(-len(compose_cases.EDGES), COMP_SEEDS))
+    for name, (data, *_) in comps.items():
+        (stage / f"comp-{name}.wasm").write_bytes(data)
+        (stage / f"comp-{name}.wasm").chmod(0o755)
     want_files = {prog: wasmtime_files(prog) for prog in FILES}
     for prog in FILES:
         (stage / f"{prog}.wasm").write_bytes(wasm_of(prog).read_bytes())
         (stage / f"{prog}.wasm").chmod(0o755)
-    (stage / "run.sh").write_text(board_script(cs, a.copies, 8, tcs))
+    (stage / "run.sh").write_text(board_script(cs, a.copies, 8, tcs, comps))
     (stage / "one.sh").write_text(ONE.format(env=" ".join(f"{k}={shlex.quote(v)}" for k, v in ENV.items())))
     subprocess.run(["ssh", a.board, f"rm -rf {REMOTE} && mkdir -p {REMOTE}"], check=True)
     subprocess.run(["rsync", "-a", f"{stage}/", f"{a.board}:{REMOTE}/"], check=True)
@@ -354,6 +368,15 @@ def main() -> int:
             ok = rc == w if isinstance(w, int) else rc == 128 and w in err
             if not ok or f.read_bytes() != expected(name, [f"{name}.wpu", *ARGS]):
                 bad.append(f"re{k} {name}: status {rc}, want {w}; {f.read_bytes()[-80:]!r} {err.strip()[-200:]}")
+
+    for name, (_, w, o, _) in comps.items():
+        for k in range(COMP_LANES + 1):
+            n += 1
+            f = res / f"c{k}-{name}.txt"
+            rc, err = int(f.with_suffix(".rc").read_text()), f.with_suffix(".err").read_text(errors="replace")
+            ok = rc == w if isinstance(w, int) else rc == 128 and w in err
+            if not ok or f.read_bytes() != o:
+                bad.append(f"c{k} {name}: status {rc}, want {w}; {f.read_bytes()[-80:]!r} {err.strip()[-200:]}")
 
     rings = []
     for k in range(RINGS):

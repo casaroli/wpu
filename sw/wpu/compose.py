@@ -626,6 +626,127 @@ def link(data: bytes) -> Linked:
     raise NotAProgram("the component does not export wasi:cli/run")
 
 
+# ------------------------------------------------------------------ the file
+MAGIC, FORMAT = b"WPUC", 1
+NONE = 0xFFFF_FFFF
+MAX_PROGS = 16                                # sw/wpu-mgr/src/compose.rs
+PRIM_CODES = ("bool", "s8", "u8", "s16", "u16", "s32", "u32", "s64", "u64", "f32", "f64", "char", "string")
+
+
+def to_bytes(ln: Linked) -> bytes:
+    """The composition for the native manager (sw/wpu-mgr/src/compose.rs reads it): the
+    programs' images, and what each import stands for, types and resources resolved."""
+    from .convert import convert
+    from .image import Component
+    imgs = [convert(p.main) for p in ln.progs]
+    if len(imgs) > MAX_PROGS:
+        raise NotAProgram(f"a composition of {len(imgs)} programs (at most {MAX_PROGS})")
+    owners: list = []
+    res: list[Res] = []
+    out = bytearray()
+
+    def u32(*v) -> None:
+        for x in v:
+            out.extend(x.to_bytes(4, "little"))
+
+    def text(s: str) -> None:
+        b = s.encode()
+        u32(len(b))
+        out.extend(b)
+
+    def owner(o) -> int:
+        for i, x in enumerate(owners):
+            if x is o:
+                return i
+        owners.append(o)
+        return len(owners) - 1
+
+    def rid(r: Res) -> int:
+        for i, x in enumerate(res):
+            # (a WASI resource is its interface's, whoever names it)
+            if x is r or r.owner is None and x.owner is None and (x.iface, x.name) == (r.iface, r.name):
+                return i
+        res.append(r)
+        return len(res) - 1
+
+    def ty(t) -> None:
+        if isinstance(t, str):
+            out.append(PRIM_CODES.index(t))
+            return
+        k = t[0]
+        if k == "list":
+            out.append(13)
+            ty(t[1])
+        elif k in ("record", "tuple"):
+            out.append(14)
+            fs = canon._fields(t)
+            u32(len(fs))
+            for x in fs:
+                ty(x)
+        elif k == "flags":
+            out.append(16)
+            u32(len(t[1]))
+        elif k in ("own", "borrow"):
+            out.append(17 if k == "own" else 18)
+            u32(rid(t[1]))
+        else:
+            out.append(15)
+            cs = canon._cases(t)
+            u32(len(cs))
+            for x in cs:
+                out.append(x is not None)
+                if x is not None:
+                    ty(x)
+
+    def func(i: int, name: str | None) -> int:
+        return NONE if name is None else imgs[i].export(name).index
+
+    dtors: dict[int, tuple[int, str]] = {}
+    for i, p in enumerate(ln.progs):
+        imgs[i].component = Component(ln.run if i == ln.start else "", p.realloc)
+        b = imgs[i].to_bytes()
+        u32(owner(p.owner), len(b))
+        out.extend(b)
+        u32(len(p.imports))
+        for im in p.imports:
+            out.append(("wasi", "call", "resource.new", "resource.rep", "resource.drop").index(im.kind))
+            if im.kind == "wasi":
+                text(im.iface)
+                text(im.name)
+            elif im.kind == "call":
+                u32(im.prog, func(im.prog, im.name), func(im.prog, im.post))
+                u32(len(im.type.params))
+                for _, x in im.type.params:
+                    ty(x)
+                out.append(im.type.result is not None)
+                if im.type.result is not None:
+                    ty(im.type.result)
+            else:
+                r = rid(im.res)
+                u32(r)
+                if im.prog >= 0:
+                    dtors[r] = im.prog, im.name
+    body, out = out, bytearray(MAGIC)
+    u32(FORMAT, len(imgs), ln.start, len(res))
+    for i, r in enumerate(res):
+        u32(NONE if r.owner is None else owner(r.owner))
+        text(r.name)
+        p, name = dtors.get(i, (-1, None))
+        u32(NONE if name is None else p, func(p, name))
+    return bytes(out + body)
+
+
+def file_bytes(data: bytes) -> bytes:
+    """What the managers load for a Wasm module, a WASI 0.2 program or a composition."""
+    from . import component
+    from .convert import convert
+    if component.is_component(data):
+        ln = link(data)
+        if len(ln.progs) > 1:
+            return to_bytes(ln)
+    return convert(data).to_bytes()
+
+
 # ------------------------------------------------------------------ running one
 class Part(canon.Side):
     """One program of a running composition: its context (`ctx`: invoke, call_nested),

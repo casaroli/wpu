@@ -28,6 +28,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
+use crate::compose::{self, Composition};
 use crate::daemon::{self, Final};
 use crate::image::Image;
 use crate::mbox::{self, Shared};
@@ -44,7 +45,7 @@ fn os_err(what: &str) -> String {
 /// The program's image: read as is, or converted from Wasm through the cache.
 fn image_bytes(path: &str) -> Result<Vec<u8>, String> {
     let b = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-    if b.starts_with(b"WPUI") {
+    if b.starts_with(b"WPUI") || b.starts_with(compose::MAGIC) {
         return Ok(b);
     }
     if !b.starts_with(b"\0asm") {
@@ -56,7 +57,7 @@ fn image_bytes(path: &str) -> Result<Vec<u8>, String> {
     let key = sha256_hex(&id);
     let dir = cache_dir();
     let out = dir.join(format!("{key}.wpu"));
-    if let Ok(img) = std::fs::read(&out) && Image::parse(&img).is_ok() {
+    if let Ok(img) = std::fs::read(&out) && Kind::parse(&img).is_ok() {
         return Ok(img);
     }
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -69,6 +70,21 @@ fn image_bytes(path: &str) -> Result<Vec<u8>, String> {
     }
     std::fs::rename(&tmp, &out).map_err(|e| e.to_string())?;
     std::fs::read(&out).map_err(|e| e.to_string())
+}
+
+/// What there is to run: a program, or a composition (D-098).
+enum Kind {
+    One(Vec<(u32, String)>),
+    Many(Composition),
+}
+
+impl Kind {
+    fn parse(b: &[u8]) -> Result<Kind, String> {
+        if b.starts_with(compose::MAGIC) {
+            return Composition::parse(b).map(Kind::Many);
+        }
+        Ok(Kind::One(Wasi::imports_of(&Image::parse(b)?)))
+    }
 }
 
 /// What a converted image depends on besides the module: the converter and the
@@ -126,9 +142,7 @@ pub fn main(a: Vec<String>) -> Result<u8, String> {
     let path = a.first().ok_or("usage: wpu-run [--pages N] [--threads N] [--stats] PROG.wasm [ARGS...]")?.clone();
     let t0 = std::time::Instant::now();
     let img = image_bytes(&path)?;
-    let parsed = Image::parse(&img).map_err(|e| format!("{path}: {e}"))?;
-    let imports = Wasi::imports_of(&parsed);
-    drop(parsed);
+    let kind = Kind::parse(&img).map_err(|e| format!("{path}: {e}"))?;
 
     let sockp = std::env::var("WPU_SOCKET").unwrap_or_else(|_| daemon::SOCKET.into());
     let mut s = UnixStream::connect(&sockp)
@@ -157,11 +171,22 @@ pub fn main(a: Vec<String>) -> Result<u8, String> {
     mbox::use_gate(&mb, s.as_raw_fd());
     // the program's memory, if the daemon sent it (D-070): mapped here, host calls
     // reach it without asking the daemon; else they ask (a memory request per access)
-    let slice = fds.get(1).and_then(|&fd| {
+    let map = |fd: i32| {
         let m = map_memory(fd);
         unsafe { libc::close(fd) };
-        m
-    }).map(|(b, n)| Slice(b, n));
+        m.map(|(b, n)| Slice(b, n))
+    };
+    let (slice, slices) = match &kind {
+        Kind::One(_) => (fds.get(1).and_then(|&fd| map(fd)), Vec::new()),
+        // a byte of the message for each program: whether its memory was sent
+        Kind::Many(c) => {
+            let mut next = fds[1..].iter();
+            (None, (0..c.progs.len()).map(|i| match msg.get(i) {
+                Some(1) => next.next().and_then(|&fd| map(fd)),
+                _ => None,
+            }).collect())
+        }
+    };
 
     // WASI: arguments, environment, stdin (read whole unless a terminal), the
     // current directory as "."
@@ -191,9 +216,21 @@ pub fn main(a: Vec<String>) -> Result<u8, String> {
     w.stdin_fd = Some(0); // live, as a native program reads it
     w.fs = Some(crate::fs::Fs::new(vec![crate::fs::Preopen { guest: ".".into(), host_fd: pre }]));
     w.p2.tty = tty;
-    w.bind_names(&imports);
     let sock = s.as_raw_fd();
-    if nslots == 1 {
+    let comp = match kind {
+        Kind::One(imports) => {
+            w.bind_names(&imports);
+            None
+        }
+        Kind::Many(mut c) => {
+            w.bind_names(&c.wasi_names());
+            w.p2.defs = std::mem::take(&mut c.res);
+            Some(c)
+        }
+    };
+    if let Some(c) = &comp {
+        compose::Client::new(&mb, c, slices, &Mutex::new(w), &|| !daemon::peer_gone(sock)).serve();
+    } else if nslots == 1 {
         crate::worker::serve(&mb, slice, &Mutex::new(w), &|| !daemon::peer_gone(sock), 50);
     } else {
         serve_threads(mb, nslots, slice, w, sock)?;

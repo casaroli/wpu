@@ -8,6 +8,10 @@
 //!                   or, for results that need memory of the program's (WASI 0.2):
 //!                   ALLOC ─▶ broker runs the program's cabi_realloc (D-095)
 //!                   ─▶ ALLOCATED ─▶ worker writes them ... ALLOC or DONE
+//!                   or, in a composition (D-098), for a call into another program:
+//!                   RUN (or ALLOC in that program) ─▶ broker runs its function; the
+//!                   function's own host calls come as CALLs, served as any other
+//!                   ─▶ RAN ─▶ worker goes on
 //!   broker: QUIT ─▶ the worker exits
 //!
 //! A program with threads (R2) has a slot like this per thread, one after another
@@ -23,6 +27,8 @@
 
 use std::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering};
 
+use crate::wpu::HostResult;
+
 pub const IDLE: u32 = 0;
 pub const CALL: u32 = 1;
 pub const MEMOP: u32 = 2;
@@ -34,6 +40,11 @@ pub const ALLOC: u32 = 6;
 /// `results`: their addresses; `mem_size` and `direct` as for CALL (the memory may
 /// have grown)
 pub const ALLOCATED: u32 = 7;
+/// run function `idx` of program `prog` with `args[..nargs]` (a composition, D-098)
+pub const RUN: u32 = 8;
+/// it returned `results[..nres]` (or the addresses of an ALLOC in another program than
+/// the caller); `mem_size` and `direct`: that program's
+pub const RAN: u32 = 9;
 
 pub const MAX_ARGS: usize = 64;
 pub const MAX_RESULTS: usize = 16;
@@ -92,6 +103,11 @@ pub struct Mbox {
     /// slot 0 only (Slots, D-091): nonzero while the program's turn is over; a futex
     /// word the daemon wakes when it opens
     pub gate: AtomicU32,
+    // a composition (D-098); else 0
+    /// CALL: whose; ALLOC, RUN: the program to run in; MEMOP: whose memory
+    pub prog: u32,
+    /// whose memory `dirty` and `wr` are about
+    pub wprog: u32,
     pub args: [u64; MAX_ARGS],
     pub results: [u64; MAX_RESULTS],
     pub data: [u8; DATA],
@@ -180,6 +196,27 @@ impl Shared {
         self.state().store(s, Ordering::Release);
         unsafe {
             libc::syscall(libc::SYS_futex, self.state() as *const AtomicU32, libc::FUTEX_WAKE, 1, 0, 0, 0);
+        }
+    }
+
+    /// The worker's answer to a call, for DONE.
+    pub fn answer(&self, r: HostResult) {
+        let m = self.m();
+        match r {
+            HostResult::Ok(v) => {
+                m.status = R_OK;
+                m.nres = v.len().min(MAX_RESULTS) as u32;
+                m.results[..m.nres as usize].copy_from_slice(&v[..m.nres as usize]);
+            }
+            HostResult::Exit(c) => {
+                m.status = R_EXIT;
+                m.code = c;
+            }
+            HostResult::Trap(c) => {
+                m.status = R_TRAP;
+                m.code = c;
+            }
+            HostResult::Guest(_) | HostResult::Fail(_) => unreachable!(),
         }
     }
 

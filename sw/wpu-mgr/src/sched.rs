@@ -518,6 +518,32 @@ impl Sched {
         Ok(r)
     }
 
+    /// `take`, if a context is free for `id` now (a composition: the program holds
+    /// others, which it gives back rather than wait).
+    pub fn take_now(&self, id: u64) -> Option<u32> {
+        let mut g = self.lock();
+        g.progs.get_mut(&id)?.want += 1;
+        let mut c = self.pick(&mut g, id);
+        if c.is_none() {
+            let queued = g.queue.contains(&id);
+            if !queued {
+                g.queue.push_back(id);
+            }
+            self.maintain(&mut g);
+            c = self.pick(&mut g, id);
+            if !queued {
+                g.queue.retain(|&q| q != id);
+            }
+        }
+        if let Some(p) = g.progs.get_mut(&id) {
+            p.want -= 1;
+        }
+        self.maintain(&mut g);
+        drop(g);
+        self.cv.notify_all();
+        c
+    }
+
     /// A context reserved for `id`, now held.
     fn pick(&self, g: &mut St, id: u64) -> Option<u32> {
         let p = g.progs.get_mut(&id)?;
