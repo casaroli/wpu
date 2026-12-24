@@ -48,6 +48,8 @@ pub struct Component {
 
 #[derive(Debug, Clone, Default)]
 pub struct Image {
+    /// FLAG_FLOAT_UNIT: it has float instructions
+    pub flags: u16,
     pub code: Vec<u8>,
     pub types: Vec<FuncType>,
     pub funcs: Vec<Func>,
@@ -121,19 +123,23 @@ fn opt(v: u32) -> Option<u32> {
 }
 
 impl Image {
+    pub fn needs_float_unit(&self) -> bool {
+        self.flags & FLAG_FLOAT_UNIT != 0
+    }
+
     pub fn parse(data: &[u8]) -> Result<Image, String> {
         let mut r = Rd { b: data, pos: 0 };
         if r.raw(4)? != MAGIC {
             return Err("not a WPU image (bad magic)".into());
         }
         let ver = r.u16()?;
-        let _flags = r.u16()?;
+        let flags = r.u16()?;
         let _conv = r.u32()?;
         let nsec = r.u32()?;
         if ver != FORMAT_VERSION {
             return Err(format!("unsupported image format version {ver}"));
         }
-        let mut img = Image::default();
+        let mut img = Image { flags, ..Image::default() };
         let mut comp = None;
         for _ in 0..nsec {
             let sid = r.u32()?;

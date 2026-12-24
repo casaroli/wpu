@@ -184,7 +184,8 @@ removes most of the supervisor gap; under Linux, wpu-mgrd would shrink to policy
 - Without the unit, floats still work: the converter can turn them into host calls
   (D-063, about 15,000 cycles each). Programs without floats lose nothing. A device
   with no host would need software floats compiled into the module.
-- Not pursued: an exact number needs a build option to leave the unit out.
+- Since VERSION 14 the unit is a build option (D-107) and the converter has software
+  floats (D-108).
 
 ## A hybrid float unit: some hardware, tables, some software (24 Dec 2026)
 

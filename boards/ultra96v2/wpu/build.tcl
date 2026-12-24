@@ -2,15 +2,16 @@
 #
 # Usage (from the repo root; `make wpu` does this):
 #   vivado -mode batch -nojournal -nolog -source boards/ultra96v2/wpu/build.tcl \
-#          -tclargs <out_dir> <build_id_hex> [jobs] [pl_clk_mhz]
+#          -tclargs <out_dir> <build_id_hex> [jobs] [pl_clk_mhz] [float unit: 1 or 0]
 #
 # Produces <out_dir>/wpu.bit and <out_dir>/wpu.hwh (same base name, as a PYNQ
 # Overlay needs), plus utilization and timing reports.
 
-lassign $argv out_dir build_id jobs mhz
+lassign $argv out_dir build_id jobs mhz fpu
 if {$out_dir eq "" || $build_id eq ""} { error "usage: -tclargs <out_dir> <build_id_hex> \[jobs\]" }
 if {$jobs eq ""} { set jobs 8 }
 if {$mhz eq ""} { set mhz 100 }
+if {$fpu eq ""} { set fpu 1 }
 
 set root  [file normalize [file join [file dirname [info script]] ../../..]]
 set out   [file normalize $out_dir]
@@ -55,6 +56,7 @@ set_property -dict [list \
 
 set wpu [create_bd_cell -type module -reference wpu_top wpu_0]
 set_property CONFIG.BUILD_ID "0x$build_id" $wpu
+set_property CONFIG.FPU $fpu $wpu
 
 apply_bd_automation -rule xilinx.com:bd_rule:axi4 -config [list \
     Clk_master "/zynq_ps/pl_clk0 ($mhz MHz)" \

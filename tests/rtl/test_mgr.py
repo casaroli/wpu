@@ -44,7 +44,10 @@ from cocotb.triggers import ClockCycles, FallingEdge  # noqa: E402
 
 from test_shell import BOARD, BUILD_ID, _setup  # noqa: E402
 
-BUILD = ROOT / "build" / "sim" / "mgr"
+# WPU_FPU=0: a core without the float unit (D-107), built beside the other; the images
+# made in advance then have software floats
+FPU = os.environ.get("WPU_FPU", "1") != "0"
+BUILD = ROOT / "build" / "sim" / ("mgr" if FPU else "mgr-nofpu")
 RUN = Path(os.environ.get("WPU_RUN_DIR", BUILD))    # one simulation's own files
 MGR_DIR = ROOT / "sw" / "wpu-mgr"
 MGR = MGR_DIR / "target" / "release" / "wpu-mgr"
@@ -513,6 +516,75 @@ async def _daemon(dut, iso: list[str], want_swaps: bool = True):
     await bridge(body)()
 
 
+@cocotb.test()
+async def float_unit(dut):
+    """A program that computes floats, through wpu-mgrd and wpu-run, on a core with the
+    unit or without it (WPU_FPU=0; D-107, D-108). From its .wasm it runs either way, with
+    the model's output: without the unit wpu-run converts it a second time, with
+    software floats. An image that needs the unit is refused there, its reason given;
+    one with software floats runs on both."""
+    import shutil
+    import threading
+    import time
+    t = await _setup(dut)
+    sock, cache = RUN / "wpu.sock", RUN / "cache"
+    shutil.rmtree(cache, ignore_errors=True)
+    sock.unlink(missing_ok=True)
+    conv = ROOT / "tools" / "wpu_convert.py"
+    env = {"PATH": os.environ["PATH"], "WPU_SOCKET": str(sock), "WPU_NO_SANDBOX": "1",
+           "XDG_CACHE_HOME": str(cache), "WPU_CONVERTER": str(conv)}
+    wasm = PROGS / "textstats.wasm"
+    img = {f: RUN / f"textstats-{f}.wpu" for f in ("unit", "soft")}
+    for f, p in img.items():
+        subprocess.run([sys.executable, str(conv), "--floats", f, str(wasm), "-o", str(p)], check=True,
+                       stdout=subprocess.DEVNULL)
+    want, out = _model("textstats", ["textstats"], TEXT)
+    bad = []
+
+    def body():
+        srv = Server(dut, t)
+        d = subprocess.Popen([str(MGR), "--sim", f"127.0.0.1:{srv.port}", "daemon", "--no-irq", "--contexts", "2",
+                              "--alive", "2", "--socket", str(sock), "--isolate", "off"],
+                             stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        log: list[str] = []
+        threading.Thread(target=lambda: log.extend(ln.rstrip() for ln in d.stderr), daemon=True).start()
+
+        def clients():
+            try:
+                for _ in range(600):
+                    if sock.exists():
+                        break
+                    time.sleep(0.1)
+                # the .wasm twice: converted, then from the cache
+                for i, p in enumerate((wasm, wasm, img["unit"], img["soft"])):
+                    c = subprocess.run([str(MGR), "exec", "--stats", str(p)], input=TEXT, capture_output=True,
+                                       env=env, timeout=1800)
+                    err = c.stderr.decode()
+                    dut._log.info(f"{p.name}: exit {c.returncode}; {err.strip()[-160:]}")
+                    if p == img["unit"] and not FPU:
+                        ok = c.returncode not in (0, 128) and not c.stdout and "--floats soft" in err
+                    else:
+                        ok = (c.returncode, c.stdout) == (want, out)
+                    if not ok:
+                        bad.append((p.name, c.returncode, c.stdout[-200:], err[-300:]))
+                    if (n := len(list((cache / "wpu").glob("*.wpu")))) != (1 if FPU else 2):
+                        bad.append(("conversions", i, n))
+            except Exception as e:      # noqa: BLE001 - reported below
+                bad.append(("clients", repr(e)))
+            finally:
+                d.terminate()
+        th = threading.Thread(target=clients)
+        th.start()
+        srv.serve()
+        th.join()
+        d.wait(timeout=60)
+        for ln in log:
+            dut._log.info(ln)
+
+    await bridge(body)()
+    assert not bad, bad
+
+
 def comp_daemon(dut, t, d: Path, progs: dict, bad: list):
     """What `compositions` and `gate_calls` share: a daemon with compositions run one
     after another, then some at once, on few contexts. progs: name -> (its end, its
@@ -782,11 +854,12 @@ def test_mgr_verilator():
     from cocotb_tools.runner import get_results, get_runner
     BUILD.mkdir(parents=True, exist_ok=True)
     subprocess.run(["make", "-s", "wasi-progs"], cwd=ROOT, check=True)
-    subprocess.run([sys.executable, str(ROOT / "tools" / "wpu_convert.py"),
+    conv = [sys.executable, str(ROOT / "tools" / "wpu_convert.py"), "--floats", "unit" if FPU else "soft"]
+    subprocess.run([*conv,
                     *[str(PROGS / f"{p}.wasm")
                       for p in sorted({c[0] for c in CASES} | {"spin", "files"})],
                     "-o", str(IMAGES)], check=True, stdout=subprocess.DEVNULL)
-    subprocess.run([sys.executable, str(ROOT / "tools" / "wpu_convert.py"),
+    subprocess.run([*conv,
                     *[str(PROGS / "p2" / f"{p}.wasm") for p in ("textstats", "primes", "files")],
                     "-o", str(IMAGES / "p2")], check=True, stdout=subprocess.DEVNULL)
     cargo = os.environ.get("CARGO", str(Path.home() / ".cargo" / "bin" / "cargo"))
@@ -799,7 +872,7 @@ def test_mgr_verilator():
                  ROOT / "rtl/core/wpu_core.sv", ROOT / "rtl/shell/axi/axil_wpu.sv",
                  ROOT / "tests/rtl/wpu_ddr_sim.sv", ROOT / "tests/rtl/wpu_shell_tb.sv"],
         hdl_toplevel="wpu_shell_tb",
-        parameters=dict(BOARD, BUILD_ID=BUILD_ID),
+        parameters=dict(BOARD, BUILD_ID=BUILD_ID, FPU=int(FPU)),
         build_args=["-Wall", "-Wno-DECLFILENAME", "--assert", "-O3", "--timing",
                     "--timescale", "1ns/1ps", "--x-assign", "unique", "--x-initial", "unique"],
         build_dir=BUILD,
@@ -836,4 +909,4 @@ def test_mgr_verilator():
 
 # every cocotb test above, the longest first
 TESTS = ["daemon_threads", "daemon", "daemon_slots", "wasi_programs", "compositions", "gate_calls", "wasi_p2",
-         "file_system", "demo"]
+         "file_system", "float_unit", "demo"]

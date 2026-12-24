@@ -28,8 +28,11 @@ FUNCREF = 0x70           # a 64-bit slot holding a table entry: entry pc | type 
 VALTYPE_NAME = {I32: "i32", I64: "i64", F32: "f32", F64: "f64", FUNCREF: "funcref"}
 NULL_REF = NULL_PC | NULL_TYPE << 32     # ref.null func, and an empty table entry
 
-# Floats are emulated by the host (profile v1, D-057): the converter turns every float
-# operation into a call of this internal import, which the manager binds itself.
+# Image flags: debug information; float instructions, for a core with the float unit
+FLAG_DEBUG, FLAG_FLOAT_UNIT = 0x2, 0x4
+
+# Floats emulated by the host (D-063): the converter turns every float operation into a
+# call of this internal import, which the manager binds itself.
 FLOAT_MODULE, FLOAT_NAME = "wpu:internal", "float"
 FLOAT_IMPORT = 63              # its host-call index (the last capability bit)
 # Bulk memory that needs the module's segments (memory.init, data.drop; D-068): the

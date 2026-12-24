@@ -13,10 +13,11 @@ from __future__ import annotations
 
 import struct
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from . import isa
 from . import flt
-from .image import (BULK_DATA_DROP, BULK_ELEM_DROP, BULK_IMPORT, BULK_MEMORY_INIT,
+from .image import (FLAG_DEBUG, FLAG_FLOAT_UNIT, BULK_DATA_DROP, BULK_ELEM_DROP, BULK_IMPORT, BULK_MEMORY_INIT,
                     BULK_NAME, BULK_TABLE_COPY, BULK_TABLE_FILL, BULK_TABLE_GET,
                     BULK_TABLE_GROW, BULK_TABLE_INIT, BULK_TABLE_SET, BULK_TABLE_SIZE,
                     F32, F64, FLOAT_IMPORT, MORE_IMPORT, Component, FLOAT_MODULE, FLOAT_NAME, FUNCREF, I32, I64,
@@ -629,6 +630,7 @@ _MEM = {0x28: (I32, 2), 0x29: (I64, 3), 0x2C: (I32, 0), 0x2D: (I32, 0), 0x2E: (I
 # float loads/stores move bits: the integer instruction of the same size
 _MEM_NAME = {0x2A: "I32_LOAD", 0x2B: "I64_LOAD", 0x38: "I32_STORE", 0x39: "I64_STORE"}
 
+FLOATS = ("unit", "soft", "host")
 UNKNOWN = None   # bottom type on a polymorphic stack
 
 
@@ -949,7 +951,7 @@ class FuncConverter:
                 src, dst = _REINTERPRET[op]
                 self.pop(src, off)
                 self.push(dst)
-            elif op in _SIGN_BIT and self.c.host_float:
+            elif op in _SIGN_BIT and self.c.floats != "unit":
                 pops, push = _FT[op]
                 self.pop_vals(pops, off)
                 self.push(push)
@@ -1038,13 +1040,18 @@ class FuncConverter:
 
     # -- profile v1 lowering ------------------------------------------------------
     def float_op(self, op: int, off: int) -> None:
-        """A float operation: an instruction of the core's float unit (D-064), or with
-        host_float a call of the manager's float import (D-063)."""
+        """A float operation: an instruction of the core's float unit (D-064), a call of
+        the software one (D-108), or of the manager's float import (D-063)."""
         pops, push = _FT[op]
         self.pop_vals(pops, off)
         self.push(push)
-        if not self.c.host_float:
+        if self.c.floats == "unit":
+            self.c.uses_unit |= self.live()
             self.emit(isa.BY_FLT_KEY[op].name, off)
+            return
+        if self.c.floats == "soft":
+            if self.live():
+                self.c.soft_fixups.append((self.emit("CALL", off, b=0), op))
             return
         self.max_stack = max(self.max_stack, len(self.vals) + len(pops))
         self.c.uses_float = True
@@ -1368,12 +1375,15 @@ class FuncConverter:
 
 class Converter:
     def __init__(self, data: bytes, debug: bool = False, permissive: bool = False,
-                 host_float: bool = False, natives: dict[int, tuple[str, int]] | None = None,
+                 floats: str = "unit", natives: dict[int, tuple[str, int]] | None = None,
                  guards: dict[int, int] | None = None):
         # guards: import index -> the function every other one calls in its place (it
         # calls the import and checks what comes back, compose.py)
+        # floats: "unit", the core's (D-064); "soft", routines added to the program (D-108);
+        # "host", the manager's (D-063)
+        assert floats in FLOATS, floats
         self.data = data
-        self.host_float = host_float
+        self.floats = floats
         self.permissive = permissive
         self.m = parse(data, permissive)
         self.natives = self.native_globals(natives or {})
@@ -1384,7 +1394,9 @@ class Converter:
         self.types: list[FuncType] = []
         self.call_fixups: list[tuple[int, int]] = []
         self.ref_fixups: list[tuple[int, int]] = []      # I64_CONST pc of ref.func, f
-        self.uses_float = False
+        self.uses_float = False      # the manager's
+        self.uses_unit = False
+        self.soft_fixups: list[tuple[int, int]] = []     # CALL pc, the float operation
         self.uses_bulk = False
 
     def native_globals(self, natives: dict[int, tuple[str, int]]) -> dict[int, tuple[str, int]]:
@@ -1421,6 +1433,23 @@ class Converter:
             self.e.emit("I32_CONST", off, b=i)
             self.e.emit("HOSTCALL", off, b=MORE_IMPORT, a=n + 1, k=k)
 
+    def add_softfloat(self, img: Image) -> None:
+        """The software float routines the program calls (D-108), behind its own
+        functions and numbered after them."""
+        e, at = self.e, {}
+        for pc, op in self.soft_fixups:
+            if op not in at:
+                lib = SoftFloat(self)
+                n = len(e.pcmap)
+                f = lib.routine(op)
+                # (a routine's instructions are nowhere in the program's Wasm)
+                for k in list(e.pcmap)[n:]:
+                    del e.pcmap[k]
+                f.wasm_index += self.m.n_funcs
+                img.funcs.append(f)
+                at[op] = f.entry_pc
+            e.patch_b(pc, at[op])
+
     def canon_type(self, t: FuncType) -> int:
         key = (t.params, t.results)
         if key not in self.type_ids:
@@ -1452,7 +1481,7 @@ class Converter:
         for i, body in enumerate(m.bodies):
             fidx = m.n_imported_funcs + i
             fc = FuncConverter(self, fidx, body)
-            mark = (len(e.code), dict(e.pcmap), len(self.call_fixups), len(self.ref_fixups))
+            mark = (len(e.code), dict(e.pcmap), len(self.call_fixups), len(self.ref_fixups), len(self.soft_fixups))
             try:
                 img.funcs.append(fc.run())
             except Unsupported:
@@ -1463,12 +1492,15 @@ class Converter:
                 e.pcmap = mark[1]
                 del self.call_fixups[mark[2]:]
                 del self.ref_fixups[mark[3]:]
+                del self.soft_fixups[mark[4]:]
                 t = m.func_type(fidx)
                 pc = e.emit("ENTER", body.offset, a=len(t.params), b=0,
                             k=min(len(t.results), 15))
                 stub_pcs.add(e.emit("UNREACHABLE", body.offset))
                 img.funcs.append(Func(fidx, pc, self.canon_type(t), len(t.params), 0,
                                       len(t.results), 0))
+
+        self.add_softfloat(img)
 
         if self.uses_float:
             img.imports.append(Import(FLOAT_IMPORT, self.canon_type(FuncType((), (I64,))),
@@ -1518,26 +1550,57 @@ class Converter:
         img.exports = m.exports
         img.start = m.start
         img.custom = [(n, d) for n, d in m.custom if n.startswith(".debug") or n == "name"]
-        img.flags = 0x2 if self.debug else 0
+        img.flags = (FLAG_DEBUG if self.debug else 0) | (FLAG_FLOAT_UNIT if self.uses_unit else 0)
         if self.permissive:
             img.stub_pcs = stub_pcs
         return img
 
 
+class SoftFloat(Converter):
+    """softfloat.wasm (sw/softfloat), its routines converted into another program's code.
+    They call nothing but two imports that stand for traps, and use no memory."""
+    _module: Module | None = None
+    _data = b""
+
+    def __init__(self, into: Converter):
+        cls = SoftFloat
+        if cls._module is None:
+            cls._data = (Path(__file__).parent / "softfloat.wasm").read_bytes()
+            cls._module = parse(cls._data)
+        self.data, self.m, self.e = cls._data, cls._module, into.e
+        self.floats, self.permissive, self.natives, self.guards = "unit", False, {}, {}
+        self.call_fixups, self.ref_fixups = [], []
+        self.canon_type = into.canon_type
+
+    def routine(self, op: int) -> Func:
+        i = next(x.index for x in self.m.exports if x.name == f"op_{op:02x}")
+        f = FuncConverter(self, i, self.m.bodies[i - self.m.n_imported_funcs]).run()
+        assert not self.call_fixups, op
+        return f
+
+    def call_import(self, i: int, t: FuncType, off: int | None, by: int | None = None) -> None:
+        if self.m.imports[i][1] == "nan":
+            self.e.emit("UNREACHABLE", off, b=1)            # BAD_CONVERSION
+        else:                                               # INT_OVERFLOW, as INT_MIN / -1
+            self.e.emit("I32_CONST", off, b=1 << 31)
+            self.e.emit("I32_CONST", off, b=0xFFFF_FFFF)
+            self.e.emit("I32_DIV_S", off)
+
+
 def convert(data: bytes, debug: bool = False, permissive: bool = False,
-            host_float: bool = False) -> Image:
+            floats: str = "unit") -> Image:
     """Convert a module. permissive=True is for tests only: functions that use
     unsupported features become stubs whose UNREACHABLE addresses are listed in
     image.stub_pcs, so a test can tell "reached a stub" from a genuine trap.
-    host_float=True: float operations call the manager (D-063) instead of the core's
-    float unit (D-064).
+    floats: how float operations run (FLOATS): on the core's float unit (D-064), in
+    software for a core without it (D-108), or in the manager (D-063, tests only).
 
     A WASI 0.2 program (a component, R3, D-096) converts as its program module, the
     image marked with a "wpu:component" section (image.Component)."""
     from . import component
     if component.is_component(data):
         prog = component.unpack(data)
-        img = Converter(prog.main, debug, permissive, host_float).run()
+        img = Converter(prog.main, debug, permissive, floats).run()
         img.component = Component(prog.run, prog.realloc)
         return img
-    return Converter(data, debug, permissive, host_float).run()
+    return Converter(data, debug, permissive, floats).run()

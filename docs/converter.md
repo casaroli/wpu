@@ -59,10 +59,37 @@ the integer code in files that also contain floats. Never used for real images.
 | atomics (`0xFE`, threads, R2) | classes `ATOM` and `RMW` (`isa.md` §3, D-075); the memarg's alignment must equal the natural one. A wait on a memory that is not shared becomes `UNREACHABLE` |
 | a shared memory, or an imported one (`env.memory`, what Rust threads use) | the image's memory section adds a shared flag and the import's name; the manager creates the memory with the import's limits (R2) |
 | constants | fixed-width immediates (no LEB128 in the image) |
+| float operations | the core's FLT and FCV instructions (`--floats unit`, the default), or calls of software routines (`--floats soft`, below) |
 | opcodes | **renumbered for the hardware**: `0xFC`-prefixed ops are folded in, and related ops are grouped so opcode bits select the functional unit and operation directly |
 
 **Type IDs:** structurally identical function signatures are canonicalized to one
 ID, so the `call_indirect` type check is a single equality comparison.
+
+### Software floats (D-108)
+
+For a core without the float unit (D-107), `--floats soft` makes each float operation a
+call of a routine in integer code, and the converter adds the routines the program
+uses, and only those, to its image. Loads, stores, constants, `reinterpret`, `abs` and
+`neg` need no routine.
+
+- **The routines** are our own C, `sw/softfloat/softfloat.c`, compiled to
+  `sw/wpu/softfloat.wasm` (13.6 KB, by `sw/softfloat/build.sh`; the file is in the
+  repository, so converting needs no compiler). They have no memory, no tables and no
+  calls out, so they add nothing a program could reach.
+- **The same results as the unit**, bit for bit: one rounding, to nearest even, with
+  subnormals, and one canonical NaN (`sw/wpu/flt.py`). A program cannot tell which it
+  got, except by time.
+- **The same traps.** A float-to-integer routine that meets a NaN ends in
+  `UNREACHABLE` with B = 1, which traps `BAD_CONVERSION`; one out of range divides the
+  smallest integer by −1, which traps `INT_OVERFLOW`. Such a trap
+  has no Wasm offset: the routine is nowhere in the program's Wasm.
+- **Which one an image needs** is a flag in its header (`FLAG_FLOAT_UNIT`): set if it
+  has any FLT or FCV instruction. `wpu-run` converts again with software floats when the
+  daemon answers that the core has no unit (`mgr.md`).
+- **Checked** by `sw/softfloat/check.c` against the host's own floats (60 million
+  operations a run, special values included), by `tests/sw/test_softfloat.py` against
+  `flt.py` through the converter and the model, and by the official float spec tests
+  converted with software floats.
 
 ### Worked example: factorial loop (from the SeoulTech ASP-DAC 2026 slides)
 

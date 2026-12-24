@@ -16,7 +16,7 @@ All outside input arrives through the logged host-call path (D-019).
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Callable
+from typing import Callable, ClassVar
 
 from . import isa
 from . import bulk, flt
@@ -158,6 +158,7 @@ class Context:
     # nothing more
     grown_from: int | None = None
     memory: bytearray | None = None    # a shared memory to use (a thread of a program, R2)
+    float_unit: ClassVar[bool] = True  # False: a core without it (D-107), FLT and FCV are illegal
 
     def __post_init__(self):
         img = self.image
@@ -483,6 +484,9 @@ class Context:
                  _sx(v, 8) & M64, _sx(v, 16) & M64, _sx(v, 32) & M64)[op]
             self._push(r)
         elif cls in (isa.Cls.FLT, isa.Cls.FCV):          # D-064: the core's float unit
+            if not self.float_unit:
+                self.pc = pc
+                self._trap(Trap.ILLEGAL_OP)
             key = isa.FLT_KEY[info.name]
             n = flt.OPS[key][0]
             b = self._pop() if n == 2 else None
@@ -622,7 +626,7 @@ class Context:
         if n == "NOP":
             pass
         elif n == "UNREACHABLE":
-            self._trap(Trap.UNREACHABLE)
+            self._trap(Trap.BAD_CONVERSION if i.b == 1 else Trap.UNREACHABLE)
         elif n == "BR":
             nxt = self._branch(i.k, i.a, i.b)
         elif n == "BR_IF":

@@ -1136,16 +1136,22 @@ mod tests {
     const TICK: Duration = Duration::from_millis(40);
 
     fn sched(nctx: u32) -> (Arc<Sched>, Arc<AtomicU32>) {
+        sched_slice(nctx, SLICE)
+    }
+
+    fn sched_slice(nctx: u32, slice: Duration) -> (Arc<Sched>, Arc<AtomicU32>) {
         let pokes = Arc::new(AtomicU32::new(0));
         let p = pokes.clone();
         let s = Sched::with_times(nctx, 16, Box::new(move |c| {
             p.fetch_or(1 << c, Ordering::SeqCst);
-        }), SLICE, TICK, Isolation::Off, Box::new(|_| {}));
+        }), slice, TICK, Isolation::Off, Box::new(|_| {}));
         (Arc::new(s), pokes)
     }
 
+    /// A context for `id`; a wait that does not end fails the test, not hangs it.
     fn take(s: &Sched, id: u64) -> u32 {
-        s.take(id, None, &|| false).unwrap().unwrap()
+        let t0 = Instant::now();
+        s.take(id, None, &|| t0.elapsed() > Duration::from_secs(20)).unwrap().expect("a context within 20 s")
     }
 
     /// An isolated scheduler: the programs whose turns began (each one's flush).
@@ -1473,7 +1479,10 @@ mod tests {
     /// program's threads (poked) while it holds contexts.
     #[test]
     fn handoff_stays_in_the_program() {
-        let (s, pokes) = sched(2);
+        // a's turn must outlast the first part, also on a loaded host: once it is over,
+        // a must give both contexts back, and its thread would wait for the first alone
+        let slice = Duration::from_millis(1000);
+        let (s, pokes) = sched_slice(2, slice);
         let (a, b) = (s.register(), s.register());
         for _ in 0..3 {
             s.active(a, true);
@@ -1481,7 +1490,7 @@ mod tests {
         s.active(b, true);
         let (c0, c1) = (take(&s, a), take(&s, a));
         let s2 = s.clone();
-        let hb = std::thread::spawn(move || s2.take(b, None, &|| false).unwrap());
+        let hb = std::thread::spawn(move || take(&s2, b));
         std::thread::sleep(Duration::from_millis(15));
         let s3 = s.clone();
         let ha = std::thread::spawn(move || take(&s3, a));
@@ -1492,16 +1501,16 @@ mod tests {
         s.give_back(a, c0);
         assert_eq!(ha.join().unwrap(), c0);
         // b gets a context only when a's turn is over: then a gives both back
-        std::thread::sleep(SLICE);
+        std::thread::sleep(slice);
         let t0 = Instant::now();
         while !s.releasing(a) {
-            assert!(t0.elapsed() < Duration::from_secs(1));
+            assert!(t0.elapsed() < Duration::from_secs(10));
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(s.turns_of(a) == 1);
         s.give_back(a, c0);
         s.give_back(a, c1);
-        assert!(hb.join().unwrap().is_some());
+        hb.join().unwrap();
     }
 
     /// A program comes back for as many contexts as it has active threads, though

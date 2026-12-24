@@ -60,13 +60,24 @@ WAKE = """
                (i32.atomic.rmw.add (i32.const 8) (i32.const 1)))
     (drop (i32.atomic.rmw.add (i32.const 12) (i32.const 1))))         ;; done
   (func (export "_start")
-    (local $woken i32)
+    (local $woken i32) (local $n i32)
     (drop (call $spawn (i32.const 0)))
     (drop (call $spawn (i32.const 1)))
     (drop (call $spawn (i32.const 2)))
+    ;; all three wait before the first notify, or there is no order to keep: they have
+    ;; arrived, then time for the last one's few instructions up to its wait
+    (block $here (loop $l
+      (br_if $here (i32.eq (i32.atomic.load (i32.const 4)) (i32.const 3)))
+      (br $l)))
+    (local.set $n (i32.const 400))
+    (loop $l (br_if $l (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
     (block $done (loop $l
       (local.set $woken (i32.add (local.get $woken)
                                  (memory.atomic.notify (i32.const 0) (i32.const 1))))
+      ;; it takes its number before the next one is woken (two awake may run in any order)
+      (block $took (loop $m
+        (br_if $took (i32.eq (i32.atomic.load (i32.const 8)) (local.get $woken)))
+        (br $m)))
       (br_if $done (i32.eq (local.get $woken) (i32.const 3)))
       (br $l)))
     ;; wait until every thread has recorded its result

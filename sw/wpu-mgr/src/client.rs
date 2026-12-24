@@ -42,10 +42,14 @@ fn os_err(what: &str) -> String {
     format!("{what}: {}", std::io::Error::last_os_error())
 }
 
-/// The program's image: read as is, or converted from Wasm through the cache.
-fn image_bytes(path: &str) -> Result<Vec<u8>, String> {
+/// The program's image: read as is, or converted from Wasm through the cache; `soft`:
+/// with software floats, for a core without the float unit (D-108).
+fn image_bytes(path: &str, soft: bool) -> Result<Vec<u8>, String> {
     let b = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
     if b.starts_with(b"WPUI") || b.starts_with(compose::MAGIC) {
+        if soft {
+            return Err(format!("{path}: needs a core with the float unit (convert it with --floats soft)"));
+        }
         return Ok(b);
     }
     if !b.starts_with(b"\0asm") {
@@ -54,6 +58,7 @@ fn image_bytes(path: &str) -> Result<Vec<u8>, String> {
     let conv = std::env::var("WPU_CONVERTER").unwrap_or_else(|_| CONVERTER.into());
     let mut id = crate::sha256::digest(&b).to_vec();
     id.extend_from_slice(&converter_id(Path::new(&conv)));
+    id.extend_from_slice(if soft { b"soft" } else { b"" });
     let key = sha256_hex(&id);
     let dir = cache_dir();
     let out = dir.join(format!("{key}.wpu"));
@@ -63,6 +68,7 @@ fn image_bytes(path: &str) -> Result<Vec<u8>, String> {
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let tmp = dir.join(format!("{key}.{}.tmp.wpu", std::process::id()));
     let st = std::process::Command::new("python3").arg(&conv).arg(path).arg("-o").arg(&tmp)
+        .args(if soft { &["--floats", "soft"][..] } else { &[] })
         .stdout(std::process::Stdio::null()).status().map_err(|e| format!("run the converter {conv}: {e}"))?;
     if !st.success() {
         let _ = std::fs::remove_file(&tmp);
@@ -88,7 +94,7 @@ impl Kind {
 }
 
 /// What a converted image depends on besides the module: the converter and the
-/// package it imports (`sw/wpu/*.py` beside its `tools/`, as `wpu_convert.py` finds
+/// package it imports (`sw/wpu`'s files beside its `tools/`, as `wpu_convert.py` finds
 /// it), so images an older converter made are not used once it changes. A digest of
 /// their contents: a few hundred KiB, read on each run (under a millisecond).
 fn converter_id(conv: &Path) -> [u8; 32] {
@@ -97,7 +103,7 @@ fn converter_id(conv: &Path) -> [u8; 32] {
         && let Ok(rd) = std::fs::read_dir(root.join("sw/wpu"))
     {
         let mut files: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.extension().is_some_and(|x| x == "py")).collect();
+            .filter(|p| p.extension().is_some_and(|x| x == "py" || x == "wasm")).collect();
         files.sort();
         for f in files {
             all.extend_from_slice(f.file_name().map(|n| n.as_encoded_bytes()).unwrap_or_default());
@@ -141,27 +147,30 @@ pub fn main(a: Vec<String>) -> Result<u8, String> {
     }
     let path = a.first().ok_or("usage: wpu-run [--pages N] [--threads N] [--stats] PROG.wasm [ARGS...]")?.clone();
     let t0 = std::time::Instant::now();
-    let img = image_bytes(&path)?;
-    let kind = Kind::parse(&img).map_err(|e| format!("{path}: {e}"))?;
-
     let sockp = std::env::var("WPU_SOCKET").unwrap_or_else(|_| daemon::SOCKET.into());
-    let mut s = UnixStream::connect(&sockp)
-        .map_err(|e| format!("connect to the WPU daemon at {sockp}: {e} (is wpu-mgrd running?)"))?;
-    let mut req = Vec::new();
-    req.extend_from_slice(b"WPUR");
-    for v in [daemon::VERSION, pages, threads, img.len() as u32] {
-        req.extend_from_slice(&v.to_le_bytes());
-    }
-    s.write_all(&req).and_then(|_| s.write_all(&img)).map_err(|e| format!("send the program: {e}"))?;
-    drop(img);
-    let (h, fds) = daemon::recv_fds(&s, 12).map_err(|e| format!("the daemon's answer: {e}"))?;
-    let u = |i: usize| u32::from_le_bytes(h[4 * i..4 * i + 4].try_into().unwrap());
-    let mut msg = vec![0u8; (u(2) as usize).min(1 << 16)];
-    s.read_exact(&mut msg).map_err(|e| e.to_string())?;
-    if u(0) != 0 {
-        return Err(format!("{path}: {}", String::from_utf8_lossy(&msg)));
-    }
-    let ctx = u(1);
+    let mut soft = false;
+    let (kind, mut s, ctx, msg, fds) = loop {
+        let img = image_bytes(&path, soft)?;
+        let kind = Kind::parse(&img).map_err(|e| format!("{path}: {e}"))?;
+        let mut s = UnixStream::connect(&sockp)
+            .map_err(|e| format!("connect to the WPU daemon at {sockp}: {e} (is wpu-mgrd running?)"))?;
+        let mut req = Vec::new();
+        req.extend_from_slice(b"WPUR");
+        for v in [daemon::VERSION, pages, threads, img.len() as u32] {
+            req.extend_from_slice(&v.to_le_bytes());
+        }
+        s.write_all(&req).and_then(|_| s.write_all(&img)).map_err(|e| format!("send the program: {e}"))?;
+        let (h, fds) = daemon::recv_fds(&s, 12).map_err(|e| format!("the daemon's answer: {e}"))?;
+        let u = |i: usize| u32::from_le_bytes(h[4 * i..4 * i + 4].try_into().unwrap());
+        let mut msg = vec![0u8; (u(2) as usize).min(1 << 16)];
+        s.read_exact(&mut msg).map_err(|e| e.to_string())?;
+        match u(0) {
+            0 => break (kind, s, u(1), msg, fds),
+            // no float unit there: once more, with software floats
+            daemon::NO_FLOAT_UNIT if !soft => soft = true,
+            _ => return Err(format!("{path}: {}", String::from_utf8_lossy(&msg))),
+        }
+    };
     let mbfd = *fds.first().ok_or("the daemon sent no mailbox")?;
     // a slot per thread (R2): as many as the memfd holds
     let nslots = (unsafe { libc::lseek(mbfd, 0, libc::SEEK_END) }.max(0) as usize / mbox::SIZE).max(1);

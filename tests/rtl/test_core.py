@@ -36,7 +36,9 @@ import cocotb  # noqa: E402
 import pytest  # noqa: E402
 from cocotb.triggers import RisingEdge  # noqa: E402
 
-BUILD = ROOT / "build" / "sim" / "core"
+# WPU_FPU=0: a core without the float unit (D-107), built beside the other
+FPU = os.environ.get("WPU_FPU", "1") != "0"
+BUILD = ROOT / "build" / "sim" / ("core" if FPU else "core-nofpu")
 RUN = Path(os.environ.get("WPU_RUN_DIR", BUILD))    # one simulation's own files
 TRACE = RUN / "trace.log"
 CORPUS = Path(os.environ.get("WPU_CORPUS", ROOT / "build" / "corpus" / "m1.pkl"))
@@ -44,11 +46,13 @@ PROGRAMS = ROOT / "tests" / "programs"
 # Pools large enough that 8 contexts each get the recorded default configuration
 # (16 K stack slots, 1 K frames), 512 KiB of code and 8 MiB of linear memory.
 PARAMS = {"NCTX": 8, "CODE_AW": 22, "STACK_AW": 17, "CSTACK_AW": 13, "GLOBALS_AW": 12,
-          "TABLE_AW": 16, "MEM_AW": 26}
+          "TABLE_AW": 16, "MEM_AW": 26, "FPU": int(FPU)}
 
 
 async def _setup(dut):
     from tests.common.simcore import PortSim, TraceDemux, reset
+    from wpu.model import Context
+    Context.float_unit = FPU
     await reset(dut)
     return PortSim(dut), TraceDemux(TRACE)
 
@@ -899,8 +903,9 @@ async def profile_v1(dut):
 
     def body():
         wpu = Wpu(t)
-        for host_float in (False, True):
-            check(wpu, convert(wat, host_float=host_float))
+        assert wpu.g("FEATURES") == int(FPU)
+        for floats in ("unit", "soft", "host"):       # ("unit" without one: each a trap, as the model)
+            check(wpu, convert(wat, floats=floats))
         check(wpu, convert(wasmtime.wat2wasm(TABLE_WAT)), TABLE_CALLS)
         check(wpu, convert(wasmtime.wat2wasm(TAIL_WAT)), TAIL_CALLS, depth=16)
         _fence_clear(wpu)
@@ -2190,6 +2195,21 @@ async def gates(dut):
         mine = sum(d.retired - x for d, x in zip((a, b, c), r0))
         dut._log.info(f"gates: {mine} instructions of three programs beside {s} of a spinning one")
         assert not g.served and mine / 2 < s < 3 * mine, (mine, s)
+
+        # a callee that returns another number of results than its caller takes: no
+        # return, the call is the host's, the callee's result stays on its own stack
+        # (last: the programs do not end these calls, as the model's would)
+        calls()
+        for i, f, sp, n in ((1, "count", 1, 2), (2, "none", 0, 6)):   # (import, entry; calls until then)
+            g.gate("a", i, "b", f)
+            g.p["a"].start("calls", 1)
+            assert t.wait_stop(0, 1.0) and a.state == S_HOSTCALL and a.reg("HC_IDX") == i, (f, a.state)
+            assert (b.state, b.reg("SP"), b.reg("LINK") & 2) == (S_DONE, sp, 2), f
+            assert calls() == n, f
+            for d in (a, b):
+                d.set("STATE", S_READY)
+            g.open("b")
+            g.gate("a", i, "b", ("none", "count")[i - 1])
         assert wpu.g("ICACHE") >> 16 == 0 and wpu.g("MCACHE") >> 16 == 0, "AXI errors"
         _fence_clear(wpu)
     await run_jobs([body])

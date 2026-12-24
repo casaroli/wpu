@@ -720,6 +720,10 @@ fn peer(s: &UnixStream) -> String {
     format!("pid {} uid {}", c.pid, c.uid)
 }
 
+/// A reply's status, besides 0 (started) and 1 (refused, the message says why): the
+/// program has float instructions, and the core no float unit (D-107).
+pub const NO_FLOAT_UNIT: u32 = 2;
+
 fn reply(s: &UnixStream, status: u32, ctx: u32, msg: &str, fds: &[RawFd]) -> Result<(), String> {
     let mut o = Vec::new();
     for v in [status, ctx, msg.len() as u32] {
@@ -750,6 +754,9 @@ fn serve_client(wpu: &Arc<Wpu>, sched: &Arc<Sched>, mut s: UnixStream, who: &str
         Err(e) => return reply(&s, 1, 0, &format!("image: {e}"), &[]),
     };
     drop(b);
+    if !wpu.float_unit && img.needs_float_unit() {
+        return reply(&s, NO_FLOAT_UNIT, 0, "needs a core with the float unit", &[]);
+    }
     let sock = s.as_raw_fd();
     let id = sched.register();
     // the thread's name: the program (top -H, ps -T; its threads are p<id>.<slot>)
@@ -800,6 +807,13 @@ impl Loaded {
             return Composition::parse(b).map(Loaded::Many);
         }
         Image::parse(b).map(|i| Loaded::One(Box::new(i)))
+    }
+
+    fn needs_float_unit(&self) -> bool {
+        match self {
+            Loaded::One(i) => i.needs_float_unit(),
+            Loaded::Many(c) => c.progs.iter().any(|p| p.img.needs_float_unit()),
+        }
     }
 }
 

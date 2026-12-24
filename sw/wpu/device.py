@@ -53,7 +53,7 @@ G = dict(ID=0x000, VERSION=0x004, NCTX=0x008, BUILD=0x00C, CODE_MAX=0x010, STACK
          PORT_BASE=0x074, SWAIT=0x078, NKW=0x07C, KW=0x080,
          SLOTS=0x0C0, SLOT_LEN=0x0C4, SLOT_PAD=0x0C8, SCHED_N=0x0CC, SCHED0=0x0D0,
          SCHED1=0x0D4, SLOT_AT_LO=0x0D8, SLOT_AT_HI=0x0DC, SLOT_LATE=0x0E0, SW_MAX=0x0E4,
-         PORT_DOM=0x0E8, ENGINE=0x0EC, CALLS=0x0F0)
+         PORT_DOM=0x0E8, ENGINE=0x0EC, CALLS=0x0F0, FEATURES=0x0F4)
 # SLOTS... (VERSION 11, D-089): SLOTS [0] on, read [1] a domain runs, [7:4] the slot's
 # domain, [11:8] its index; SLOT_LEN and SLOT_PAD in cycles; SCHED_N slots a round and
 # SCHED0/1 their domains, 4 bits each; SLOT_AT the cycle the slot's grid started;
@@ -87,7 +87,7 @@ CTRL_STEP, CTRL_FUEL, CTRL_STOP, CTRL_YIELD = 1, 2, 4, 8
 DBG_NAMES = {1: "BRK", 2: "STEP", 3: "STOP", 4: "HALT", 5: "BREAKPOINT", 6: "WATCHPOINT",
              7: "ENTRY"}
 CORE_ID = 0x57505531
-VERSION = 13
+VERSION = 14
 IC_SPREAD = 64 << 10      # carve(): spread code bases over an instruction cache this size
 
 CAPS = ("CODE_MAX", "STACK_MAX", "CSTACK_MAX", "GLOBALS_MAX", "TABLE_MAX", "MEM_MAX")

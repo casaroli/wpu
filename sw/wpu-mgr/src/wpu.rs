@@ -178,6 +178,8 @@ pub const QUANTUM: u32 = 1024;
 pub struct Wpu {
     pub t: Arc<dyn Transport>,
     pub nctx: u32,
+    /// the core has the float unit (D-107)
+    pub float_unit: bool,
     pub caps: [u32; 6],
     sh: Mutex<Shared>,
     /// the stop interrupt (D-069), when the daemon took it; else waits spin
@@ -421,7 +423,8 @@ impl Wpu {
         let pools = caps.iter().enumerate()
             .map(|(i, &s)| Pool { size: s, align: match i { P_CODE => 4, P_MEM => PAGE as u32, _ => 1 }, used: vec![] })
             .collect();
-        Ok(Wpu { nctx, caps, t, sh: Mutex::new(Shared { pools, images: Pool { size: 0, align: PAGE as u32, used: vec![] },
+        let float_unit = g(g::FEATURES) & 1 != 0;
+        Ok(Wpu { nctx, caps, float_unit, t, sh: Mutex::new(Shared { pools, images: Pool { size: 0, align: PAGE as u32, used: vec![] },
                                                      images_at: 0, code: HashMap::new(), tags: BTreeSet::new() }), irq: Default::default(),
                  port: Mutex::new(()), swait: Mutex::new(0),
                  kw: Mutex::new(Kw { waits: Vec::new(), regs: vec![None; nkw as usize], shown: 0,
@@ -965,8 +968,11 @@ impl Program {
     fn build(wpu: Arc<Wpu>, img: Arc<Image>, ctx: u32, grants: &[u32], lim: Limits,
              thread: Option<(Seed, Arc<Group>, usize)>) -> Result<Program, String> {
         if uses_internal(&img, regs::image::FLOAT_NAME) {
-            return Err("image computes floats in the host (converted with host_float); \
+            return Err("image computes floats in the host (converted with floats=host); \
                         the native manager runs floats on the core only".into());
+        }
+        if img.needs_float_unit() && !wpu.float_unit {
+            return Err("the program needs a core with the float unit".into());
         }
         let (min_pages, max_pages) = match img.memory {
             Some((mn, mx)) => {

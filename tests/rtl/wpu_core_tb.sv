@@ -3,7 +3,8 @@
 `default_nettype none
 module wpu_core_tb #(
     parameter int NCTX = 8, CODE_AW = 20, STACK_AW = 14, CSTACK_AW = 10, GLOBALS_AW = 10,
-    parameter int TABLE_AW = 16, MEM_AW = 26
+    parameter int TABLE_AW = 16, MEM_AW = 26,
+    parameter bit FPU = 1
 ) (
     input  wire         rst_n,
     input  wire         h_valid,
@@ -31,7 +32,7 @@ module wpu_core_tb #(
     logic [1:0]   m_axi_rresp, m_axi_bresp;
 
     wpu_core #(.NCTX(NCTX), .CODE_AW(CODE_AW), .STACK_AW(STACK_AW), .CSTACK_AW(CSTACK_AW),
-               .GLOBALS_AW(GLOBALS_AW), .TABLE_AW(TABLE_AW), .MEM_AW(MEM_AW)) u_core (.*);
+               .GLOBALS_AW(GLOBALS_AW), .TABLE_AW(TABLE_AW), .MEM_AW(MEM_AW), .FPU(FPU)) u_core (.*);
 
     wpu_ddr_sim #(.AW(MEM_AW)) u_ddr (.clk, .rst_n,
         .araddr(m_axi_araddr), .arvalid(m_axi_arvalid), .arready(m_axi_arready),

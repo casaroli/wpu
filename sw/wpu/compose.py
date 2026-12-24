@@ -588,9 +588,9 @@ class Prog:
     # comes back: index -> the function
     guards: dict[int, int] = field(default_factory=dict)
 
-    def image(self):
+    def image(self, floats: str = "unit"):
         from .convert import Converter
-        return Converter(self.main, natives=self.natives, guards=self.guards).run()
+        return Converter(self.main, natives=self.natives, guards=self.guards, floats=floats).run()
 
 
 @dataclass
@@ -1000,11 +1000,11 @@ MAX_PROGS = 16                                # sw/wpu-mgr/src/compose.rs
 PRIM_CODES = ("bool", "s8", "u8", "s16", "u16", "s32", "u32", "s64", "u64", "f32", "f64", "char", "string")
 
 
-def to_bytes(ln: Linked) -> bytes:
+def to_bytes(ln: Linked, floats: str = "unit") -> bytes:
     """The composition for the native manager (sw/wpu-mgr/src/compose.rs reads it): the
     programs' images, and what each import stands for, types and resources resolved."""
     from .image import Component
-    imgs = [p.image() for p in ln.progs]
+    imgs = [p.image(floats) for p in ln.progs]
     if len(imgs) > MAX_PROGS:
         raise NotAProgram(f"a composition of {len(imgs)} programs (at most {MAX_PROGS})")
     owners: list = []
@@ -1125,15 +1125,16 @@ def to_bytes(ln: Linked) -> bytes:
     return bytes(out + body)
 
 
-def file_bytes(data: bytes) -> bytes:
-    """What the managers load for a Wasm module, a WASI 0.2 program or a composition."""
+def file_bytes(data: bytes, floats: str = "unit") -> bytes:
+    """What the managers load for a Wasm module, a WASI 0.2 program or a composition;
+    `floats`: as `convert`'s."""
     from . import component
     from .convert import convert
     if component.is_component(data):
         ln = link(data)
         if len(ln.progs) > 1 or ln.async_:
-            return to_bytes(ln)
-    return convert(data).to_bytes()
+            return to_bytes(ln, floats)
+    return convert(data, floats=floats).to_bytes()
 
 
 # ------------------------------------------------------------------ running one

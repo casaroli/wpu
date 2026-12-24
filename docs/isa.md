@@ -129,6 +129,9 @@ The `if` instruction becomes `BR_UNLESS`; `else` becomes a `BR` to the end.
 - **Import stubs:** an import reachable through the table, an export or the
   start function gets a stub `ENTER; LOCAL_GET 0..n−1; HOSTCALL; RETURN`.
 
+- **`UNREACHABLE`**: traps. With B = 1 (what software floats end in at a NaN, D-108) the
+  trap is `BAD_CONVERSION`, else `UNREACHABLE`.
+
 ### Memory
 `ea = zext32(addr) + B` (33 bits). The access traps `OOB_MEMORY` unless
 `ea + size ≤ mem_bytes`. A is the alignment hint and is ignored.

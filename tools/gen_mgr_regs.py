@@ -67,6 +67,7 @@ def render() -> str:
     L.append(f"    pub const FORMAT_VERSION: u16 = {im.FORMAT_VERSION};")
     L.append(f"    pub const NULL_PC: u32 = {im.NULL_PC:#x};")
     L.append(f"    pub const NULL_TYPE: u16 = {im.NULL_TYPE:#x};")
+    L.append(f"    pub const FLAG_FLOAT_UNIT: u16 = {im.FLAG_FLOAT_UNIT};")
     L.append(f'    pub const FLOAT_MODULE: &str = "{im.FLOAT_MODULE}";')
     L.append(f"    pub const FLOAT_IMPORT: u32 = {im.FLOAT_IMPORT};")
     L.append("    /// imports from this one on: called through this host-call index, the import's own")

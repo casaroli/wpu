@@ -38,6 +38,8 @@ BUILD_ID   := $(if $(GIT_DIRTY),D,0)$(GIT_HASH)
 HELLO_OUT  := build/ultra96v2/hello
 WPU_OUT    := build/ultra96v2/wpu
 PL_MHZ     ?= 100
+# 0: a core without the float unit (D-107); give it a WPU_OUT of its own
+FPU        ?= 1
 WPU_RTL    := rtl/core/wpu_isa_pkg.sv rtl/core/wpu_ram2.sv rtl/core/wpu_mcache.sv rtl/core/wpu_icache.sv rtl/core/wpu_fpu.sv rtl/core/wpu_core.sv \
               rtl/shell/axi/axil_wpu.sv boards/ultra96v2/wpu/wpu_top.v boards/ultra96v2/wpu/build.tcl
 
@@ -94,7 +96,7 @@ $(WPU_OUT)/wpu.bit: $(WPU_RTL)
 	@mkdir -p $(WPU_OUT)
 	set -o pipefail; source $(VIVADO_DIR)/settings64.sh && cd $(WPU_OUT) && \
 	  vivado -mode batch -nojournal -log vivado.log -source $(CURDIR)/boards/ultra96v2/wpu/build.tcl \
-	         -tclargs $(CURDIR)/$(WPU_OUT) $(BUILD_ID) $(JOBS) $(PL_MHZ) | grep -E 'WPU-BUILD|ERROR|CRITICAL'
+	         -tclargs $(CURDIR)/$(WPU_OUT) $(BUILD_ID) $(JOBS) $(PL_MHZ) $(FPU) | grep -E 'WPU-BUILD|ERROR|CRITICAL'
 	@echo $(BUILD_ID) > $(WPU_OUT)/build_id
 
 BOARD_DIR  := build/board
@@ -228,7 +230,7 @@ MGRD_DEMO  := $(WASI_PROGS)
 board-mgrd: $(WPU_OUT)/wpu.bit $(MGR_BIN) $(MGRD_DEMO)
 	mkdir -p $(MGRD_STAGE)/sw/wpu $(MGRD_STAGE)/tools
 	cp $(WPU_OUT)/wpu.bit $(WPU_OUT)/wpu.hwh tools/board/load_bit.py $(MGR_BIN) boards/ultra96v2/wpu-mgrd/* $(MGRD_STAGE)/
-	cp sw/wpu/*.py $(MGRD_STAGE)/sw/wpu/
+	cp sw/wpu/*.py sw/wpu/*.wasm $(MGRD_STAGE)/sw/wpu/
 	cp tools/wpu_convert.py $(MGRD_STAGE)/tools/
 	ssh $(BOARD) 'mkdir -p wpu/binfmt_misc wpu/mgrd/demo'
 	rsync -a boards/ultra96v2/binfmt_misc/ $(BOARD):wpu/binfmt_misc/

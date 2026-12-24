@@ -95,7 +95,7 @@ M = {
  "gate: a write shuts it": (("formal",), ("if (!h_ctx_busy) open_b[hctx] <= 0;", "")),
  "gate: OPEN of a stopped context": (("formal",), ("CMD_OPEN: if (!h_ctx_busy && (st_b[hctx] == S_READY ||\n                                                              st_b[hctx] == S_DONE)) begin",
                                                    "CMD_OPEN: if (!h_ctx_busy) begin")),
- "gate: the callee's stack": (("formal",), ("U_GW: if (a.sp >= d.stack_limit) trap(TRAP_STACK_OVERFLOW);",
+ "gate: the callee's stack": (("cocotb", "gates"), ("U_GW: if (a.sp >= d.stack_limit) trap(TRAP_STACK_OVERFLOW);",
                                             "U_GW: if (1'b0) trap(TRAP_STACK_OVERFLOW);")),
  "gate: return to a caller that waits": (("formal",), ("wire g_back  = cl_v[cur] && st_b[cl_from[cur]] == S_CALLING &&",
                                                        "wire g_back  = cl_v[cur] &&")),

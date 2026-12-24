@@ -251,6 +251,38 @@ Cost of the unit:
 The R1 demo passes with this build; the C and Rust tenants now compute their floats
 on the core.
 
+## Software floats against the unit (2026-12-24, simulation)
+
+For a core without the float unit (D-107) the converter adds routines in integer code
+(D-108, `converter.md` §3). The same C loops, `r[i] = a[i] op b[i]` over 64 ordinary
+numbers, converted both ways and run on the same simulated core with warm caches.
+Cycles per step, the loop, the loads and the store included:
+
+| | Unit | Software | Instructions, software |
+|---|---|---|---|
+| f64 add | 46 | 327 | 182 |
+| f64 multiply | 48 | 372 | 192 |
+| f64 divide | 109 | 537 | 221 |
+| f64 square root | 108 | 653 | 195 |
+| f64 compare | 39 | 105 | 52 |
+| i32 to f64 | 32 | 77 | 39 |
+| f64 to i32 | 58 | 177 | 84 |
+| f32 add | 33 | 306 | 185 |
+| f32 multiply | 35 | 266 | 150 |
+| f32 divide | 96 | 338 | 157 |
+| f64 to f32 | 32 | 197 | 94 |
+
+The empty f64 loop with an integer operation in the float's place takes 35 cycles, so an
+f64 add costs about 11 cycles on the unit and 290 in software: 7 times in this loop, 26
+times for the operation alone. Divide and square root are 7 to 8 times slower, since the
+unit takes a bit a cycle there, and so does the integer divider that the routines use.
+Berkeley SoftFloat 3e, compiled to Wasm and called the same way, took 365 cycles for an
+f64 add, 442 for a multiply, 525 for a divide and 530 for a square root. A call of the
+host for each operation would take about 1,300.
+
+Code size: 10 to 17 KB more for the C and Rust test programs that use floats (their
+`printf` alone needs most routines), nothing for the others.
+
 ## R1: the native manager on the board (2026-12-13, BUILD 0eb06366)
 
 `make board-mgr`: `wpu-mgr bench` (same programs as `hostcall_cost.py`):

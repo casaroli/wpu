@@ -34,6 +34,14 @@ def test_spec_file(name):
     assert not r.failed, "\n".join(r.failures[:20])
 
 
+@pytest.mark.parametrize("name", [n for n in FILES if n.startswith(("f32", "f64", "float", "conversions", "const"))])
+def test_spec_software_floats(name):
+    """The float files again, for a core without the float unit (D-108)."""
+    r, unit = run_file(JSON / name / f"{name}.json", floats="soft"), run_file(JSON / name / f"{name}.json")
+    assert not r.failed, "\n".join(r.failures[:20])
+    assert r.passed == unit.passed
+
+
 def test_spec_pass_floor():
     if _totals["files"] != len(FILES):
         pytest.skip("run the whole spec suite to check the floor")

@@ -30,6 +30,10 @@ RUNS = {
     "four-cache": (area.PART, 1, FOUR | SMALL),
     "four-lean": (area.PART, 1, FOUR | SMALL | dict(NKW=4, NBP=1, NWP=1)),
     "two": (area.PART, 1, TWO),
+    # without the float unit (D-107)
+    "eight-nofpu": (area.PART, 1, BOARD | dict(FPU=0)),
+    "two-lean": (area.PART, 1, TWO | SMALL),
+    "two-lean-nofpu": (area.PART, 1, TWO | SMALL | dict(FPU=0)),
     "k26-4": (K26, 2, FOUR | SMALL),
     "zu3-2": (area.PART, 2, TWO | SMALL),
 }

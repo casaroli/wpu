@@ -5,6 +5,7 @@
 // 4-beat INCR reads of a 64-byte line and single-beat writes, 16 bytes per beat.
 
 module wpu_top #(
+    parameter        FPU      = 1,            // the float unit (D-107)
     parameter [31:0] BUILD_ID = 32'h0000_0000
 ) (
     (* X_INTERFACE_INFO = "xilinx.com:signal:clock:1.0 clk CLK" *)
@@ -139,6 +140,7 @@ module wpu_top #(
         .GLOBALS_AW (10),
         .TABLE_AW   (12),
         .MEM_AW     (28),
+        .FPU        (FPU != 0),
         .BUILD_ID   (BUILD_ID)
     ) u_wpu (
         .clk            (clk),

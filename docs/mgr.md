@@ -219,8 +219,8 @@ and the daemon's log must show swaps, the pause, the halt, and no errors. Then t
 threaded programs (R2: `tests/sw/daemon_threads.py`, pthreads in C, Rust std
 threads) alone and all at once, each checked by its exit status or exact output,
 and the log must show waits the daemon kept. The
-simulation (`tests/rtl/test_mgr.py`, seven simulations, up to three at
-once, about 50 minutes) stays the gate for RTL changes
+simulation (`tests/rtl/test_mgr.py`, ten simulations, up to three at
+once; `WPU_FPU=0` for a core without the float unit) stays the gate for RTL changes
 and before a Vivado build: it checks the manager against the RTL itself, deterministic,
 with the paths the board no longer takes (memory through the mailbox).
 
@@ -231,7 +231,11 @@ with the paths the board no longer takes (memory through the mailbox).
 - **wpu-run** (`wpu-mgr exec`, a link `/usr/local/bin/wpu-run`) is what
   binfmt_misc starts for files beginning with `\0asm` or `WPUI`. A `.wasm` is
   converted once (`python3 /usr/local/lib/wpu/tools/wpu_convert.py`) and cached in
-  `~/.cache/wpu/<sha256>.wpu`. The process serves the program's WASI as the
+  `~/.cache/wpu/<sha256>.wpu`. On a core without the float unit (D-107) the daemon
+  answers a program that has float instructions with a status of its own
+  (`NO_FLOAT_UNIT`); wpu-run converts it again with software floats (D-108), cached
+  beside the other, and asks again. An image converted by hand is refused with the
+  option to convert it with (`--floats soft`). The process serves the program's WASI as the
   invoking user: arguments, environment, stdin (read live, when the program reads it),
   stdout, stderr, and the current directory as `.` (read-write).
 - **Sandbox:** the kernel has no Landlock, so wpu-run uses what the worker uses, in

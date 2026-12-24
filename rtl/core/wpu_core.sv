@@ -59,6 +59,7 @@ module wpu_core
     parameter int NBP        = 4,    // hardware breakpoints
     parameter int NWP        = 2,    // hardware watchpoints
     parameter int NKW        = 8,    // kept-wait addresses of the notify filter (R2, 1..16)
+    parameter bit FPU        = 1,    // the float unit (0: FLT and FCV are illegal instructions)
     parameter logic [31:0] SL_TAIL = 32'd512, // the pad's last cycles, in which no DDR word starts
     parameter logic [31:0] BUILD_ID = 32'h0  // git hash of the build (BUILD register)
 ) (
@@ -162,6 +163,8 @@ module wpu_core
     localparam logic [11:0] G_PORT_DOM = 12'h0E8, G_ENGINE = 12'h0EC;
     // VERSION 13 (D-105): the calls the core made through gates (read)
     localparam logic [11:0] G_CALLS = 12'h0F0;
+    // what this core has (read): [0] the float unit
+    localparam logic [11:0] G_FEATURES = 12'h0F4;
     // the notify filter (VERSION 10): kept-wait address i at 0x080 + 4*i (bit 0 valid,
     // [MEM_AW-1:2] a physical address in the window, as WAIT_PA)
     localparam logic [11:0] G_KW = 12'h080;
@@ -832,8 +835,12 @@ module wpu_core
         mul_s2 <= mul_s1;
     end
 
-    wpu_fpu u_fpu (.clk, .rst_n, .start(fp_go), .cv(fp_cv), .op(fp_op), .a(fp_a), .b(fp_b),
-                   .done(fp_done), .y(fp_y), .trap(fp_trap));
+    if (FPU) begin : g_fpu
+        wpu_fpu u_fpu (.clk, .rst_n, .start(fp_go), .cv(fp_cv), .op(fp_op), .a(fp_a), .b(fp_b),
+                       .done(fp_done), .y(fp_y), .trap(fp_trap));
+    end else begin : g_no_fpu
+        assign {fp_done, fp_y, fp_trap} = '0;
+    end
     // done is one cycle; a cache may hold the core in that cycle, so keep it until the
     // next start (y and trap stay until then)
     logic fp_got;
@@ -1141,9 +1148,10 @@ module wpu_core
         for (int c = 0; c < NCTX; c++) states[4*c +: 4] = st_b[c];
         case (o)
             G_ID:          return 32'h5750_5531;          // "WPU1"
-            G_VERSION:     return 32'd13;  // calls through gates (D-105); 12: save engine, PORT_DOM (D-093)
+            G_VERSION:     return 32'd14;  // FEATURES (D-107); 13: calls through gates (D-105); 12: save engine, PORT_DOM (D-093)
             G_PORT_DOM:    return {23'd0, pd_miss, 4'd0, port_dom};
             G_CALLS:       return calls;
+            G_FEATURES:    return {31'd0, FPU};
             G_ENGINE:      return {e_cnt, 8'd0, 4'(e_ctx), 3'd0, e_on};
             // [2] (VERSION 12): a pad, its switch done (the save engine may take any
             // context's words)
@@ -1356,7 +1364,7 @@ module wpu_core
         x_woff = a.sp; x_wdata = '0; x_tos = tos; x_npc = seq_pc;
         taken = (tos[31:0] != 0) ^ (opc == OPC_BR_UNLESS);
         case (icls)
-            CLS_FLT, CLS_FCV: x_pops = fp_unary ? 2'd1 : 2'd2;     // slow path: U_FPU
+            CLS_FLT, CLS_FCV: x_pops = !FPU ? 2'd0 : fp_unary ? 2'd1 : 2'd2;   // slow path: U_FPU
             CLS_ALU, CLS_CMP, CLS_CONV: begin
                 x_pops = alu_unary ? 2'd1 : 2'd2;
                 if (!is_mul && !is_div) begin
@@ -2006,7 +2014,8 @@ module wpu_core
                     if ({1'b0, b} >= 33'(a.nloc)) trap(TRAP_LOCAL_OOB);
                 OPC_GLOBAL_GET, OPC_GLOBAL_SET:
                     if (b >= d.n_globals) trap(TRAP_GLOBAL_OOB);
-                OPC_UNREACHABLE: trap(TRAP_UNREACHABLE);
+                // (B = 1: software's conversion of a NaN to an integer, D-108)
+                OPC_UNREACHABLE: trap(b == 32'd1 ? TRAP_BAD_CONVERSION : TRAP_UNREACHABLE);
                 OPC_ENTER:       trap(TRAP_ILLEGAL_OP);
                 // BRK stops for the debugger only with the debug capability
                 OPC_BRK: if (d.debug_en) stop(S_HALTED, {4'd0, DBG_BRK});
@@ -2523,7 +2532,8 @@ module wpu_core
                     end else begin
                         a.sp <= a.sp - SW'(x_pops);
                         case (icls)
-                            CLS_FLT, CLS_FCV: begin       // a = second popped, b = top
+                            CLS_FLT, CLS_FCV: if (!FPU) trap(TRAP_ILLEGAL_OP);
+                            else begin                    // a = second popped, b = top
                                 fp_go <= 1;
                                 fp_cv <= icls == CLS_FCV;
                                 fp_op <= iop[5:0];

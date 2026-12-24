@@ -95,7 +95,7 @@ def _trap_matches(text: str, code: Trap) -> bool:
     return False
 
 
-def run_file(json_path: Path) -> Result:
+def run_file(json_path: Path, floats: str = "unit") -> Result:
     res = Result()
     spec = json.loads(json_path.read_text())
     base = json_path.parent
@@ -123,7 +123,7 @@ def run_file(json_path: Path) -> Result:
             if cmd.get("module_type", "binary") != "binary":
                 current = "text module"
             else:
-                current = _instantiate(base / cmd["filename"], res, line)
+                current = _instantiate(base / cmd["filename"], res, line, floats)
             if not isinstance(current, Context):
                 poison()      # it may have linked to a registered instance
             if "name" in cmd:
@@ -246,9 +246,9 @@ def run_file(json_path: Path) -> Result:
     return res
 
 
-def _instantiate(path: Path, res: Result, line: int) -> Context | str:
+def _instantiate(path: Path, res: Result, line: int, floats: str) -> Context | str:
     try:
-        img = convert(path.read_bytes(), permissive=True)
+        img = convert(path.read_bytes(), permissive=True, floats=floats)
     except Unsupported as e:
         return f"unsupported: {str(e).split(' is not')[0].split(': ')[-1]}"
     except InvalidModule as e:

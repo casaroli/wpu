@@ -58,6 +58,7 @@ pub mod g {
     pub const PORT_DOM: u32 = 0x0e8;
     pub const ENGINE: u32 = 0x0ec;
     pub const CALLS: u32 = 0x0f0;
+    pub const FEATURES: u32 = 0x0f4;
 }
 
 pub const CTX_REGS: u32 = 0x1000;
@@ -145,7 +146,7 @@ pub const CTRL_FUEL: u32 = 2;
 pub const CTRL_STOP: u32 = 4;
 pub const CTRL_YIELD: u32 = 8;
 pub const CORE_ID: u32 = 0x57505531;
-pub const VERSION: u32 = 13;
+pub const VERSION: u32 = 14;
 
 /// trap codes (sw/wpu/isa.py Trap)
 pub mod trap {
@@ -203,6 +204,7 @@ pub mod image {
     pub const FORMAT_VERSION: u16 = 1;
     pub const NULL_PC: u32 = 0xffffffff;
     pub const NULL_TYPE: u16 = 0xffff;
+    pub const FLAG_FLOAT_UNIT: u16 = 4;
     pub const FLOAT_MODULE: &str = "wpu:internal";
     pub const FLOAT_IMPORT: u32 = 63;
     /// imports from this one on: called through this host-call index, the import's own

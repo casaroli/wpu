@@ -23,6 +23,7 @@ module axil_wpu #(
     parameter int GLOBALS_AW = 10,
     parameter int TABLE_AW   = 12,
     parameter int MEM_AW     = 26,     // linear-memory window in DDR
+    parameter bit FPU        = 1,      // the float unit (D-107)
     parameter logic [31:0] BUILD_ID = 32'h0
 ) (
     input  wire               clk,
@@ -78,7 +79,7 @@ module axil_wpu #(
 
     wpu_core #(.NCTX(NCTX), .CODE_AW(CODE_AW), .STACK_AW(STACK_AW), .CSTACK_AW(CSTACK_AW),
                .GLOBALS_AW(GLOBALS_AW), .TABLE_AW(TABLE_AW), .MEM_AW(MEM_AW),
-               .BUILD_ID(BUILD_ID)) u_core (
+               .FPU(FPU), .BUILD_ID(BUILD_ID)) u_core (
         .clk, .rst_n, .h_valid, .h_we, .h_addr, .h_wdata, .h_be, .h_ready, .h_rdata, .o_running, .o_run, .o_irq,
         .m_axi_araddr, .m_axi_arvalid, .m_axi_arready, .m_axi_rdata, .m_axi_rresp, .m_axi_rlast,
         .m_axi_rvalid, .m_axi_rready, .m_axi_awaddr, .m_axi_awvalid, .m_axi_awready,
