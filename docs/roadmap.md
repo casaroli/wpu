@@ -1,6 +1,6 @@
 # WPU roadmap: where we are, where we are going
 
-Updated 22 Dec 2026, after R2 and the isolation between programs on a shared core. The order of work is agreed in D-055 (DDR, then core
+Updated 24 Dec 2026, with R3 under way. The order of work is agreed in D-055 (DDR, then core
 features, then parallel cores, then the clock) and cut into releases, each ending in
 something a user can run (D-061). Every decision is in [decisions.md](decisions.md).
 
@@ -39,6 +39,8 @@ timeline
             : a fixed rotation, clients gated to their turns
   21-22 Dec : VERSION 11, domains and slots in the core
             : VERSION 12, the save engine, PORT_DOM
+  23-24 Dec : R3 begins, WASI 0.2 and 0.3 programs
+            : components of several programs, async calls
 ```
 
 | Milestone | What it gave | Status |

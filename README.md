@@ -120,12 +120,12 @@ Everything is driven by the `Makefile`. The main targets:
 | `make formal` | the formal isolation proofs | minutes |
 | `make wpu` | build the FPGA bitstream with Vivado | ~1 hour |
 | `make board-mgrd` | install the daemon on the board: `./prog.wasm` works | 1 minute |
-| `make board-daemon` | check the daemon on the board against the model | 1 minute |
+| `make board-daemon` | check the daemon on the board against the model | 7 minutes |
 | `make board-demo` | install the demo ([docs/demo.md](docs/demo.md)) | 1 minute |
 | `make board-test` | the whole hardware test corpus on the board | 20 minutes |
 
 You need Vivado 2025.1 (for the bitstream), Verilator, Yosys/SymbiYosys, clang with
-wasi-sdk, Rust, wabt and wasm-tools, and Python
+wasi-sdk, Rust, wabt, wasm-tools and wac, and Python
 (`python3 -m venv .venv && .venv/bin/pip install -r requirements.txt`). Versions and
 setup: [docs/toolchain.md](docs/toolchain.md). The board: an Ultra96-v2 with PYNQ
 3.0.1, reachable by `ssh xilinx@192.168.3.1` over USB

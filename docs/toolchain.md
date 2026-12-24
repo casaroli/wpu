@@ -16,6 +16,7 @@ newer goes to `/usr/local`, which comes first in `PATH`.
 | clang / lld (`wasm-ld`) | 23.1.8 | apt.llvm.org repo `llvm-toolchain-noble-23`; `/usr/local/bin/{clang,clang++,wasm-ld,ld.lld,llvm-objdump,llvm-ar}` → `*-23` | compile C test programs to wasm32 |
 | wabt | 1.0.42 | official release → `/usr/local/bin` | `wat2wasm`, `wasm-objdump`, `wast2json` (spec tests), `spectest-interp` |
 | wasm-tools | 1.264.0 | official release → `/usr/local/bin` | validation, printing, feature checks |
+| wac | 0.12.1 | `cargo install wac-cli` → `~/.cargo/bin` | joins three or more components for the composition tests |
 | gtkwave | 3.3.116 | apt (already the latest stable) | waveform viewing |
 | CMake | 4.5.1 | Kitware apt repo (`apt.kitware.com`, noble) | builds Yosys ≥ 0.71 (needs ≥ 3.28) |
 | Ninja | 1.11.1 | apt | build backend |
