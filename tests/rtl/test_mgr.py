@@ -40,7 +40,7 @@ sys.path[:0] = [str(ROOT / "sw"), str(ROOT / "tests"), str(Path(__file__).parent
 import cocotb  # noqa: E402
 from cocotb.handle import Immediate  # noqa: E402
 from cocotb.task import bridge, resume  # noqa: E402
-from cocotb.triggers import ClockCycles  # noqa: E402
+from cocotb.triggers import ClockCycles, FallingEdge  # noqa: E402
 
 from test_shell import BOARD, BUILD_ID, _setup  # noqa: E402
 
@@ -60,6 +60,25 @@ CASES = [
     ("snoop", ["snoop"], b""),
     ("segments", ["segments"], b""),      # memory.init / data.drop (D-068), ends in a trap
 ]
+
+
+class Stream:
+    """The connection, with no buffer for what comes in: whether the socket has something
+    to read then says whether a request waits. (The client does not wait for the answer to
+    a block of no words, so two requests may come together.)"""
+
+    def __init__(self, conn):
+        self.conn, self.out = conn, []
+
+    def read(self, n: int) -> bytes:
+        return self.conn.recv(n, socket.MSG_WAITALL) if n else b""
+
+    def write(self, b: bytes) -> None:
+        self.out.append(b)
+
+    def flush(self) -> None:
+        self.conn.sendall(b"".join(self.out))
+        self.out.clear()
 
 
 class Server:
@@ -89,6 +108,7 @@ class Server:
 
     async def _idle(self) -> None:
         await ClockCycles(self.dut.clk, 1000)
+        await FallingEdge(self.dut.clk)          # (where every request ends)
 
     def serve(self) -> None:
         self.sock.settimeout(30)                 # the manager failed before connecting
@@ -99,7 +119,7 @@ class Server:
             return
         conn.settimeout(None)
         conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        f = conn.makefile("rwb")
+        f = Stream(conn)
         t = self.t
 
         def get(fmt):
@@ -113,8 +133,7 @@ class Server:
             while True:
                 # The board's clock runs also while nobody asks for anything, and the
                 # daemon counts on it: with every program waiting for its slot, only the
-                # time that passes opens the next one. (Requests are answered one by one,
-                # so nothing of the next is in `f` here.)
+                # time that passes opens the next one.
                 while not select.select([conn], [], [], 0.002)[0]:
                     resume(self._idle)()
                 op = f.read(1)
