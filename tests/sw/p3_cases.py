@@ -223,22 +223,22 @@ TRAPS_HERE = ("set-never",)
 RUNS_ON = ("task-early",)
 
 
-def all_cases() -> dict[str, tuple[bytes, int | str, bytes, int]]:
-    """Every case as compose_cases.all_cases gives them: p3-NAME: the component, how it
+def all_cases(names=None, make=None, tag: str = "p3") -> dict[str, tuple[bytes, int | str, bytes, int]]:
+    """Every case as compose_cases.all_cases gives them: TAG-NAME: the component, how it
     ends on the model (a status or a trap's name), what it prints, 0."""
     from wpu import compose
     from wpu.model import TrapError
     from wpu.wasi2 import AbiTrap, Wasi2
     out = {}
-    for name in NAMES:
-        data, said = build(name), []
+    for name in names or NAMES:
+        data, said = (make or build)(name), []
         try:
             end = compose.model(data, Wasi2(stdout=said.append)).run()
         except TrapError as e:
             end = e.code.name
         except AbiTrap:
             end = "UNREACHABLE"
-        out[f"p3-{name}"] = data, end, b"".join(said), 0
+        out[f"{tag}-{name}"] = data, end, b"".join(said), 0
     return out
 
 

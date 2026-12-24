@@ -10,13 +10,15 @@
 //! exports, in the program they belong to; it does not look at the types.
 //!
 //! One mailbox slot is enough: a program calls only programs instantiated before it,
-//! so calls nest, and one side of the mailbox waits for the other at every level.
+//! so calls nest, and one side of the mailbox waits for the other at every level. A call
+//! that waits (WASI 0.3, D-101) is left where it is, and gone on with when nothing runs
+//! (wasi3.rs).
 
 use std::cell::RefCell;
 use std::sync::Mutex;
 
 use crate::broker::{Answer, Others, Req};
-use crate::canon::{self, Cur, Func, Lift};
+use crate::canon::{Cur, Func};
 use crate::daemon::ClientHost;
 use crate::guest::GuestMem;
 use crate::image::Image;
@@ -29,7 +31,7 @@ use crate::worker::{BrokerMem, Slice, SliceMem};
 use crate::wpu::{Host, HostResult, Mem, Outcome, Program, Results, Seed};
 
 pub const MAGIC: &[u8; 4] = b"WPUC";
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 /// Programs in a composition, at most: each holds a memory of its own
 pub const MAX_PROGS: usize = 16;
 
@@ -37,8 +39,8 @@ pub const MAX_PROGS: usize = 16;
 pub enum Target {
     /// a WASI function, `wasi2::FUNCS`'s name for it; None: not served
     Wasi(Option<&'static str>),
-    /// function `func` of program `prog`, and its post-return
-    Call { prog: usize, func: u32, post: Option<u32>, ty: Box<Func> },
+    /// a function of another program
+    Call(Box<Callee>),
     New(u32),
     Rep(u32),
     Drop(u32),
@@ -49,6 +51,20 @@ pub enum Target {
     Core,
     /// a function `wasi3::FUNCS` names, lowered async or not; None: not served
     Host { f: Option<&'static str>, ty: Box<Func>, async_: bool },
+}
+
+/// Function `func` of program `prog`, lifted to type `ty`.
+pub struct Callee {
+    pub prog: usize,
+    pub func: u32,
+    pub post: Option<u32>,
+    /// lifted async: its callback, and how many values of the task's storage that takes
+    /// after its parameters and both give after their result
+    pub callback: Option<u32>,
+    pub slots: usize,
+    /// the caller lowers it async
+    pub async_: bool,
+    pub ty: Func,
 }
 
 pub struct Prog {
@@ -62,9 +78,9 @@ pub struct Composition {
     pub progs: Vec<Prog>,
     /// the program that exports wasi:cli/run
     pub start: usize,
-    /// run is lifted async: it and its callback, functions of `start` (else the image
-    /// names it)
-    pub task: Option<(u32, u32)>,
+    /// a WASI 0.3 program: run, which the client runs as a task, and its callback if it
+    /// is lifted async (None: the image names a run that is not async)
+    pub task: Option<(u32, Option<u32>)>,
     pub res: Vec<ResDef>,
 }
 
@@ -79,7 +95,7 @@ impl Composition {
             return Err(format!("a composition of {n} programs (at most {MAX_PROGS})"));
         }
         let opt = |v: u32| (v != u32::MAX).then_some(v);
-        let (run, callback) = (c.u32()?, opt(c.u32()?));
+        let (run, callback) = (opt(c.u32()?), opt(c.u32()?));
         let mut res = Vec::new();
         for _ in 0..c.count()? {
             let (owner, name) = (opt(c.u32()?), c.str()?);
@@ -101,12 +117,14 @@ impl Composition {
                         Target::Wasi(crate::wasi2::func(&iface, &name))
                     }
                     1 => {
-                        let (prog, func, post) = (c.u32()? as usize, c.u32()?, opt(c.u32()?));
-                        let ty = Box::new(Func::parse(&mut c, nres)?);
+                        let (prog, func) = (c.u32()? as usize, c.u32()?);
+                        let (post, callback) = (opt(c.u32()?), opt(c.u32()?));
+                        let (slots, async_, is_async) = (c.u8()? as usize, c.u8()? != 0, c.u8()? != 0);
+                        let ty = Func { async_: is_async, ..Func::parse(&mut c, nres)? };
                         if prog >= i {
                             return Err("a program calls one instantiated after it".into());
                         }
-                        Target::Call { prog, func, post, ty }
+                        Target::Call(Box::new(Callee { prog, func, post, callback, slots, async_, ty }))
                     }
                     2 => Target::New(rid(&mut c)?),
                     3 => Target::Rep(rid(&mut c)?),
@@ -126,7 +144,7 @@ impl Composition {
             }
             progs.push(Prog { img, owner, imports });
         }
-        let c = Composition { progs, start, task: callback.map(|c| (run, c)), res };
+        let c = Composition { progs, start, task: run.map(|r| (r, callback)), res };
         c.check()?;
         Ok(c)
     }
@@ -147,13 +165,23 @@ impl Composition {
                         let (np, nr) = if *async_ { ty.core_async() } else { ty.core(true) };
                         is(np, nr) && np <= mbox::MAX_ARGS
                     }
-                    Target::Call { prog, func, post, ty } => {
-                        let q = &self.progs[*prog];
-                        let (np, nr) = ty.core(true);
-                        let e = q.img.func(*func).map(|f| (f.1.params.len(), f.1.results.len()));
-                        let r = post.and_then(|f| q.img.func(f)).map(|f| (f.1.params.len(), f.1.results.len()));
-                        is(np, nr) && np <= mbox::MAX_ARGS && e == Some(ty.core(false)) && exported(q, *func)
-                            && post.is_none_or(|f| exported(q, f) && r == Some((ty.core(false).1, 0)))
+                    Target::Call(t) => {
+                        let (q, ty) = (&self.progs[t.prog], &t.ty);
+                        let (np, nr) = if t.async_ { ty.core_async() } else { ty.core(true) };
+                        let has = |f: u32, np: usize, nr: usize| {
+                            exported(q, f) && np <= mbox::MAX_ARGS && nr <= mbox::MAX_RESULTS
+                                && q.img.func(f).is_some_and(|f| (f.1.params.len(), f.1.results.len()) == (np, nr))
+                        };
+                        let (ep, er) = ty.core(false);
+                        // (its storage, for its post-return)
+                        let kept = if t.post.is_some() { t.slots } else { 0 };
+                        let lifted = match t.callback {
+                            None => has(t.func, ep, er + kept),
+                            Some(c) => ty.async_ && t.post.is_none() && has(t.func, ep, 1 + t.slots)
+                                && has(c, 3 + t.slots, 1 + t.slots),
+                        };
+                        is(np, nr) && np <= mbox::MAX_ARGS && lifted && (ty.async_ || !t.async_)
+                            && t.post.is_none_or(|f| has(f, er + kept, 0))
                     }
                     Target::New(r) | Target::Rep(r) => {
                         is(1, 1) && self.res[*r as usize].owner == Some(p.owner)
@@ -170,7 +198,8 @@ impl Composition {
         }
         if let Some((run, callback)) = self.task {
             let q = &self.progs[self.start];
-            for (f, n) in [(run, 0), (callback, 3)] {
+            for (f, n) in [(Some(run), 0), (callback, 3)] {
+                let Some(f) = f else { continue };
                 if !exported(q, f) || !q.img.func(f).is_some_and(|f| f.1.params == vec![I32; n] && f.1.results == [I32]) {
                     return Err("the composition's task is not a run and its callback".into());
                 }
@@ -270,8 +299,8 @@ impl CompHost {
         r
     }
 
-    /// The start functions, then program `start`'s wasi:cli/run; a `task` (lifted
-    /// async) is the client's to run (wasi3.rs `Client::task`).
+    /// The start functions, then program `start`'s wasi:cli/run; a `task` (WASI 0.3) is
+    /// the client's to run (wasi3.rs `Client::main`).
     pub fn run(&mut self, start: usize, task: bool) -> Result<Outcome, String> {
         let n = self.rest.borrow().progs.len();
         for i in 0..n {
@@ -300,7 +329,8 @@ impl CompHost {
 
     /// The programs, and the contexts they still have.
     pub fn finish(self) -> (Vec<Program>, u64) {
-        let r = self.rest.into_inner();
+        let mut r = self.rest.into_inner();
+        r.progs.iter_mut().flatten().for_each(|p| p.abandon());
         (r.progs.into_iter().flatten().map(|p| *p).collect(), self.calls)
     }
 
@@ -309,20 +339,30 @@ impl CompHost {
     /// program `cur`'s.
     fn go(&mut self, req: Req, mut mem: Option<&mut Mem>) -> HostResult {
         let mut first = Some(req);
-        // what the function run last returned, and its program's memory
-        let mut ran: (Vec<u64>, u32, bool) = Default::default();
+        // what the function run last returned (None: it was left in a host call), and
+        // its program's memory
+        let mut ran: (Option<Vec<u64>>, u32, bool) = Default::default();
         loop {
             let ask = {
-                let req = first.take().unwrap_or(Req::Ran { out: &ran.0, size: ran.1, direct: ran.2 });
+                let req = first.take().unwrap_or(Req::Ran { out: ran.0.as_deref(), size: ran.1, direct: ran.2 });
                 let (rest, me) = (&self.rest, self.cur);
                 let mut others = Others {
                     me: me as u32,
-                    with: &mut |i, f| match rest.borrow_mut().progs.get_mut(i as usize).and_then(Option::as_mut) {
-                        Some(p) => {
+                    with: &mut |i, f| {
+                        let mut rest = rest.borrow_mut();
+                        if let Some(p) = rest.progs.get_mut(i as usize).and_then(Option::as_mut) {
                             p.with_mem(f);
-                            true
+                            return true;
                         }
-                        None => false,
+                        // a caller's, stopped in the host call that waits for this one
+                        // (suspended in `go`, below us, like in `give_all`)
+                        match rest.up.iter().find(|u| u.0 == i as usize) {
+                            Some(&(_, m)) => {
+                                f(unsafe { &mut *m });
+                                true
+                            }
+                            None => false,
+                        }
                     },
                 };
                 let base = &mut self.base;
@@ -352,6 +392,8 @@ impl CompHost {
                 Answer::Run { prog, func, args } => {
                     self.calls += 1;
                     (prog, self.callee(mem.as_deref_mut(), prog, &mut |p, h| match p.exported(func) {
+                        _ if func == mbox::LEFT => p.go_on(&args, h),
+                        true if p.is_left() => p.call_above(func, &args, h),
                         true => p.call_index(func, &args, None, h),
                         false => Err(format!("function {func} is not an export")),
                     }))
@@ -362,7 +404,8 @@ impl CompHost {
             };
             let out = match r {
                 _ if self.end.is_some() => return HostResult::Exit(0), // (`run` has the end)
-                Ok(Outcome::Done(v)) => v,
+                Ok(Outcome::Done(v)) => Some(v),
+                Ok(Outcome::Left) => None,
                 Ok(o) => {
                     self.end = Some(o);
                     return HostResult::Exit(0);
@@ -456,6 +499,7 @@ pub struct Client<'a> {
     pub alive: &'a dyn Fn() -> bool,
     /// each program's memory size, and whether its mapping may be used
     mem: Vec<(u32, bool)>,
+    pub(crate) tasks: wasi3::Tasks<'a>,
 }
 
 /// The program ended (or the daemon is gone): nothing more to serve.
@@ -482,7 +526,8 @@ impl<'a> Client<'a> {
     pub fn new(mb: &'a Shared, comp: &'a Composition, slices: Vec<Option<Slice>>, wasi: &'a Mutex<Wasi>,
                alive: &'a dyn Fn() -> bool) -> Client<'a> {
         let mem = vec![(0, false); comp.progs.len()];
-        Client { mb, comp, slices, wasi, alive, mem }
+        let tasks = wasi3::Tasks::new(comp.progs.len());
+        Client { mb, comp, slices, wasi, alive, mem, tasks }
     }
 
     /// Serve the composition's host calls until it ends.
@@ -495,7 +540,7 @@ impl<'a> Client<'a> {
     }
 
     /// `f` on program `p`'s memory; what it wrote is told to the daemon with the next
-    /// message (at most one program has something untold: `post`).
+    /// message.
     pub(crate) fn mem<T>(&mut self, p: usize, f: &mut dyn FnMut(&mut dyn GuestMem, &mut Wasi) -> T) -> T {
         let mut w = self.wasi.lock().unwrap();
         w.p2.select(p);
@@ -511,7 +556,8 @@ impl<'a> Client<'a> {
     }
 
     /// Ask the daemon to run something in program `p`, serving the calls it makes.
-    fn ask(&mut self, p: usize, state: u32) -> Result<Vec<u64>, Over> {
+    /// None: the program was left in one that waits.
+    fn ask(&mut self, p: usize, state: u32) -> Result<Option<Vec<u64>>, Over> {
         self.mb.m().prog = p as u32;
         self.mb.post(state);
         loop {
@@ -520,7 +566,8 @@ impl<'a> Client<'a> {
                 Some(mbox::RAN | mbox::ALLOCATED) => {
                     let m = self.mb.m();
                     self.mem[p] = (m.mem_size, m.direct != 0);
-                    return Ok(m.results[..(m.nres as usize).min(mbox::MAX_RESULTS)].to_vec());
+                    return Ok((m.nres != mbox::LEFT)
+                        .then(|| m.results[..(m.nres as usize).min(mbox::MAX_RESULTS)].to_vec()));
                 }
                 _ => return Err(Over),
             }
@@ -532,7 +579,8 @@ impl<'a> Client<'a> {
         self.mem[p].0
     }
 
-    pub(crate) fn run(&mut self, p: usize, func: u32, args: &[u64]) -> Result<Vec<u64>, Over> {
+    /// Run function `func` of program `p`, or (LEFT) go on with the call it was left in.
+    pub(crate) fn run(&mut self, p: usize, func: u32, args: &[u64]) -> Result<Option<Vec<u64>>, Over> {
         let m = self.mb.m();
         m.idx = func;
         m.nargs = args.len() as u32;
@@ -550,7 +598,7 @@ impl<'a> Client<'a> {
             let m = self.mb.m();
             m.nres = req.len() as u32;
             m.results[..req.len()].copy_from_slice(&req);
-            let at = self.ask(p, mbox::ALLOC)?;
+            let at = self.ask(p, mbox::ALLOC)?.ok_or(Over)?;
             if at.len() != req.len() {
                 return Err(Over);
             }
@@ -569,15 +617,18 @@ impl<'a> Client<'a> {
         let comp = self.comp;
         let one = |x: u32| Ok(HostResult::Ok(Results::from_slice(&[x as u64])));
         let (a0, st) = (args.first().copied().unwrap_or(0) as u32, self.wasi);
+        if idx != mbox::TASK {
+            self.tasks.stack.push(p);
+        }
         let r = match comp.progs[p].imports.get(idx as usize) {
             _ if idx == mbox::TASK => match comp.task {
-                Some((run, callback)) => self.task(p, run, callback),
+                Some((run, callback)) => self.main(p, run, callback),
                 None => Err(Bad::Trap),
             },
             Some(Target::Builtin(f, _)) => self.builtin(p, f, &args),
             Some(Target::Host { f: Some(f), ty, async_ }) => self.host3(p, f, ty, *async_, &args),
             Some(Target::Wasi(Some(_))) => self.wasi_call(p, (p << 16) as u32 | idx, &args),
-            Some(Target::Call { prog, func, post, ty }) => self.cross(p, *prog, *func, *post, ty, &args),
+            Some(Target::Call(t)) => self.cross(p, t, &args),
             Some(Target::New(r)) => st.lock().unwrap().p2.res_new(p, *r, a0).map_err(Bad::from).and_then(one),
             Some(Target::Rep(r)) => st.lock().unwrap().p2.res_rep(p, *r, a0).map_err(Bad::from).and_then(one),
             Some(Target::Drop(r)) => {
@@ -587,13 +638,16 @@ impl<'a> Client<'a> {
                 };
                 rep.and_then(|rep| {
                     if let (Some(rep), Some((q, f))) = (rep, dtor) {
-                        self.run(q as usize, f, &[rep as u64])?;
+                        self.run_in(None, q as usize, f, &[rep as u64])?;
                     }
                     Ok(HostResult::Ok(Results::from_slice(&[])))
                 })
             }
             _ => Ok(HostResult::Trap(trap::IMPORT_DENIED)),
         };
+        if idx != mbox::TASK {
+            self.tasks.stack.pop();
+        }
         let r = match r {
             Ok(r) => r,
             Err(Bad::Trap) => HostResult::Trap(trap::UNREACHABLE),
@@ -622,54 +676,6 @@ impl<'a> Client<'a> {
                 }
             }
         }
-    }
-
-    /// A call of program `p` into program `q` (sw/wpu/canon.py `call`).
-    fn cross(&mut self, p: usize, q: usize, func: u32, post: Option<u32>, ty: &Func, args: &[u64])
-             -> Result<HostResult, Bad> {
-        let (np, nr) = ty.core(true);
-        if args.len() != np {
-            return Err(Bad::Trap);
-        }
-        mbox::pass();
-        let v = self.mem(p, &mut |m, w| {
-            let mut l = Lift { m, st: &mut w.p2, tab: p };
-            if ty.spills_params() { l.at(&ty.params, args[0] as u32) } else { l.flat(&ty.params, args) }
-        })?;
-        let to = |i: usize| canon::Into { tab: i, owner: self.comp.progs[i].owner };
-        let (into_q, into_p) = (to(q), to(p));
-        let (a, mut l) = canon::lower_params(ty, v, &mut self.wasi.lock().unwrap().p2, into_q)?;
-        self.give(q, &mut l)?;
-        let a = a.done(&l);
-        let mut l = Some(l);
-        self.mem(q, &mut |m, _| l.take().unwrap().finish(m))?;
-        let got = self.run(q, func, &a)?;
-        self.wasi.lock().unwrap().p2.call_over(p, q)?;
-        let mut out = Vec::new();
-        if let Some(t) = &ty.result {
-            if got.len() != 1 {
-                return Err(Bad::Trap);
-            }
-            let spills = ty.spills_result();
-            let v = self.mem(q, &mut |m, w| {
-                let mut l = Lift { m, st: &mut w.p2, tab: q };
-                if spills { l.at(t, got[0] as u32) } else { l.flat(t, &got) }
-            })?;
-            let ret = spills.then(|| args[np - 1] as u32);
-            if let Some(r) = ret {
-                t.fits(r, self.mem[p].0)?;
-            }
-            let (f, mut l) = canon::lower_result(t, v, ret, &mut self.wasi.lock().unwrap().p2, into_p)?;
-            self.give(p, &mut l)?;
-            out = f.done(&l);
-            out.truncate(nr);
-            let mut l = Some(l);
-            self.mem(p, &mut |m, _| l.take().unwrap().finish(m))?;
-        }
-        if let Some(f) = post {
-            self.run(q, f, &got)?;
-        }
-        Ok(HostResult::Ok(Results::from_slice(&out)))
     }
 }
 

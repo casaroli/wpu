@@ -216,7 +216,7 @@ fn end_of(o: &Result<Outcome, String>) -> End {
         Ok(Outcome::Done(_)) => (K_DONE, 0, 0, String::new()),
         Ok(Outcome::Exit(c)) => (K_EXIT, *c, 0, String::new()),
         Ok(Outcome::Trap { code, pc }) => (K_TRAP, *code, *pc, crate::regs::trap_name(*code).to_string()),
-        Ok(Outcome::Halted) | Ok(Outcome::Preempted) => (K_HALTED, 0, 0, "halted".into()),
+        Ok(Outcome::Halted | Outcome::Preempted | Outcome::Left) => (K_HALTED, 0, 0, "halted".into()),
         Err(e) => (K_ERROR, 0, 0, e.clone()),
     };
     End { kind, code, pc, msg }

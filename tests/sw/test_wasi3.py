@@ -9,6 +9,7 @@ import subprocess
 from pathlib import Path
 
 import p3_cases
+import p3_compose
 import pytest
 
 from wpu import component, compose
@@ -35,7 +36,8 @@ def _model(data: bytes, args=("p",), stdin=b""):
 
 def _wasmtime(f: Path, args=("p",), stdin=b""):
     # (the flag: wasi-libc uses the thread built-ins, also with one thread)
-    r = subprocess.run(["wasmtime", "run", "-Wcomponent-model-threading", "--env", "USER=me", str(f), *args[1:]], input=stdin,
+    r = subprocess.run(["wasmtime", "run", "-Wcomponent-model-threading",
+                        "-Wcomponent-model-more-async-builtins", "--env", "USER=me", str(f), *args[1:]], input=stdin,
                        capture_output=True, timeout=30)
     trap = r.returncode == 134 or b"Error: failed to run main module" in r.stderr
     return "trap" if trap else r.returncode, r.stdout, r.stderr
@@ -43,7 +45,7 @@ def _wasmtime(f: Path, args=("p",), stdin=b""):
 
 @pytest.fixture(scope="module")
 def progs():
-    names = ("textstats", "primes", "stdio")
+    names = ("textstats", "primes", "stdio", "async")
     subprocess.run(["make", "-s", *(f"build/board/wasi/p3/{p}.wasm" for p in names)], cwd=ROOT, check=True)
     return {p: P3 / f"{p}.wasm" for p in names}
 
@@ -55,6 +57,7 @@ def progs():
     ("textstats", ["textstats"], b""),           # no words: exit 3
     ("stdio", ["stdio", "a", "b c"], TEXT),
     ("stdio", ["stdio"], b""),                   # panics
+    ("async", ["async"], b""),                   # a library's async functions
 ])
 def test_against_wasmtime(progs, name, args, stdin):
     got, want = _model(progs[name].read_bytes(), args, stdin), _wasmtime(progs[name], args, stdin)
@@ -69,7 +72,7 @@ def test_native_context(progs):
     p = ln.progs[0]
     assert sorted(p.natives.values(), key=str) == sorted(
         [(f"context.{op}", s) for op in ("get", "set") for s in ("tls", 0)], key=str)
-    assert ln.async_ and p.realloc.startswith("wpu:wrapped-") and ln.run.startswith("wpu:wrapped-")
+    assert ln.async_ and p.realloc.startswith("wpu:task-") and ln.run.startswith("wpu:wrapped-")
     with pytest.raises(component.NotAProgram, match="0.3"):
         component.unpack(progs["stdio"].read_bytes())
 
@@ -89,3 +92,13 @@ def test_rules(tmp_path, name):
         assert got[1] != b"" and want[1] == b""
     else:
         assert got[1] == want[1]
+
+
+@pytest.mark.parametrize("name", p3_compose.NAMES)
+def test_calls_between_programs(tmp_path, name):
+    """Async calls from one program to another (step C4)."""
+    data = p3_compose.build(name)
+    (tmp_path / "c.wasm").write_bytes(data)
+    got, want = _model(data), _wasmtime(tmp_path / "c.wasm")
+    assert got[:2] == want[:2]
+    assert want[0] == "trap" or len(want[1]) >= 4

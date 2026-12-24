@@ -48,6 +48,15 @@ class BulkTrap(Exception):
         self.kind = kind
 
 
+class Parked(Exception):
+    """A host function leaves its call unanswered (R3 step C4): the program stays in it,
+    and `answer` goes on with it later. `wait` says when (wasi3.Wait)."""
+
+    def __init__(self, wait):
+        super().__init__("a host call left unanswered")
+        self.wait = wait
+
+
 class Bulk:
     """One instance's segment state: the image's segments and which are dropped."""
 

@@ -1,0 +1,25 @@
+package demo:shop@0.1.0;
+
+/// A library with async functions, and a resource (R3 step C4).
+interface shelf {
+  resource book {
+    constructor(title: string, pages: u32);
+    title: func() -> string;
+    /// takes a while: hands on the turn for each page
+    read: async func() -> u32;
+  }
+  record tally { words: u32, bytes: u64, longest: string }
+  /// counts what it is sent until the stream ends
+  count: async func(text: stream<u8>) -> tally;
+  /// the titles, one at a time
+  titles: async func(books: list<borrow<book>>) -> stream<string>;
+  /// late, or an error
+  find: async func(title: string, delay: u32) -> result<book, string>;
+}
+
+world shelf-w {
+  export shelf;
+}
+world order-w {
+  import shelf;
+}

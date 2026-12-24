@@ -344,10 +344,10 @@ pub struct ResDef {
 struct Table {
     res: Vec<Option<Res>>,
     free: Vec<u32>,
-    /// handles lent to it for the call it is in, not dropped yet
-    lent: u32,
-    /// its handles lent in the call it makes
-    lending: Vec<u32>,
+    /// handles lent to it and not dropped yet, and the call each is for (`State::by`)
+    lent: Vec<(u32, usize)>,
+    /// its handles lent, and the call it lends each for
+    lending: Vec<(u32, usize)>,
 }
 
 /// The state WASI 0.2 adds: the handles, a table for each program (one, but for a
@@ -357,6 +357,8 @@ pub struct State {
     tabs: Vec<Table>,
     /// the program whose call is served
     cur: usize,
+    /// the call between programs that handles are lent for now (HOST: into the host)
+    pub by: usize,
     /// a composition's resource types
     pub defs: Vec<ResDef>,
     /// stdin is at its end
@@ -433,7 +435,7 @@ impl State {
         let r = t.res.get_mut(h as usize)?.take()?;
         t.free.push(h);
         if matches!(r, Res::Lent(..) | Res::GuestLent(..)) {
-            t.lent -= 1;
+            t.lent.retain(|l| l.0 != h);
         }
         Some(r)
     }
@@ -443,6 +445,9 @@ impl State {
         match self.at(h) {
             Some(e) if e.as_ref().is_some_and(is) => {}
             _ => return Err(Fault),
+        }
+        if self.lends(self.cur, h) {
+            return Err(Fault);
         }
         self.take(self.cur, h);
         Ok(Served::none())
@@ -474,13 +479,18 @@ impl State {
             Some(x) if self.is(x, r) && !matches!(x, Res::Lent(..) | Res::GuestLent(..)) => {}
             _ => return Err(Fault),
         }
-        if self.tabs[i].lending.contains(&h) {
+        if self.lends(i, h) {
             return Err(Fault);
         }
         self.take(i, h).ok_or(Fault)
     }
 
-    /// Program `i` lends what handle `h` has, for the call it makes (`call_over`).
+    /// Program `i` has lent its handle `h` to a call that is not over.
+    fn lends(&self, i: usize, h: u32) -> bool {
+        self.tabs.get(i).is_some_and(|t| t.lending.iter().any(|l| l.0 == h))
+    }
+
+    /// Program `i` lends what handle `h` has, for call `by`, until `lending_over`.
     pub fn lift_borrow(&mut self, i: usize, h: u32, r: u32) -> Result<Res, Fault> {
         let x = match self.entry(i, h) {
             Some(x) if self.is(x, r) => match x {
@@ -490,7 +500,8 @@ impl State {
             },
             _ => return Err(Fault),
         };
-        self.tabs[i].lending.push(h);
+        let by = self.by;
+        self.tabs[i].lending.push((h, by));
         Ok(x)
     }
 
@@ -505,20 +516,19 @@ impl State {
             return Ok(*rep);
         }
         let h = self.new_in(i, x)?;
-        self.tabs[i].lent += 1;
+        let by = self.by;
+        self.tabs[i].lent.push((h, by));
         Ok(h)
     }
 
-    /// Program `i`'s call of a WASI function returned: what it lent is its own again.
-    pub fn host_over(&mut self, i: usize) {
-        self.table(i).lending.clear();
+    /// Program `i`'s call `by` is over: what it lent for it is its own again.
+    pub fn lending_over(&mut self, i: usize, by: usize) {
+        self.table(i).lending.retain(|l| l.1 != by);
     }
 
-    /// The call `from` made into `to` returned: every handle lent to `to` must have
-    /// been dropped; `from`'s are its own again.
-    pub fn call_over(&mut self, from: usize, to: usize) -> Result<(), Fault> {
-        self.table(from).lending.clear();
-        if self.table(to).lent != 0 { Err(Fault) } else { Ok(()) }
+    /// Whether program `i` still has handles lent for call `by`.
+    pub fn has_lent(&mut self, i: usize, by: usize) -> bool {
+        self.table(i).lent.iter().any(|l| l.1 == by)
     }
 
     /// resource.new, resource.rep and resource.drop of type `r`, by program `i`; a
@@ -534,7 +544,7 @@ impl State {
     }
     pub fn res_drop(&mut self, i: usize, r: u32, h: u32) -> Result<Option<u32>, Fault> {
         match self.entry(i, h) {
-            Some(x) if self.is(x, r) => {}
+            Some(x) if self.is(x, r) && !self.lends(i, h) => {}
             _ => return Err(Fault),
         }
         Ok(match self.take(i, h) {

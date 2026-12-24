@@ -32,6 +32,7 @@ import time
 from dataclasses import dataclass, field
 
 from . import bulk, flt
+from .bulk import Parked
 from .image import (BULK_IMPORT, BULK_NAME, FLOAT_IMPORT, FLOAT_MODULE, FLOAT_NAME, I64, MORE_IMPORT, Image, Import,
                     uses_internal, vmask)
 from .isa import Trap
@@ -904,12 +905,26 @@ class Device:
             return False
         except NestedTrap:                     # the program trapped in a nested call
             return False
+        except Parked:
+            self._left = idx, args, rtypes
+            raise
         res = [v & vmask(t) for v, t in zip(out, rtypes)]
         if len(res) != nres:
             raise HostAbort(f"host function {idx} returned {len(res)} values, expected {nres}")
         self.wr64_block(self.STACK + 8 * sp, res)
         self.log.append(HostEvent(ret, 0, idx, args, tuple(res)))
         return True
+
+    def answer(self, results, rtypes, budget: int = 1 << 32) -> Outcome:
+        """Answer the host call the context was left in (its host function raised, R3
+        step C4: wasi3.Parked), and go on with the call."""
+        hc = self.reg("HC")
+        sp = hc >> 16 if hc >> 16 != 0xFFFF else self.reg("SP")
+        idx, args, rts = self._left
+        res = [v & vmask(t) for v, t in zip(results, rts)]
+        self.wr64_block(self.STACK + 8 * sp, res)
+        self.log.append(HostEvent(self.retired, 0, idx, args, tuple(res)))
+        return self.outcome(self.run(CMD_RESUME, budget), rtypes)
 
     def call_nested(self, entry: int, args, ptypes, rtypes, budget: int = 1 << 32) -> list[int]:
         """Run a function in this context while it is stopped in a host call (D-095):
@@ -1325,12 +1340,18 @@ class Program:
 
     def invoke(self, name: str, *args, fuel: int | None = None) -> list[int]:
         """Call an export; returns its results or raises TrapError."""
-        o = self.call_index(name, args, fuel)
+        return self._ended(name, self.call_index(name, args, fuel))
+
+    def _ended(self, name: str, o: Outcome) -> list[int]:
         if o.kind == "ok":
             return list(o.values)
         if o.kind == "trap":
             raise TrapError(Trap(o.trap), o.pc, o.retired, self.image.pcmap.get(o.pc))
         raise RuntimeError(f"{name}: {o}")
+
+    def answer(self, name: str, results) -> list[int]:
+        """Go on with the call of export `name`, left in a host call."""
+        return self._ended(name, self.dev.answer(results, self._func(name)[1].results))
 
     def debug(self, name: str, *args, fuel: int | None = None,
               checkpoint_every: int = 1000) -> Session:

@@ -20,6 +20,7 @@ from typing import Callable
 
 from . import isa
 from . import bulk, flt
+from .bulk import Parked
 from .image import (BULK_IMPORT, BULK_NAME, FLOAT_IMPORT, FLOAT_MODULE, FLOAT_NAME, I64, MORE_IMPORT, NULL_PC, Image, Import,
                     uses_internal, vmask)
 from .isa import Trap
@@ -256,6 +257,17 @@ class Context:
         self.pc, self.sp, self.fp, self.nloc, n, self._results, self._hc_extra = keep
         assert len(self.cstack) == n
         return out
+
+    def answer(self, _name: str, results: list[int]) -> list[int]:
+        """Answer the host call the program was left in (its host function raised Parked,
+        R3 step C4), and go on with the call: its results."""
+        b, args, rtypes = self._left
+        results = [v & vmask(t) for v, t in zip(results, rtypes)]
+        self.host_log.append(HostEvent(self.retired, "call", b, args, results))
+        for v in results:
+            self._push(v)
+        self.retired += 1
+        return self.resume()
 
     def resume(self) -> list[int]:
         """Continue the current call (after Preempted, or Halted once the BRK is gone)."""
@@ -676,12 +688,16 @@ class Context:
             f = self.internal[b] if not more and b in self.internal else self.imports[b]
             rtypes = self._import_results.get(b, ()) if f is not self.internal.get(FLOAT_IMPORT) else (I64,)
             self._hc_extra = max(i.a, i.k)       # a nested call's arguments go above (D-095)
+            left = b, list(args), rtypes
             try:
                 out = f(list(args))
             except flt.FloatTrap as e:
                 self._trap(FLOAT_TRAPS[e.kind])
             except bulk.BulkTrap as e:
                 self._trap(Trap[e.kind])
+            except Parked:
+                self._left, self.pc = left, nxt
+                raise
             if i.b == BULK_IMPORT:                # its results are 64-bit slots
                 results = [v & 0xFFFF_FFFF_FFFF_FFFF for v in out]
             else:

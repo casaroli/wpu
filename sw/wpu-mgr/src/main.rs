@@ -217,6 +217,7 @@ fn describe(o: &Outcome) -> String {
         Outcome::Trap { code, pc } => format!("trap {} at {pc:#x}", regs::trap_name(*code)),
         Outcome::Halted => "halted".into(),
         Outcome::Preempted => "preempted".into(),
+        Outcome::Left => "left in a host call".into(),
     }
 }
 

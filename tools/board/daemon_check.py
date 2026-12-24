@@ -24,7 +24,7 @@ The gate for software-only changes to the daemon and wpu-run; the simulation
      gives bad addresses;
    - compositions (D-098): programs of one component that call each other
      (tests/sw/compose_cases.py), one at a time, and COMP_LANES at a time; with them
-     the rules of WASI 0.3's async ABI (tests/sw/p3_cases.py).
+     the rules of WASI 0.3's async ABI (tests/sw/p3_cases.py, p3_compose.py).
 3. Every output and status equal to the model's (threaded programs: the status
    each program computes from its own checks; pthreads: its exact output; files.c:
    what it prints under Wasmtime); the
@@ -95,6 +95,7 @@ def cases() -> list[tuple[str, str, list[str], bytes]]:
         ("p3-textstats-none", "p3-textstats", [], b""),
         ("p3-primes", "p3-primes", ["20000"], b""),
         ("p3-stdio", "p3-stdio", ["a", "b c"], corpus()),
+        ("p3-async", "p3-async", [], b""),      # two programs: a library's async functions
     ]
 
 
@@ -306,7 +307,9 @@ def main() -> int:
         (stage / p.name).write_bytes(p.read_bytes())
     import compose_cases
     import p3_cases
-    comps = compose_cases.all_cases(range(-len(compose_cases.EDGES), COMP_SEEDS)) | p3_cases.all_cases()
+    import p3_compose
+    comps = compose_cases.all_cases(range(-len(compose_cases.EDGES), COMP_SEEDS)) | p3_cases.all_cases() \
+        | p3_compose.all_cases()
     for name, (data, *_) in comps.items():
         (stage / f"comp-{name}.wasm").write_bytes(data)
         (stage / f"comp-{name}.wasm").chmod(0o755)

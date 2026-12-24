@@ -173,10 +173,12 @@ class Wrapper:
 class Fixup:
     slots: dict[int, tuple[str, str] | Wrapper]   # what it puts in the shim's table
     exports: dict[str, Wrapper]
+    start: Wrapper | None                         # what it does last: a library's _initialize
 
 
 def _wrapper(data: bytes, r: Reader, t, imports: list[tuple[str, str]]) -> Wrapper:
-    """A wrapper's body: only local.get/set/tee, i32.const, drop and calls of imports."""
+    """A wrapper's body: only local.get/set/tee, i32.const, drop, select and calls of
+    imports."""
     code: list = []
     at = r.pos
     for _ in range(r.u32()):                  # the locals, as they are
@@ -199,17 +201,17 @@ def _wrapper(data: bytes, r: Reader, t, imports: list[tuple[str, str]]) -> Wrapp
                 raise NotAProgram("a fixup function goes on after its end")
             code.append(data[at:r.pos])
             return Wrapper(*t, code)
-        elif op != 0x1A:
+        elif op not in (0x1A, 0x1B):
             raise NotAProgram(f"a fixup function does more than call (opcode {op:#x})")
 
 
 def _fixup(fixup: bytes) -> Fixup:
     """What the fixup does: it fills one table, which it imports, at constant offsets
     with functions it imports or wrappers around them (`Wrapper`), and exports
-    wrappers. It may have no memory, globals, data or start."""
+    wrappers; its start may be a wrapper. It may have no memory, globals or data."""
     imports: list[tuple[str, str]] = []       # function imports, in order
     types: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
-    tables, own, fns, puts, exps = 0, [], [], [], []
+    tables, own, fns, puts, exps, start = 0, [], [], [], [], None
     for sid, s in _sections(fixup):
         if sid == 0:                          # custom
             continue
@@ -241,6 +243,8 @@ def _fixup(fixup: bytes) -> Fixup:
                 if k != 0x00:
                     raise NotAProgram("the fixup exports something other than functions")
                 exps.append((n, i))
+        elif sid == 8:
+            start = s.u32()
         elif sid == 9:
             for _ in range(s.u32()):
                 if s.u32() != 0:
@@ -273,7 +277,12 @@ def _fixup(fixup: bytes) -> Fixup:
     exports = {n: func(i) for n, i in exps}
     if any(not isinstance(f, Wrapper) for f in exports.values()):
         raise NotAProgram("the fixup exports an import")
-    return Fixup({slot: func(i) for slot, i in puts}, exports)
+    first = None if start is None else func(start)
+    if isinstance(first, tuple):              # the program's _initialize itself ([] -> [])
+        first = Wrapper((), (), [b"\0", first, b"\x0b"])
+    if first is not None and (first.params or first.results):
+        raise NotAProgram("the fixup's start is not of type [] -> []")
+    return Fixup({slot: func(i) for slot, i in puts}, exports, first)
 
 
 def _leb(n: int) -> bytes:
@@ -285,10 +294,12 @@ def _leb(n: int) -> bytes:
             return bytes(out)
 
 
-def add_functions(main: bytes, fns: list[tuple[str, tuple, tuple, bytes]]) -> bytes:
+def add_functions(main: bytes, fns: list[tuple[str, tuple, tuple, bytes]], start: str | None = None) -> bytes:
     """A core module with functions added at the end (no index changes), each exported:
-    (name, params, results, body: its locals and code)."""
+    (name, params, results, body: its locals and code). start: the one that is its
+    start function now."""
     ntypes, first = len(parse(main).types), parse(main).n_funcs
+    begin = b"" if start is None else _leb(first + [n for n, *_ in fns].index(start))
     new = {1: [b"\x60" + _leb(len(p)) + bytes(p) + _leb(len(r)) + bytes(r) for _, p, r, _ in fns],
            3: [_leb(ntypes + i) for i in range(len(fns))],
            7: [_leb(len(n.encode())) + n.encode() + b"\0" + _leb(first + i) for i, (n, *_) in enumerate(fns)],
@@ -296,6 +307,11 @@ def add_functions(main: bytes, fns: list[tuple[str, tuple, tuple, bytes]]) -> by
     out = bytearray(main[:8])
     for sid, s in _sections(main):
         body = main[s.pos:s.end]
+        if begin and sid in (8, 9, 12, 10):   # (its place: after the exports)
+            out += b"\x08" + _leb(len(begin)) + begin
+            begin = b""
+            if sid == 8:
+                continue
         if sid in new:
             n, add = s.u32(), new.pop(sid)
             body = _leb(n + len(add)) + main[s.pos:s.end] + b"".join(add)

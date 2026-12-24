@@ -2,14 +2,22 @@
 
 A WASI 0.3 program starts operations and waits for them: an import lowered `async`
 returns at once, a stream or future is read and written through its two ends, and
-`waitable-set.wait` blocks until one of a set has an event. The program itself runs one
-thing at a time, so `Async` below is the specification's state machine
-(component-model, CanonicalABI.md) for one task: ends, waitable sets and subtasks are
-handles in the program's table, and only the host makes progress while it waits.
+`waitable-set.wait` blocks until one of a set has an event. `Async` is the
+specification's state machine (component-model, CanonicalABI.md) for one program: ends,
+waitable sets and subtasks are handles in its table.
+
+A call of an export is a `Task`. A function lifted async with a callback runs in pieces:
+it returns to say what it waits for, and its callback is called with the event. Any
+other function that waits does so in the middle of a host call; the program is then left
+there (`Parked`), and whoever called it goes on. At most one task of a program is left
+like that, and others wait to be started (`exclusive`), so a program needs one stack.
+
+Nothing sleeps in a host call: `Sched.turn`, with no program running, moves what the
+host can move, and goes on with one task whose event has come, or sleeps until the next
+timer. If nothing can ever come, it traps.
 
 The host's side of a stream is a `Source` (the program reads: stdin) or a `Sink` (it
-writes: stdout). `step` moves what can be moved now; `wait` steps until there is an
-event, sleeping until the next timer, and traps if nothing could ever bring one.
+writes: stdout).
 
 The host functions (`P3`) take and return component values, lifted and lowered by
 their type (canon.py), unlike 0.2's, whose lowering is written out.
@@ -18,9 +26,11 @@ their type (canon.py), unlike 0.2's, whose lowering is written out.
 from __future__ import annotations
 
 import time
+from dataclasses import dataclass
 from typing import Callable
 
 from . import canon
+from .bulk import Parked
 from .canon import M32, AbiTrap
 from .wasi import ProcExit
 
@@ -28,9 +38,9 @@ BLOCKED = M32
 COMPLETED, DROPPED, CANCELLED = 0, 1, 2           # what became of a copy
 MAX_LENGTH = (1 << 28) - 1
 # events
-E_NONE, E_SUBTASK, E_STREAM_READ, E_STREAM_WRITE, E_FUTURE_READ, E_FUTURE_WRITE = range(6)
+E_NONE, E_SUBTASK, E_STREAM_READ, E_STREAM_WRITE, E_FUTURE_READ, E_FUTURE_WRITE, E_CANCELLED = range(7)
 IDLE, COPYING, CANCELLING, DONE = range(4)        # an end's state
-STARTED, RETURNED, CANCELLED_BEFORE_RETURNED = 1, 2, 4      # a subtask's
+STARTING, STARTED, RETURNED, CANCELLED_BEFORE_STARTED, CANCELLED_BEFORE_RETURNED = range(5)     # a subtask's
 
 
 class Waitable:
@@ -53,6 +63,7 @@ class Waitable:
 class WaitableSet:
     def __init__(self):
         self.elems: list[Waitable] = []
+        self.waiting = 0                      # tasks that wait for it
 
     def take(self) -> tuple[int, int, int] | None:
         for w in self.elems:
@@ -64,20 +75,188 @@ class WaitableSet:
 
 
 class Subtask(Waitable):
-    """A host function that had not returned: `ready()` gives its result once it has."""
+    """An async call that had not returned at once, in the caller's table: a host
+    function's, or another program's. `cancel` asks the other side to stop."""
 
-    def __init__(self, ready: Later, finish: Callable[[], None]):
+    def __init__(self, cancel: Callable[[], None]):
         super().__init__()
-        self.ready, self.finish = ready, finish
-        self.state, self.delivered, self.handle = STARTED, False, 0
+        self.cancel = cancel
+        self.state, self.delivered, self.cancelled, self.handle = STARTING, False, False, 0
+        self.over: Callable[[], None] = lambda: None      # when its end is delivered
+        self.flat: list[int] = []                 # the results of an import not lowered async
 
-    def resolve(self, state: int) -> None:
+    @property
+    def resolved(self) -> bool:
+        return self.state >= RETURNED
+
+    def now(self, state: int) -> None:
         self.state = state
+        if self.handle:
+            self.event = self._event
 
-        def event():
-            self.delivered = True
-            return E_SUBTASK, self.handle, self.state
-        self.event = event
+    def _event(self) -> tuple[int, int, int]:
+        if self.resolved:
+            self.deliver()
+        return E_SUBTASK, self.handle, self.state
+
+    def deliver(self) -> None:
+        self.delivered = True
+        self.over()
+
+
+@dataclass(eq=False)
+class Wait:
+    """What a task waits for: `ready` gives something but None once it has come, and
+    `then` takes that. `due`: a time it may come at. `cancellable`: a request to cancel
+    the task ends the wait."""
+    ready: Callable[[], object]
+    then: Callable[[object], object]
+    due: int | None = None
+    cancellable: bool = False
+
+
+class Task:
+    """A call of an export. `returns` takes its result (None, None: cancelled)."""
+
+    def __init__(self, inst: Async, t: canon.Func, returns: Callable[[object, bool], None],
+                 callback: str | None = None, post: str | None = None):
+        self.inst, self.t, self.returns, self.callback, self.post = inst, t, returns, callback, post
+        self.storage: list[int] = []              # of the task (context.get), between callbacks
+        self.returned = self.over = False
+        self.cancel = 0                           # 1: asked to, 2: and told so
+        self.wait: Wait | None = None
+
+    # ------------------------------------------------------------------ its course
+    def begin(self, name: str, args: Callable[[], list[int]]) -> None:
+        """Start it, now or when the program lets it in."""
+        a = self.inst
+
+        def start(_=None):
+            if self.t.async_:
+                a.exclusive = self
+            core = args()
+            self.run(lambda: a.side.call(name, core))
+        if self.t.async_ and (a.pressure or a.exclusive or a.entering):
+            a.entering += 1
+
+            def enter(_):
+                a.entering -= 1
+                start()
+            self.sleep(Wait(lambda: None if a.pressure or a.exclusive else True, enter))
+        else:
+            start()
+
+    def sleep(self, w: Wait) -> None:
+        self.wait = w
+        self.inst.sched.waiting.append(self)
+
+    def go(self) -> bool:
+        """Go on, if what it waits for has come."""
+        w = self.wait
+        v = w.ready()
+        if v is None:
+            return False
+        self.inst.sched.waiting.remove(self)
+        self.wait = None
+        w.then(v)
+        return True
+
+    def run(self, f: Callable[[], list[int]]) -> None:
+        """A piece of it: until it ends, or waits in a host call."""
+        a = self.inst
+        was, a.task = a.task, self
+        try:
+            got = f()
+        except Parked as p:
+            w = p.wait
+            self.sleep(Wait(w.ready, lambda v: self.run(lambda: a.side.answer(w.then(v))), w.due, w.cancellable))
+            return
+        finally:
+            a.task = was
+        if self.callback is None:
+            self.result(canon.lift_result(self.t, a.side, got))
+            if self.post is not None:
+                a.side.call(self.post, got)
+            self.end()
+        else:
+            self.next(*got)
+
+    def next(self, code: int, *storage: int) -> None:
+        """What `start` or the callback returned."""
+        a, self.storage = self.inst, list(storage)
+        k, s = code & 0xF, None
+        if k > 2:
+            raise AbiTrap(f"callback code {k}")
+        if k == 0:
+            if not self.returned:
+                raise AbiTrap("a task that ended without a result")
+            self.end()
+            return
+        a.exclusive = None
+        if k == 2:
+            s = a.w.get((code & M32) >> 4, "set")
+            s.waiting += 1
+
+        def back(e):
+            if s is not None:
+                s.waiting -= 1
+            a.exclusive = self
+            self.run(lambda: a.side.call(self.callback, [*e, *self.storage]))
+
+        def ready():
+            if a.exclusive is not None:
+                return None
+            return self.told() or (s.take() if s is not None else (E_NONE, 0, 0))
+        self.sleep(Wait(ready, back, cancellable=True))
+
+    def told(self):
+        """The event of a cancel it has not been told of."""
+        if self.cancel != 1:
+            return None
+        self.cancel = 2
+        return E_CANCELLED, 0, 0
+
+    def result(self, v, cancelled: bool = False) -> None:
+        if self.returned:
+            raise AbiTrap("a task that returns twice")
+        if self in self.inst.w.lent.values():
+            raise AbiTrap("a borrowed handle kept past its call")
+        self.returned = True
+        self.returns(v, cancelled)
+
+    def end(self) -> None:
+        self.over = True
+        if self.inst.exclusive is self:
+            self.inst.exclusive = None
+
+    def ask_cancel(self) -> None:
+        self.cancel = 1
+        if self.wait is not None and self.wait.cancellable:
+            self.go()
+
+
+class Sched:
+    """All the programs' tasks that wait."""
+
+    def __init__(self, parts: list[Async]):
+        self.parts, self.waiting = parts, []
+        for p in parts:
+            p.sched = self
+
+    def step(self) -> None:
+        for p in self.parts:
+            p.step()
+
+    def turn(self) -> None:
+        """With no program running: one task goes on, or time passes."""
+        self.step()
+        if any(t.go() for t in list(self.waiting)):
+            return
+        times = [r.due for p in self.parts for _, r, _ in p.pending] + \
+            [t.wait.due for t in self.waiting if t.wait.due is not None]
+        if not times:                             # (the model's stdin is all there)
+            raise AbiTrap("a wait that nothing can end")
+        time.sleep(max(0, min(times) - time.monotonic_ns()) / 1e9)
 
 
 class Buffer:
@@ -153,7 +332,7 @@ class End(Waitable):
             self.buffer = b
         else:
             # (between two ends of one component only numbers may go: the specification)
-            if self.t[1] is not None and self.t[1] not in canon.INTS:
+            if b.side is o.buffer.side and self.t[1] is not None and self.t[1] not in canon.INTS:
                 raise AbiTrap("a stream of other than numbers, read and written by one component")
             k = min(b.remain, o.buffer.remain)
             if k:
@@ -250,9 +429,12 @@ class Async:
 
     def __init__(self, side):
         self.side, self.w = side, side.w
-        self.pending: list[Subtask] = []
-        self.returned = None                      # what task.return gave
-        self.pressure = 0
+        # the host's functions that go on: the subtask, its result to come, how it is stored
+        self.pending: list[tuple[Subtask, Later, Callable[[], None]]] = []
+        self.sched: Sched | None = None
+        self.task: Task | None = None             # the one that runs
+        self.exclusive: Task | None = None        # the one in a call that may wait
+        self.entering = self.pressure = 0
 
     # ------------------------------------------------------------------ ends
     def host_end(self, t, host) -> End:
@@ -288,55 +470,110 @@ class Async:
     # ------------------------------------------------------------------ progress
     def step(self) -> None:
         """What the host can do now: finished calls, data for waiting reads."""
-        for s in [s for s in self.pending if s.ready()]:
-            self.pending.remove(s)
-            s.finish()
-            s.resolve(RETURNED)
+        for p in [p for p in self.pending if p[1]()]:
+            self.pending.remove(p)
+            p[2]()
+            p[0].now(RETURNED)
         for h in list(self.w.handles):
             if h is not None and h[0] == "end" and isinstance(h[1].other, (Source, Sink)):
                 h[1].other.step(h[1])
 
-    def wait(self, got: Callable[[], object], due: int | None = None):
-        """Step until `got()` gives something; `due`: a time it may, besides the calls'."""
-        while True:
-            self.step()
-            r = got()
-            if r is not None:
-                return r
-            times = [s.ready.due for s in self.pending] + [due] * (due is not None)
-            if not times:                         # (the model's stdin is all there)
-                raise AbiTrap("a wait that nothing can end")
-            time.sleep(max(0, min(times) - time.monotonic_ns()) / 1e9)
+    def park(self, ready: Callable[[], object], then: Callable[[object], list[int]], due: int | None = None,
+             cancellable: bool = False) -> list[int]:
+        """A host call that waits: `then`'s results once `ready` gives something, now or
+        after the program was left in the call."""
+        t = self.task
+        got = (lambda: t.told() or ready()) if cancellable and t is not None else ready
+        self.sched.step()
+        v = got()
+        if v is not None:
+            return then(v)
+        if t is None or not t.t.async_:
+            raise AbiTrap("a wait in a function that is not async")
+        raise Parked(Wait(got, then, due, cancellable))
+
+    # ------------------------------------------------------------------ calls
+    def main(self, name: str, callback: str | None, async_: bool) -> int:
+        """wasi:cli/run's run: its status."""
+        out: list = []
+        t = Task(self, canon.Func((), ("result", None, None), async_), lambda v, _: out.append(v[0]), callback)
+        t.begin(name, list)
+        while not t.over:
+            self.sched.turn()
+        return out[0]
+
+    def call(self, im, callee: Async, args: list[int]) -> list[int]:
+        """An import that is another program's function (compose.Import)."""
+        side, t = self.side, im.type
+        args, at = canon.split(t, args, im.async_)
+        sub = Subtask(lambda: None)
+        lends: list[int] = []
+
+        def start() -> list[int]:
+            side.lending = lends
+            v = canon.lift_args(t, side, args, im.async_)
+            callee.side.borrower = task
+            core = canon.lower_args(t, callee.side, v)
+            sub.now(STARTED)
+            return core
+
+        def returns(v, cancelled: bool) -> None:
+            if not cancelled:
+                sub.flat = canon.lower_result(t, side, v, at)
+            sub.now(CANCELLED_BEFORE_RETURNED if cancelled else RETURNED)
+
+        def cancel() -> None:
+            if sub.state == STARTING:
+                self.sched.waiting.remove(task)
+                callee.entering -= 1
+                sub.now(CANCELLED_BEFORE_STARTED)
+            else:
+                task.ask_cancel()
+        sub.cancel, sub.over = cancel, lambda: side.lent_over(lends)
+        task = Task(callee, t, returns, im.callback, im.post)
+        task.begin(im.name, start)
+        if im.async_:
+            if sub.resolved:
+                sub.deliver()
+                return [sub.state]
+            return [sub.state | self.add(sub) << 4]
+
+        def done(_) -> list[int]:
+            sub.deliver()
+            return sub.flat
+        return self.park(lambda: sub.resolved or None, done)
 
     # ------------------------------------------------------------------ imports
     def host(self, f: Callable, t: canon.Func, async_: bool) -> Callable[[list[int]], list[int]]:
         """An import of the host's function f, lowered `async` or not. An async function
         may return a `Later`."""
         side = self.side
-        ps = canon._params(t)
-        spill = len(canon.flat(ps)) > (canon.MAX_FLAT_ASYNC_PARAMS if async_ else canon.MAX_FLAT_PARAMS)
-        out = bool(canon.flat(t.result)) if async_ else canon.spills_result(t)
 
         def call(args: list[int]) -> list[int]:
-            vs = iter(args)
-            v = canon.load(side, ps, canon._at(side, ps, next(vs) & M32)) if spill else canon._lift_flat(side, ps, vs)
-            ret = canon._at(side, t.result, next(vs) & M32) if out else 0
+            args, at = canon.split(t, args, async_)
+            side.lending = lends = []
+            v = canon.lift_args(t, side, args, async_)
+            if at is not None:
+                canon._at(side, t.result, at)
             r = f(self, *v)
-            side.lending = []
-            if not async_:
-                if isinstance(r, Later):
-                    r = self.wait(lambda: r if r() else None, r.due).value()
-                if out:
-                    canon.store(side, t.result, r, ret)
-                    return []
-                return [] if t.result is None else canon._lower_flat(side, t.result, r)
-            if isinstance(r, Later) and not r():
-                s = Subtask(r, lambda: out and canon.store(side, t.result, r.value(), ret))
-                self.pending.append(s)
+            side.lent_over(lends)
+            if not isinstance(r, Later):
+                out = canon.lower_result(t, side, r, at)
+            elif not async_:
+                return self.park(lambda: r() or None, lambda _: canon.lower_result(t, side, r.value(), at), r.due)
+            elif r():
+                canon.lower_result(t, side, r.value(), at)
+            else:
+                s = Subtask(lambda: None)
+
+                def cancel() -> None:             # (the host's calls stop at once)
+                    self.pending.remove(p)
+                    s.now(CANCELLED_BEFORE_RETURNED)
+                p = s, r, lambda: canon.lower_result(t, side, r.value(), at)
+                s.state, s.cancel = STARTED, cancel
+                self.pending.append(p)
                 return [STARTED | self.add(s) << 4]
-            if out:
-                canon.store(side, t.result, r.value() if isinstance(r, Later) else r, ret)
-            return [RETURNED]
+            return [RETURNED] if async_ else out
         return call
 
     def builtin(self, name: str, t, async_: bool) -> Callable[[list[int]], list[int]]:
@@ -348,7 +585,8 @@ class Async:
         f = getattr(self, "_" + name.replace(".", "_").replace("-", "_"))
         if name == "task.return":
             return lambda a: f(t, a)
-        return (lambda a: f(async_, *a)) if name == "subtask.cancel" else lambda a: f(*a)
+        flag = name in ("subtask.cancel", "waitable-set.wait", "waitable-set.poll", "thread.yield")
+        return (lambda a: f(async_, *a)) if flag else lambda a: f(*a)
 
     def _new(self, t, _r, _a) -> list[int]:
         r, w = End(t, True), End(t, False)
@@ -369,11 +607,9 @@ class Async:
         return self._copy(t, False, async_, h, ptr, n)
 
     def settled(self, e: Waitable, async_: bool) -> list[int]:
-        if e.event is None:
-            if async_:
-                return [BLOCKED]
-            self.wait(lambda: e.event)
-        return [e.take()[2]]
+        if e.event is None and async_:
+            return [BLOCKED]
+        return self.park(lambda: e.event, lambda _: [e.take()[2]])
 
     def _cancel(self, t, readable, async_, h) -> list[int]:
         e = self.end(h & M32, t, readable)
@@ -398,18 +634,24 @@ class Async:
         self.side.mem.write(ptr, e[1].to_bytes(4, "little") + e[2].to_bytes(4, "little"))
         return [e[0]]
 
-    def _waitable_set_wait(self, h, ptr) -> list[int]:
+    def _waitable_set_wait(self, cancellable, h, ptr) -> list[int]:
         s = self.w.get(h & M32, "set")
-        return self._event(self.wait(s.take), ptr & M32)
+        s.waiting += 1
 
-    def _waitable_set_poll(self, h, ptr) -> list[int]:
+        def got(e):
+            s.waiting -= 1
+            return self._event(e, ptr & M32)
+        return self.park(s.take, got, cancellable=cancellable)
+
+    def _waitable_set_poll(self, cancellable, h, ptr) -> list[int]:
         s = self.w.get(h & M32, "set")
-        self.step()
-        return self._event(s.take() or (E_NONE, 0, 0), ptr & M32)
+        self.sched.step()
+        return self._event(cancellable and self.task.told() or s.take() or (E_NONE, 0, 0), ptr & M32)
 
     def _waitable_set_drop(self, h) -> list[int]:
-        if self.w.get(h & M32, "set").elems:
-            raise AbiTrap("a waitable set dropped with waitables in it")
+        s = self.w.get(h & M32, "set")
+        if s.elems or s.waiting:
+            raise AbiTrap("a waitable set dropped while it is used")
         self.w.drop(h & M32, "set")
         return []
 
@@ -419,13 +661,15 @@ class Async:
 
     def _subtask_cancel(self, async_, h) -> list[int]:
         s = self.w.get(h & M32, "subtask")
-        if s.delivered or s.set is not None:
-            raise AbiTrap("a cancel of a call that is over, or waited for")
-        self.step()
-        if s.event is None:                       # the host's calls stop at once
-            self.pending.remove(s)
-            s.resolve(CANCELLED_BEFORE_RETURNED)
-        return [s.take()[2]]
+        if s.delivered or s.cancelled or s.set is not None:
+            raise AbiTrap("a cancel of a call that is over, cancelled or waited for")
+        self.sched.step()
+        if not s.resolved:
+            s.cancelled = True
+            s.cancel()
+        if not s.resolved and async_:
+            return [BLOCKED]
+        return self.park(lambda: s.resolved or None, lambda _: [s.take()[2]])
 
     def _subtask_drop(self, h) -> list[int]:
         s = self.w.get(h & M32, "subtask")
@@ -436,17 +680,27 @@ class Async:
         return []
 
     def _task_return(self, t, args) -> list[int]:
-        if self.returned is not None:
-            raise AbiTrap("a task that returns twice")
-        self.returned = (canon._lift_flat(self.side, t, iter(args)),)
+        task = self.task
+        if task.callback is None or t != task.t.result:
+            raise AbiTrap("task.return of another task's result")
+        fs = canon.flat(t)
+        v = None if t is None else canon._lift_flat(self.side, t, iter(args)) if len(fs) <= canon.MAX_FLAT_PARAMS \
+            else canon.load(self.side, t, canon._at(self.side, t, args[0] & M32))
+        task.result(v)
         return []
 
     def _task_cancel(self) -> list[int]:
-        raise AbiTrap("a task cancelled that nobody asked to")
+        if self.task.callback is None or self.task.cancel != 2:
+            raise AbiTrap("a task cancelled that was not told to")
+        self.task.result(None, True)
+        return []
 
-    def _thread_yield(self) -> list[int]:
-        self.step()
-        return [0]
+    def _thread_yield(self, cancellable) -> list[int]:
+        t = self.task
+        if t is None or not t.t.async_:           # (nobody else can go on)
+            return [0]
+        raise Parked(Wait(lambda: cancellable and t.told() or (E_NONE,), lambda e: [int(e[0] == E_CANCELLED)],
+                          cancellable=cancellable))
 
     # one thread (`thread.new-indirect` is refused): no other to resume, or to resume it
     def _thread_index(self) -> list[int]:
@@ -461,7 +715,7 @@ class Async:
     _thread_suspend_then_resume = _thread_yield_then_resume = _thread_resume_later
 
     def _backpressure_inc(self) -> list[int]:
-        self.pressure += 1                        # (nobody calls into the program)
+        self.pressure += 1
         return []
 
     def _backpressure_dec(self) -> list[int]:
@@ -469,23 +723,6 @@ class Async:
         if self.pressure < 0:
             raise AbiTrap("backpressure below none")
         return []
-
-    # ------------------------------------------------------------------ run
-    def run(self, call: Callable[[str, list[int]], list[int]], name: str, callback: str) -> int:
-        """An export lifted async with a callback: its status."""
-        [r] = call(name, [])
-        while r & 0xF:
-            if r & 0xF > 2:
-                raise AbiTrap(f"callback code {r & 0xF}")
-            if r & 0xF == 1:                      # yield
-                self.step()
-                e = E_NONE, 0, 0
-            else:
-                e = self.wait(self.w.get((r & M32) >> 4, "set").take)
-            [r] = call(callback, list(e))
-        if self.returned is None:
-            raise AbiTrap("a task that ended without a result")
-        return self.returned[0][0]
 
 
 class Later:

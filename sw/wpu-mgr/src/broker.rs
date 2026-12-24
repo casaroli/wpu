@@ -90,8 +90,9 @@ pub enum Req<'a> {
     /// blocks it asked for
     Memory(&'a [u64]),
     /// go on with the call that answered `Answer::Run` or `Answer::Alloc`: what the
-    /// function returned, and its program's memory: size, and whether DDR has it
-    Ran { out: &'a [u64], size: u32, direct: bool },
+    /// function returned (None: it was left in a host call), and its program's memory:
+    /// size, and whether DDR has it
+    Ran { out: Option<&'a [u64]>, size: u32, direct: bool },
 }
 
 /// What the other side answers: the call's end (or a wish for memory), or, in a
@@ -158,9 +159,12 @@ pub fn exchange(mb: &Shared, has_slice: bool, memops: &mut u64, req: Req, mem: &
                 mbox::ALLOCATED
             }
             Req::Ran { out, size, direct } => {
-                let n = out.len().min(mbox::MAX_RESULTS);
-                m.results[..n].copy_from_slice(&out[..n]);
-                m.nres = n as u32;
+                m.nres = mbox::LEFT;
+                if let Some(out) = out {
+                    let n = out.len().min(mbox::MAX_RESULTS);
+                    m.results[..n].copy_from_slice(&out[..n]);
+                    m.nres = n as u32;
+                }
                 ran = Some((size, direct));
                 mbox::RAN
             }
@@ -214,17 +218,19 @@ pub fn exchange(mb: &Shared, has_slice: bool, memops: &mut u64, req: Req, mem: &
     }
     if m.dirty != 0 || m.nw != 0 {
         let (dirty, wr) = (m.dirty != 0, &m.wr[..(m.nw as usize).min(mbox::MAX_WRITES)]);
-        others.on(m.wprog, mem, &mut |mem| {
-            if dirty {
-                return mem.mark_dirty();
-            }
-            // a few small writes: through the WPU's port, so its cache sees them
-            for &[a, n] in wr {
-                if mem.rewrite(a, n.min(mbox::WRITES_BYTES)).is_err() {
-                    mem.mark_dirty();
+        for i in (0..u32::BITS).filter(|i| m.wprogs >> i & 1 != 0) {
+            others.on(i, mem, &mut |mem| {
+                if dirty {
+                    return mem.mark_dirty();
                 }
-            }
-        });
+                // a few small writes: through the WPU's port, so its cache sees them
+                for &[a, n] in wr {
+                    if mem.rewrite(a, n.min(mbox::WRITES_BYTES)).is_err() {
+                        mem.mark_dirty();
+                    }
+                }
+            });
+        }
     }
     let results = |m: &mbox::Mbox| Results::from_slice(&m.results[..(m.nres as usize).min(mbox::MAX_RESULTS)]);
     if answer == mbox::ALLOC {
@@ -242,6 +248,7 @@ pub fn exchange(mb: &Shared, has_slice: bool, memops: &mut u64, req: Req, mem: &
     let r = match m.status {
         mbox::R_OK => HostResult::Ok(results(m)),
         mbox::R_EXIT => HostResult::Exit(m.code),
+        mbox::R_LEAVE => HostResult::Leave,
         _ => HostResult::Trap(m.code),
     };
     m.state.store(mbox::IDLE, std::sync::atomic::Ordering::Release);

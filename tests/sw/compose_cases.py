@@ -240,19 +240,25 @@ RUN_WIT = "package wasi:cli@0.2.0;\ninterface run { run: func() -> result; }\n"
 
 
 def _compose(d: Path, wits: dict[str, str], progs: dict[str, str]) -> bytes:
-    """`progs` lib and prog (their WAT) for the worlds lib-w and prog-w, composed by
-    wasm-tools in directory d. wits: files under wit/."""
+    """`progs`: prog and those it needs (their WAT), each NAME for the world NAME-w,
+    composed in directory d. wits: files under wit/."""
     for f, text in wits.items():
         (d / "wit" / f).parent.mkdir(parents=True, exist_ok=True)
         (d / "wit" / f).write_text(text)
 
-    def tool(*a):
-        subprocess.run(["wasm-tools", *map(str, a)], check=True, cwd=d, capture_output=True, text=True)
+    def tool(*a, by="wasm-tools"):
+        subprocess.run([by, *map(str, a)], check=True, cwd=d, capture_output=True, text=True)
     for name, wat in progs.items():
         (d / f"{name}.wat").write_text(wat)
         tool("component", "embed", "wit", "-w", f"{name}-w", f"{name}.wat", "-o", f"{name}.core.wasm")
         tool("component", "new", f"{name}.core.wasm", "-o", f"{name}.wasm")
-    tool("compose", "prog.wasm", "-d", "lib.wasm", "-o", "both.wasm")
+    if len(progs) > 2:                        # each may use those before it: wac
+        (d / "all.wac").write_text("package demo:all;\n" + "".join(
+            f"let {n} = new demo:{n} {{ {''.join(f'...{m}, ' for m in list(progs)[:i])}... }};\n"
+            for i, n in enumerate(progs)) + "export prog...;\n")
+        tool("compose", "all.wac", *(a for n in progs for a in ("--dep", f"demo:{n}={n}.wasm")), "-o", "both.wasm", by="wac")
+    else:
+        tool("compose", "prog.wasm", "-d", "lib.wasm", "-o", "both.wasm")
     return (d / "both.wasm").read_bytes()
 
 

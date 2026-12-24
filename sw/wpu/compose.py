@@ -18,6 +18,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from . import canon, wasi3
+from .bulk import Parked
 from .component import (C_INSTANCE, CORE_SORTS, S_CORE, SORTS, NotAProgram, Wrapper, _fixup, _leb, _name, _opts,
                         _sortidx, _trampolines, add_functions, is_component)
 from .convert import Reader, parse
@@ -554,7 +555,9 @@ class Import:
     "resource.rep", "resource.drop": of `res` (dropping one whose type has a
     destructor calls export `name` of program `prog`); "builtin": `name` of `BUILTINS`,
     `elem` the type it is of; "context": served by a global of the core, never called.
-    `async_`: lowered `async`, or an async built-in."""
+    `async_`: lowered `async`; an async built-in, or a cancellable one. Of a "call":
+    `callback`: the function is lifted async, with this callback export; `slots`: how
+    many slots of the task's storage the callback takes and both give (`tasked`)."""
     kind: str
     iface: str = ""
     name: str = ""
@@ -564,6 +567,8 @@ class Import:
     res: Res | None = None
     elem: object = None
     async_: bool = False
+    callback: str | None = None
+    slots: int = 0
 
 
 @dataclass
@@ -601,6 +606,7 @@ def link(data: bytes) -> Linked:
     glue: set[int] = set()
     behind: dict[tuple[int, str], object] = {}
     wraps: dict[tuple[int, str], tuple[Wrapper, CoreInst]] = {}
+    begins: list[tuple[Wrapper, CoreInst]] = []
     for x in ln.insts:
         if not {"shim", "actual"} <= set(x.args) <= {"shim", "actual", "main"}:
             continue
@@ -609,6 +615,8 @@ def link(data: bytes) -> Linked:
             raise NotAProgram("the fixup's shim is not an instance of a module without imports")
         fix = _fixup(x.module)
         wraps |= {(id(x), n): (w, x) for n, w in fix.exports.items()}
+        if fix.start is not None:
+            begins.append((fix.start, x))
         for name, slot in _trampolines(shim.module).items():
             to = fix.slots.get(slot)
             if isinstance(slot, str):         # the shim's global: one of the program's
@@ -680,6 +688,44 @@ def link(data: bytes) -> Linked:
         t = mods[i].func_type(e.index)
         return tuple(t.params), tuple(t.results)
 
+    def tasked(i: int, name: str, how: str) -> str:
+        """Export `name` of program i, called by another program or by the host: a task
+        of its own, so its storage (context.get/set, globals of the core here) is its
+        own. `how`:
+        "sync": it begins as 0, and the program's is put back after; "keep": also, and
+        it is given after the results, for "post", the post-return: it is taken after
+        the parameters, and the program's put back; "start" (lifted async): it begins as
+        0 and is given; "back" (a callback): it is taken and given."""
+        slots = storage[i]
+        if not slots:
+            return name
+        if (i, name, how) in wrapped:
+            return wrapped[i, name, how]
+        ps, rs = sig(i, name)
+        fns = added.setdefault(i, [])
+        k = next((mods[i].n_funcs + n for n, f in enumerate(fns) if f[0] == name), None)
+        if k is None:
+            k = next(e.index for e in mods[i].exports if e.name == name and e.kind == 0)
+        zero = {I32: b"\x41\0", I64: b"\x42\0"}
+        ts = tuple(t for t, *_ in slots)
+        saves, takes, gives = (how in x for x in (("sync", "keep", "post"), ("post", "back"), ("keep", "start", "back")))
+        at = len(ps)                          # the first local with what it takes; what it saves
+        old = at + len(ts) * takes
+        b = _leb(len(ts) if saves else 0) + b"".join(b"\x01" + bytes([t]) for t in ts if saves)
+        for n, (t, get, put) in enumerate(slots):
+            if saves:
+                b += b"\x10" + _leb(get) + b"\x21" + _leb(old + n)
+            b += (b"\x20" + _leb(at + n) if takes else zero[t]) + b"\x10" + _leb(put)
+        b += b"".join(b"\x20" + _leb(n) for n in range(at)) + b"\x10" + _leb(k)
+        for _, get, _ in slots:
+            b += b"\x10" + _leb(get) if gives else b""
+        for n, (*_, put) in enumerate(slots):
+            b += b"\x20" + _leb(old + n) + b"\x10" + _leb(put) if saves else b""
+        new = f"wpu:task-{len(fns)}"
+        fns.append((new, ps + ts * takes, rs + ts * gives, b + b"\x0b"))
+        wrapped[i, name, how] = new
+        return new
+
     def options(i: int, o: dict, t: canon.Func, what: str, lowering: bool) -> None:
         if canon.needs_memory(t) and "memory" not in o:
             raise NotAProgram(f"{what}: no memory given")
@@ -696,15 +742,23 @@ def link(data: bytes) -> Linked:
             if sig(i, n) != ((I32,) * 4, (I32,)):
                 raise NotAProgram(f"{what}: realloc's type")
 
-    def lifted(f: Lifted, what: str) -> tuple[int, str, str | None]:
+    def lifted(f: Lifted, what: str) -> tuple[int, str, str | None, str | None]:
+        """The program, its export, and that's post-return and callback."""
         v = core(f.core)
         if not isinstance(v, CoreExport) or id(v.inst) not in index:
             raise NotAProgram(f"{what} is not a program's export")
         i = index[id(v.inst)]
         options(i, f.opts, f.type, what, False)
-        if "async" in f.opts:
-            raise NotAProgram(f"{what} is lifted async: calls between programs are not yet (step C4)")
         want = canon.core_sig(f.type, lowering=False)
+        if "async" in f.opts:
+            if "callback" not in f.opts:
+                raise NotAProgram(f"{what} is lifted async without a callback: not supported")
+            if not f.type.async_:
+                raise NotAProgram(f"{what} is lifted async and its type is not")
+            back = own(f.opts["callback"], i, f"{what}: the callback")
+            if sig(i, v.name) != (want[0], (I32,)) or sig(i, back) != ((I32,) * 3, (I32,)):
+                raise NotAProgram(f"{what}: the core type of an async lift")
+            return i, v.name, None, back
         if sig(i, v.name) != want:
             raise NotAProgram(f"{what}: the core type of {v.name} is not its type's")
         post = None
@@ -712,11 +766,24 @@ def link(data: bytes) -> Linked:
             post = own(f.opts["post-return"], i, f"{what}: post-return")
             if sig(i, post) != (want[1], ()):
                 raise NotAProgram(f"{what}: post-return's type")
-        return i, v.name, post
+        return i, v.name, post, None
 
+    # each program's slots of a task's storage that it reads and writes: (type, the
+    # import that reads it, the one that writes it)
+    storage: dict[int, list] = {}
+    wrapped: dict[tuple[int, str, str], str] = {}
     # each program's realloc: the one its functions are lifted and lowered with
     realloc: dict[int, str] = {}
     out = []
+    for x, m in zip(progs, mods):
+        by = {}
+        for j, (mod, nm, _) in enumerate(m.imports):
+            v = core(_core_export(x.args[mod], "core func", nm)) if mod in x.args else None
+            if isinstance(v, CoreCanon) and v.kind in ("context.get", "context.set"):
+                by[v.kind, v.target[1]] = j
+        storage[index[id(x)]] = [(m.func_type(j).results[0], j, by["context.set", s])
+                                 for (op, s), j in sorted(by.items(), key=str)
+                                 if op == "context.get" and s != "tls" and ("context.set", s) in by]
     for i, (x, m) in enumerate(zip(progs, mods)):
         imps, natives = [], {}
         for j, (mod, nm, _) in enumerate(m.imports):
@@ -739,11 +806,12 @@ def link(data: bytes) -> Linked:
                 t = v.target
                 if t is not None and v.kind.endswith((".read", ".write")):
                     options(i, v.opts, canon.Func((), t[1]) if v.kind.endswith(".read") else
-                            canon.Func((("", t[1]),)), what, v.kind.endswith(".read"))
+                            canon.Func((("", t[1]),)), what, True)     # (a write's elements are only read)
                     if t[1] is not None and "memory" not in v.opts:
                         raise NotAProgram(f"{what}: no memory given")
                 want = builtin_sig(v.kind, t)
-                imps.append(Import("builtin", name=v.kind, elem=t, async_="async" in v.opts))
+                imps.append(Import("builtin", name=v.kind, elem=t,
+                                   async_="async" in v.opts or "cancellable" in v.opts))
             elif v.kind != "lower":
                 want = ((I32,), () if v.kind == "resource.drop" else (I32,))
                 r = v.target
@@ -757,6 +825,7 @@ def link(data: bytes) -> Linked:
                     im.prog, im.name = index[id(d.inst)], d.name
                     if sig(im.prog, d.name) != ((I32,), ()):
                         raise NotAProgram(f"{what}: the destructor's type")
+                    im.name = tasked(im.prog, d.name, "sync")
                 imps.append(im)
             else:
                 f = v.target
@@ -765,22 +834,41 @@ def link(data: bytes) -> Linked:
                 want = canon.async_sig(f.type) if a else canon.core_sig(f.type, lowering=True)
                 if isinstance(f, HostFunc):
                     imps.append(Import("wasi", f.iface, f.name, f.type, async_=a))
-                elif a:
-                    raise NotAProgram(f"{what}: an async call between programs is not supported yet (step C4)")
                 else:
-                    k, name, post = lifted(f, what)
+                    if a and not f.type.async_:
+                        raise NotAProgram(f"{what} is lowered async and its type is not")
+                    k, name, post, back = lifted(f, what)
                     if k >= i:
                         raise NotAProgram(f"{what} calls a program that is not there yet")
-                    imps.append(Import("call", mod, name, f.type, k, post))
+                    name = tasked(k, name, "start" if back else "keep" if post else "sync")
+                    back = back and tasked(k, back, "back")
+                    post = post and tasked(k, post, "post")
+                    imps.append(Import("call", mod, name, f.type, k, post, async_=a, callback=back,
+                                       slots=len(storage[k]) if back or post else 0))
             if got != want:
                 raise NotAProgram(f"{what}: its core type {got} is not its type's {want}")
         out.append(Prog(x.module, None, imps, x.owner, natives))
 
+    def starts() -> dict[int, str]:
+        """What the fixups do last is the end of their program's own start."""
+        first: dict[int, bytes] = {}
+        for w, x in begins:
+            v = moved(w, x)
+            i = index[id(v.inst)]
+            tasked(i, v.name, "sync")         # (what it leaves in its storage is not run's)
+            k = mods[i].n_funcs + len(added[i]) - 1
+            own = b"" if mods[i].start is None else b"\x10" + _leb(mods[i].start)
+            first[i] = first.get(i, own) + b"\x10" + _leb(k)
+        for i, b in first.items():
+            added[i].append(("wpu:start", (), (), b"\0" + b + b"\x0b"))
+        return {i: "wpu:start" for i in first}
+
     def finish(*a, **kw) -> Linked:
+        begin = starts()
         for i, p in enumerate(out):
-            p.realloc = realloc.get(i)
+            p.realloc = tasked(i, realloc[i], "sync") if i in realloc else None
             if i in added:
-                p.main = add_functions(p.main, added[i])
+                p.main = add_functions(p.main, added[i], begin.get(i))
         return Linked(out, *a, ln.world, list(top.exports), **kw)
 
     for n, (sort, v) in top.exports.items():
@@ -790,7 +878,7 @@ def link(data: bytes) -> Linked:
             if not isinstance(f, Lifted) or f.type != canon.Func((), ("result", None, None), a):
                 raise NotAProgram("wasi:cli/run's run is not a program's")
             if "async" not in f.opts:
-                start, run, _ = lifted(f, "run")
+                start, run, *_ = lifted(f, "run")
                 return finish(start, run, async_=a)
             r = core(f.core)
             if not isinstance(r, CoreExport) or id(r.inst) not in index or "callback" not in f.opts:
@@ -804,7 +892,7 @@ def link(data: bytes) -> Linked:
 
 
 # ------------------------------------------------------------------ the file
-MAGIC, FORMAT = b"WPUC", 2
+MAGIC, FORMAT = b"WPUC", 3
 NONE = 0xFFFF_FFFF
 MAX_PROGS = 16                                # sw/wpu-mgr/src/compose.rs
 PRIM_CODES = ("bool", "s8", "u8", "s16", "u16", "s32", "u32", "s64", "u64", "f32", "f64", "char", "string")
@@ -891,8 +979,8 @@ def to_bytes(ln: Linked) -> bytes:
 
     dtors: dict[int, tuple[int, str]] = {}
     for i, p in enumerate(ln.progs):
-        # (a task, lifted async, is in the header)
-        imgs[i].component = Component(ln.run if i == ln.start and ln.callback is None else "", p.realloc)
+        # (a WASI 0.3 program's run, a task, is in the header)
+        imgs[i].component = Component(ln.run if i == ln.start and not ln.async_ else "", p.realloc)
         b = imgs[i].to_bytes()
         u32(owner(p.owner), len(b))
         out.extend(b)
@@ -907,8 +995,8 @@ def to_bytes(ln: Linked) -> bytes:
                 out.append(im.async_)
                 fn_type(im.type)
             elif im.kind == "builtin":
-                out.extend((OPCODES[im.name], im.async_, im.name in TYPED))
-                if im.name in TYPED:
+                out.extend((OPCODES[im.name], im.async_, im.elem is not None))
+                if im.elem is not None:
                     ty(im.elem)
             elif im.kind == "context":
                 pass
@@ -916,7 +1004,8 @@ def to_bytes(ln: Linked) -> bytes:
                 text(im.iface)
                 text(im.name)
             elif im.kind == "call":
-                u32(im.prog, func(im.prog, im.name), func(im.prog, im.post))
+                u32(im.prog, func(im.prog, im.name), func(im.prog, im.post), func(im.prog, im.callback))
+                out.extend((im.slots, im.async_, im.type.async_))
                 fn_type(im.type)
             else:
                 r = rid(im.res)
@@ -924,7 +1013,7 @@ def to_bytes(ln: Linked) -> bytes:
                 if im.prog >= 0:
                     dtors[r] = im.prog, im.name
     body, out = out, bytearray(MAGIC)
-    u32(FORMAT, len(imgs), ln.start, NONE if ln.callback is None else func(ln.start, ln.run),
+    u32(FORMAT, len(imgs), ln.start, func(ln.start, ln.run if ln.async_ else None),
         func(ln.start, ln.callback), len(res))
     for i, r in enumerate(res):
         u32(NONE if r.owner is None else owner(r.owner))
@@ -955,8 +1044,11 @@ class Part(canon.Side):
         w.realloc_name = prog.realloc or "cabi_realloc"
         self.ctx = None
         self.busy = False                     # its context is in a call
-        self.lending: list[int] = []          # its own handles lent in the call it makes
-        self.tasks = wasi3.Async(self)             # WASI 0.3: streams, futures, waitable sets
+        # its own handles, lent: in the call it makes now, and how often in all
+        self.lending: list[int] = []
+        self.lends: dict[int, int] = {}
+        self.borrower = None                  # the task the arguments lowered now are for
+        self.tasks = wasi3.Async(self)        # its tasks, streams, futures and waitable sets
 
     def bind(self, ctx, mem) -> None:
         self.ctx, self.mem = ctx, mem
@@ -965,11 +1057,22 @@ class Part(canon.Side):
     def call(self, name: str, args: list[int]) -> list[int]:
         if self.busy:                         # in a host call: above it (D-095)
             return self.ctx.call_nested(name, args)
-        self.busy = True
+        self.at = name
+        return self._run(lambda: self.ctx.invoke(name, args))
+
+    def answer(self, results: list[int]) -> list[int]:
+        """Go on with the call the program was left in (Parked)."""
+        return self._run(lambda: self.ctx.answer(self.at, results))
+
+    def _run(self, f) -> list[int]:
+        self.busy, left = True, False
         try:
-            return self.ctx.invoke(name, args)
+            return f()
+        except Parked:
+            left = True
+            raise
         finally:
-            self.busy = False
+            self.busy = left
 
     def realloc(self, align: int, size: int) -> int:
         return self.w.alloc(align, size)
@@ -983,11 +1086,18 @@ class Part(canon.Side):
     def lift_borrow(self, h: int, r: Res):
         v = self.w.get(h, self.kind(r))
         self.lending.append(h)
+        self.lends[h] = self.lends.get(h, 0) + 1
         return v
+
+    def lent_over(self, hs: list[int]) -> None:
+        for h in hs:
+            self.lends[h] -= 1
+            if not self.lends[h]:
+                del self.lends[h]
 
     def lift_own(self, h: int, r: Res):
         v = self.w.get(h, self.kind(r))
-        if h in self.lending or h in self.w.lent:
+        if h in self.lends or h in self.w.lent:
             raise canon.AbiTrap(f"handle {h} is lent, not to be given away")
         self.w.drop(h, self.kind(r))
         return v
@@ -1007,21 +1117,22 @@ class Part(canon.Side):
         if r.owner is not None and r.owner is self.prog.owner:
             return v                          # its own resource: what it stands for
         h = self.w.new(("borrow", self.kind(r)), v)
-        self.w.lent.append(h)
+        self.w.lent[h] = self.borrower
         return h
 
 
 class Running:
     """A composition in contexts: `make(i, imports)` makes program i's context, with
     its host functions by import index, and returns (context, memory). The programs
-    call each other through canon.call; a program runs one call at a time, and calls
-    only programs instantiated before it, so none is entered twice."""
+    call only programs instantiated before them. Calls that wait are left where they are
+    and gone on with by `sched` (wasi3.py)."""
 
     def __init__(self, ln: Linked, wasi, make):
         from .wasi2 import Wasi2Part
         self.ln = ln
         self.parts = [Part(p, Wasi2Part(wasi)) for p in ln.progs]
         self.calls = 0                        # calls between programs
+        self.sched = wasi3.Sched([p.tasks for p in self.parts])
         for i, (part, p) in enumerate(zip(self.parts, ln.progs)):
             fns = {j: f for j, im in enumerate(p.imports) if (f := self.host(part, im)) is not None}
             part.bind(*make(i, fns))
@@ -1029,6 +1140,13 @@ class Running:
     def host(self, part: Part, im: Import):
         """The host function behind an import; None: not served (the call is denied)."""
         w = part.w
+
+        def unlent(f):
+            def drop(args):
+                if args[0] & canon.M32 in part.lends:
+                    raise canon.AbiTrap("a handle dropped while it is lent")
+                return f(args)
+            return drop
         if im.kind == "context":
             return None                       # (a global of the core)
         if im.kind == "builtin" or im.kind == "wasi" and "@0.3." in im.iface:
@@ -1046,11 +1164,12 @@ class Running:
             return f and host
         if im.kind == "resource.drop" and "@0.3." in im.iface:
             f = wasi3.grant(im.iface, f"[resource-drop]{im.name}")
-            return f and (lambda args: (f(part.tasks, args[0] & canon.M32), [])[1])
+            return f and unlent(lambda args: (f(part.tasks, args[0] & canon.M32), [])[1])
         if im.kind == "wasi":
             return w.grant(im.iface, im.name)
         if im.kind == "resource.drop" and im.res.owner is None:
-            return w.grant(im.iface, f"[resource-drop]{im.name}")
+            f = w.grant(im.iface, f"[resource-drop]{im.name}")
+            return f and unlent(f)
 
         def leave() -> None:
             if w.in_realloc:
@@ -1059,16 +1178,7 @@ class Running:
         def call(args):
             leave()
             self.calls += 1
-            callee = self.parts[im.prog]
-            if callee.busy:
-                raise canon.AbiTrap("a component entered while it is in a call")
-            res, got = canon.call(im.type, part, callee, lambda a: callee.call(im.name, a), args)
-            if callee.w.lent:
-                raise canon.AbiTrap("a borrowed handle kept past its call")
-            part.lending = []
-            if im.post is not None:
-                callee.call(im.post, got)
-            return res
+            return part.tasks.call(im, self.parts[im.prog].tasks, args)
 
         def new(args):
             leave()
@@ -1094,11 +1204,7 @@ class Running:
         """wasi:cli/run's run; the exit status."""
         from .wasi import ProcExit
         try:
-            p = self.parts[self.ln.start]
-            if self.ln.callback is not None:
-                return p.tasks.run(p.call, self.ln.run, self.ln.callback)
-            r = p.call(self.ln.run, [])
-            return int(r[0] & 0xFF != 0)
+            return self.parts[self.ln.start].tasks.main(self.ln.run, self.ln.callback, self.ln.async_)
         except ProcExit as e:
             return e.code
 
@@ -1124,7 +1230,7 @@ def device(wpu, data: bytes, wasi, max_pages: int = 256, **kw) -> Running:
 
     class Ctx:
         def __init__(self, p: Program):
-            self.p, self.call_nested = p, p.call_nested
+            self.p, self.call_nested, self.answer = p, p.call_nested, p.answer
 
         def invoke(self, name: str, args: list[int]) -> list[int]:
             return self.p.invoke(name, *args)

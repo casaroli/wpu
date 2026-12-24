@@ -369,26 +369,44 @@ def _at(s: Side, t, p: int) -> int:
     return p
 
 
-def call(t: Func, caller: Side, callee: Side, run, args: list[int]) -> tuple[list[int], list[int]]:
-    """A call of a lowered import whose function is another program's lifted export:
-    lift the arguments from the caller, lower them into the callee, `run(core args)`
-    there, lift its result and lower that into the caller. Returns the import's core
-    results and the export's (its post-return's arguments, to be run next)."""
-    ps, vs = _params(t), iter(args)
-    if spills_params(t):
-        v = load(caller, ps, _at(caller, ps, next(vs) & M32))
-        p = callee.realloc(align(ps), size(ps))
-        _area(callee, p, size(ps), align(ps), "realloc's block")
-        store(callee, ps, v, p)
-        core = [p]
-    else:
-        v = _lift_flat(caller, ps, vs)
-        core = _lower_flat(callee, ps, v)
-    got = run(core)
+# A call between two programs has four halves, which may be far apart in time when it is
+# async (wasi3.py): the arguments lifted from the caller and lowered into the callee when
+# it starts, the result lifted when the callee returns it and lowered into the caller.
+def split(t: Func, args: list[int], async_: bool) -> tuple[list[int], int | None]:
+    """A lowered import's core arguments: the parameters', and where its result goes."""
+    out = bool(flat(t.result)) if async_ else spills_result(t)
+    return (args[:-1], args[-1] & M32) if out else (args, None)
+
+
+def lift_args(t: Func, s: Side, args: list[int], async_: bool = False):
+    ps = _params(t)
+    if len(flat(ps)) > (MAX_FLAT_ASYNC_PARAMS if async_ else MAX_FLAT_PARAMS):
+        return load(s, ps, _at(s, ps, args[0] & M32))
+    return _lift_flat(s, ps, iter(args))
+
+
+def lower_args(t: Func, s: Side, v) -> list[int]:
+    ps = _params(t)
+    if not spills_params(t):
+        return _lower_flat(s, ps, v)
+    p = s.realloc(align(ps), size(ps))
+    _area(s, p, size(ps), align(ps), "realloc's block")
+    store(s, ps, v, p)
+    return [p]
+
+
+def lift_result(t: Func, s: Side, got: list[int]):
+    """A synchronous lift's result."""
     if t.result is None:
-        return [], got
-    if not spills_result(t):
-        return _lower_flat(caller, t.result, _lift_flat(callee, t.result, iter(got))), got
-    v = load(callee, t.result, _at(callee, t.result, got[0] & M32))
-    store(caller, t.result, v, _at(caller, t.result, next(vs) & M32))
-    return [], got
+        return None
+    if spills_result(t):
+        return load(s, t.result, _at(s, t.result, got[0] & M32))
+    return _lift_flat(s, t.result, iter(got))
+
+
+def lower_result(t: Func, s: Side, v, at: int | None) -> list[int]:
+    """The import's core results; `at`: where it goes in memory, if it does."""
+    if at is not None:
+        store(s, t.result, v, _at(s, t.result, at))
+        return []
+    return [] if t.result is None else _lower_flat(s, t.result, v)

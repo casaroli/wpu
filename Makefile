@@ -160,7 +160,7 @@ $(BOARD_DIR)/wasi/p2/%.wasm: tests/wasi/%.c
 	@mkdir -p $(@D)
 	$(WASI_SDK)/bin/clang --target=wasm32-wasip2 -O2 -o $@ $< -lm
 # The same for WASI 0.3 (R3 step C)
-P3_PROGS := $(foreach p,textstats primes files stdio,$(BOARD_DIR)/wasi/p3/$(p).wasm)
+P3_PROGS := $(foreach p,textstats primes files stdio async,$(BOARD_DIR)/wasi/p3/$(p).wasm)
 $(BOARD_DIR)/wasi/p3/%.wasm: tests/wasi/%.c
 	@mkdir -p $(@D)
 	$(WASI_SDK)/bin/clang --target=wasm32-wasip3 -O2 -o $@ $< -lm
@@ -172,6 +172,14 @@ $(BOARD_DIR)/wasi/p3/primes.wasm: tests/wasi/primes/Cargo.toml tests/wasi/primes
 $(BOARD_DIR)/wasi/p3/stdio.wasm: tests/wasi/stdio/main.rs
 	@mkdir -p $(@D)
 	rustc -O --target wasm32-wasip3 -o $@ $<
+# (two programs: a library with async functions, and the one that calls them)
+ASYNC := tests/wasi/async
+$(BOARD_DIR)/wasi/p3/async.wasm: $(addprefix $(ASYNC)/,Cargo.toml wit/shop.wit shelf/Cargo.toml shelf/src/lib.rs \
+	      order/Cargo.toml order/src/main.rs)
+	@mkdir -p $(@D)
+	$(CARGO) build -q --release --locked --target wasm32-wasip3 --manifest-path $< --target-dir build/wasi-cargo
+	wasm-tools compose build/wasi-cargo/wasm32-wasip3/release/order.wasm \
+	      -d build/wasi-cargo/wasm32-wasip3/release/shelf.wasm -o $@ 2>/dev/null
 $(BOARD_DIR)/wasi/p2/primes.wasm: tests/wasi/primes/Cargo.toml tests/wasi/primes/src/main.rs
 	@mkdir -p $(@D)
 	$(CARGO) build -q --release --target wasm32-wasip2 --manifest-path $< \

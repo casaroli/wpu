@@ -348,3 +348,16 @@ DDR wired to the FPGA, and could the same board carry a radio front end?
   carriers: its design would have to be ported.
 - R6 (AWS F2) also has its memory on the PL, by the hour. D-004 (KR260) stands until
   changed.
+
+## Compositions that wait for long keep a place on the core (24 Dec 2026)
+
+**Observation:** a program is one of the 8 alive for as long as it runs, also while it
+waits in a host call and is swapped out. A composition takes a place for each of its
+programs. Many that wait for long (servers, say) keep others out, though the core is idle.
+
+- **Give the place up while waiting:** what is swapped out is in DDR already. The slot
+  would go to another program, and the first would wait for one when its event comes.
+  With slots of fixed length, who gets a freed one must not tell others anything: the
+  same rule as at a program's start.
+- **More slots than contexts:** more programs alive, each with a smaller share of time.
+- It matters for R4 as well, where a program could wait for a place on any core.

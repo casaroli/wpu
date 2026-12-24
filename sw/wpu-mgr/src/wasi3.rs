@@ -3,22 +3,30 @@
 //!
 //! A WASI 0.3 program starts operations and waits for them: an import lowered `async`
 //! returns at once, a stream or future is read and written through its two ends, and
-//! `waitable-set.wait` blocks until one of a set has an event. The program itself runs
-//! one thing at a time, so `P3` is the specification's state machine (component-model,
-//! CanonicalABI.md) with one task to a program: ends, waitable sets and calls that go
-//! on are handles in the program's table, and only the host makes progress while it
-//! waits. The host's side of a stream or future is a `HostEnd`.
+//! `waitable-set.wait` blocks until one of a set has an event. `P3` is the
+//! specification's state machine (component-model, CanonicalABI.md): ends, waitable
+//! sets and calls that go on are handles in the programs' tables. The host's side of a
+//! stream or future is a `HostEnd`.
 //!
-//! `Client::step` moves what can be moved now; `Client::until` steps until there is an
-//! event, sleeping until input comes or the next timer, and traps if nothing could ever
-//! bring one. The host functions take and return component values (canon.rs), unlike
-//! 0.2's, whose lowering is written out.
+//! A call of an export is a `Task`. A function lifted async with a callback runs in
+//! pieces: it returns to say what it waits for, and its callback is called with the
+//! event. Any other function that waits does so in the middle of a host call: the
+//! program is left there (`park`), and whoever called it goes on. At most one task of a
+//! program is left like that, and others wait to be started (`Inst::exclusive`), so a
+//! program needs one stack, and one context.
+//!
+//! Nothing sleeps in a host call: `turn`, with no program running, moves what the host
+//! can move, and goes on with one task whose event has come, or sleeps until input
+//! comes or the next timer. If nothing could ever come, it traps.
+//!
+//! The host functions take and return component values (canon.rs), unlike 0.2's, whose
+//! lowering is written out.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::canon::{self, EndTy, Func, Lift, Ty, Val};
-use crate::compose::{Bad, Client};
+use crate::compose::{Bad, Callee, Client};
 use crate::fs;
 use crate::guest::{Fault, GuestMem};
 use crate::mbox;
@@ -40,10 +48,15 @@ const ENTRIES: u32 = 64;
 const E_SUBTASK: u32 = 1;
 const E_STREAM_READ: u32 = 2;
 const E_FUTURE_READ: u32 = 4;
+const E_CANCELLED: u32 = 6;
 // a call's state
+const STARTING: u32 = 0;
 const STARTED: u32 = 1;
 const RETURNED: u32 = 2;
+const CANCELLED_BEFORE_STARTED: u32 = 3;
 const CANCELLED_BEFORE_RETURNED: u32 = 4;
+/// `State::by` of what is lent to the host
+const HOST: usize = usize::MAX;
 
 /// The 0.3 functions that are served, `interface#name`.
 pub const FUNCS: &[&str] = &[
@@ -123,7 +136,7 @@ impl Builtin {
         let end = ty.as_ref().and_then(|t| t.end());
         let sig = match op {
             0x09 => match ty.as_ref().map_or(0, |t| t.flat.len()) {
-                n if n > canon::MAX_FLAT_PARAMS => return Err("a task's result too large".into()),
+                n if n > canon::MAX_FLAT_PARAMS => (1, 0), // (in memory)
                 n => (n, 0),
             },
             0x0E..=0x1B if end.is_none_or(|e| e.stream != (op < 0x15)) => {
@@ -220,9 +233,21 @@ struct End {
 
 enum What {
     End(End),
-    /// a host function that had not returned: until when; its state; whether the
-    /// program knows of its end
-    Call { due: Instant, state: u32, told: bool },
+    Call(Call),
+}
+
+/// A call that had not returned at once: a host function's, or another program's.
+struct Call {
+    state: u32,
+    /// a host function: until when
+    due: Option<Instant>,
+    /// another program's: the task it is, while it has not returned
+    task: Option<usize>,
+    /// the caller has asked for its end; it knows of its end
+    cancelled: bool,
+    told: bool,
+    /// the core results of an import not lowered async
+    flat: Vec<u64>,
 }
 
 /// Something a program waits for.
@@ -267,17 +292,22 @@ impl<T> Slab<T> {
     }
 }
 
+/// A waitable set: what is in it, and how many tasks wait for it.
+#[derive(Default)]
+struct Set {
+    elems: Vec<usize>,
+    waiting: u32,
+}
+
 /// The async state of a composition's programs.
 #[derive(Default)]
 pub struct P3 {
     waits: Slab<Wait>,
-    sets: Slab<Vec<usize>>,
+    sets: Slab<Set>,
     /// a stream of the host's given to the host: from, to
     pipes: Vec<(HostEnd, HostEnd)>,
-    /// what each program's task returned
-    returned: Vec<(usize, Option<Val>)>,
-    /// backpressure, by program
-    pressure: Vec<(usize, u32)>,
+    /// calls whose end the caller (program) learnt of: what it lent for them is its own
+    over: Vec<(usize, usize)>,
 }
 
 impl P3 {
@@ -315,9 +345,12 @@ impl P3 {
         let w = self.waits.get(i)?;
         let n = w.event.take().ok_or(Fault)?;
         let (code, value) = match &mut w.what {
-            What::Call { state, told, .. } => {
-                *told = true;
-                (E_SUBTASK, *state)
+            What::Call(c) => {
+                if c.state >= RETURNED {
+                    c.told = true;
+                    self.over.push((w.prog, i));
+                }
+                (E_SUBTASK, c.state)
             }
             What::End(e) => {
                 e.buf = None;
@@ -344,7 +377,7 @@ impl P3 {
 
     /// The next event of set `s`.
     fn take_of(&mut self, s: usize) -> Result<Option<[u32; 3]>, Fault> {
-        let elems = std::mem::take(self.sets.get(s)?);
+        let elems = std::mem::take(&mut self.sets.get(s)?.elems);
         let k = elems.iter().position(|&i| self.has_event(i));
         let mut elems = elems;
         let got = k.map(|k| {
@@ -352,16 +385,16 @@ impl P3 {
             elems.push(i);
             i
         });
-        *self.sets.get(s)? = elems;
+        self.sets.get(s)?.elems = elems;
         got.map(|i| self.take(i)).transpose()
     }
 
     fn join(&mut self, i: usize, s: Option<usize>) -> Result<(), Fault> {
         if let Some(old) = std::mem::replace(&mut self.waits.get(i)?.set, s) {
-            self.sets.get(old)?.retain(|&x| x != i);
+            self.sets.get(old)?.elems.retain(|&x| x != i);
         }
         if let Some(s) = s {
-            self.sets.get(s)?.push(i);
+            self.sets.get(s)?.elems.push(i);
         }
         Ok(())
     }
@@ -410,12 +443,29 @@ impl P3 {
     fn returns(&mut self, p: usize) {
         let mut now = None;
         for w in self.waits.0.iter_mut().flatten() {
-            if let What::Call { due, state, .. } = &mut w.what
+            if let What::Call(Call { due: Some(due), state, .. }) = &mut w.what
                 && w.prog == p && *state == STARTED && *due <= *now.get_or_insert_with(Instant::now) {
                 *state = RETURNED;
                 w.event = Some(0);
             }
         }
+    }
+
+    fn call(&mut self, i: usize) -> Result<&mut Call, Fault> {
+        match &mut self.waits.get(i)?.what {
+            What::Call(c) => Ok(c),
+            _ => Err(Fault),
+        }
+    }
+
+    /// Call `i` is in this state now: an event, if the caller has a handle for it.
+    fn now(&mut self, i: usize, state: u32) -> Result<(), Fault> {
+        self.call(i)?.state = state;
+        let w = self.waits.get(i)?;
+        if w.handle != 0 {
+            w.event = Some(0);
+        }
+        Ok(())
     }
 }
 
@@ -439,6 +489,23 @@ impl State {
         let i = self.wait_of(p, h)?;
         let e = self.p3.end(i)?;
         if e.readable == readable && e.ty == *t { Ok(i) } else { Err(Fault) }
+    }
+
+    /// `P3::take` and `P3::take_of`; what was lent for a call that is over is free again.
+    fn take_event(&mut self, i: usize) -> Result<[u32; 3], Fault> {
+        let e = self.p3.take(i);
+        self.freed();
+        e
+    }
+    fn take_of(&mut self, s: usize) -> Result<Option<[u32; 3]>, Fault> {
+        let e = self.p3.take_of(s);
+        self.freed();
+        e
+    }
+    fn freed(&mut self) {
+        while let Some((p, i)) = self.p3.over.pop() {
+            self.lending_over(p, i);
+        }
     }
 
     /// A handle of program `p` for `i`.
@@ -480,7 +547,104 @@ enum Next {
     Give(Val, u32),
 }
 
-impl Client<'_> {
+/// What a task waits for.
+#[derive(Clone, Copy)]
+enum On {
+    /// to be let into its program
+    Enter,
+    /// its callback to be called: with an event of the set, or (it yielded) none
+    Back(Option<usize>),
+    // left in a host call:
+    /// the copy of an end
+    Copy(usize),
+    /// an event of the set, and where it goes
+    Set(usize, u32),
+    At(Instant),
+    /// a call to return; or, cancelled, to end
+    Call(usize),
+    End(usize),
+    /// others to have had their turn
+    Yield,
+}
+
+/// A call of an export.
+struct Task<'a> {
+    /// the program it runs in, its function and callback there
+    prog: usize,
+    run: u32,
+    callback: Option<u32>,
+    /// None: wasi:cli/run's run
+    callee: Option<&'a Callee>,
+    /// the caller, the call's number there (`P3::waits`), its arguments, and where in its
+    /// memory the result goes
+    caller: usize,
+    call: usize,
+    args: Vec<u64>,
+    ret: Option<u32>,
+    /// its storage (context.get) between callbacks
+    storage: Vec<u64>,
+    returned: bool,
+    /// asked to end, and told so
+    cancel: bool,
+    told: bool,
+    /// what it waits for, and whether a cancel ends that
+    wait: Option<(On, bool)>,
+}
+
+impl Task<'_> {
+    fn async_(&self) -> bool {
+        self.callee.is_none_or(|c| c.ty.async_)
+    }
+}
+
+#[derive(Default)]
+struct Inst {
+    /// the task that runs
+    running: Option<usize>,
+    /// the task that is in a call and may be left there: one at a time
+    exclusive: Option<usize>,
+    /// tasks that wait to be let in; backpressure
+    entering: u32,
+    pressure: u32,
+}
+
+/// The tasks of a composition, and the scheduler's state.
+pub struct Tasks<'a> {
+    list: Slab<Task<'a>>,
+    inst: Vec<Inst>,
+    /// those that wait, longest first
+    waiting: Vec<usize>,
+    /// the programs in host calls that are being served, the running one's last
+    pub stack: Vec<usize>,
+    owed: Vec<(usize, Owe<'a>)>,
+    /// run's status, once it has one; whether it is over
+    status: Option<u32>,
+    over: bool,
+}
+
+/// What is owed to a program that is stopped in a host call which waits for the one that
+/// runs: nothing can be allocated in its memory before that call goes on, and it sees
+/// nothing of it before then.
+enum Owe<'a> {
+    /// the result of its call (its number, its function, where the result goes)
+    Result(usize, &'a Callee, Option<u32>, Val),
+    /// elements for a buffer
+    Elems(Buf, Option<Arc<Ty>>, Val),
+}
+
+impl Tasks<'_> {
+    pub fn new(n: usize) -> Self {
+        Tasks { list: Slab::default(), inst: (0..n).map(|_| Inst::default()).collect(), waiting: Vec::new(),
+                stack: Vec::new(), owed: Vec::new(), status: None, over: false }
+    }
+
+    /// Whether program `p` is stopped in a host call below the one that is served.
+    fn below(&self, p: usize) -> bool {
+        self.stack.contains(&p) && self.stack.last() != Some(&p)
+    }
+}
+
+impl<'a> Client<'a> {
     fn st<T>(&self, f: impl FnOnce(&mut State) -> Result<T, Fault>) -> Result<T, Bad> {
         Ok(f(&mut self.wasi.lock().unwrap().p2)?)
     }
@@ -488,6 +652,10 @@ impl Client<'_> {
     /// `v`, `n` values of type `e`, into buffer `b`.
     fn put(&mut self, b: Buf, e: &Option<Arc<Ty>>, v: Val) -> Result<(), Bad> {
         let Some(t) = e else { return Ok(()) };
+        if self.tasks.below(b.prog) {
+            self.tasks.owed.push((b.prog, Owe::Elems(b, e.clone(), v)));
+            return Ok(());
+        }
         let to = canon::Into { tab: b.prog, owner: self.comp.progs[b.prog].owner };
         let mut l = self.st(|s| canon::lower_elems(t, v, b.at(e), s, to))?;
         self.give(b.prog, &mut l)?;
@@ -516,41 +684,405 @@ impl Client<'_> {
         Ok(())
     }
 
-    /// Step until `got` gives something; `due`: a time it may, besides the calls'.
-    fn until<T>(&mut self, p: usize, due: Option<Instant>,
-                got: &mut dyn FnMut(&mut P3) -> Result<Option<T>, Fault>) -> Result<T, Bad> {
-        loop {
-            self.step(p)?;
-            let u = {
-                let mut w = self.wasi.lock().unwrap();
-                if let Some(x) = got(&mut w.p2.p3)? {
-                    return Ok(x);
+    /// The end of `i`'s copy: its value, or BLOCKED.
+    fn settled(&mut self, p: usize, i: usize, async_: bool) -> Result<HostResult, Bad> {
+        if async_ && !self.st(|s| Ok(s.p3.has_event(i)))? {
+            return Ok(HostResult::Ok(Results::from_slice(&[BLOCKED as u64])));
+        }
+        self.park(p, On::Copy(i), false)
+    }
+
+    // ------------------------------------------------------------------ waiting
+    /// Whether what a task (`t`) waits for has come: the event, if it is one.
+    fn ready(&mut self, t: Option<usize>, on: On, cancellable: bool) -> Result<Option<[u32; 3]>, Bad> {
+        if let Some(t) = t {
+            let k = self.tasks.list.get(t)?;
+            let a = &self.tasks.inst[k.prog];
+            match on {
+                On::Enter if a.pressure > 0 || a.exclusive.is_some() => return Ok(None),
+                On::Back(_) if a.exclusive.is_some() => return Ok(None),
+                _ if cancellable && k.cancel && !k.told => {
+                    k.told = true;
+                    return Ok(Some([E_CANCELLED, 0, 0]));
                 }
-                w.next(p, due)
-            };
-            // (a wait that nothing can end)
-            wasi2::wait(u.ok_or(Bad::Trap)?);
-            if !(self.alive)() {
-                return Err(Bad::Over);
+                _ => {}
             }
-            mbox::pass();
+        }
+        let some = |b: bool| b.then_some([0; 3]);
+        self.st(|s| Ok(match on {
+            On::Enter | On::Back(None) | On::Yield => some(true),
+            On::Back(Some(k)) | On::Set(k, _) => s.take_of(k)?,
+            On::Copy(i) => some(s.p3.has_event(i)),
+            On::At(d) => some(d <= Instant::now()),
+            On::Call(i) | On::End(i) => some(s.p3.call(i)?.state >= RETURNED),
+        }))
+    }
+
+    /// The results of a host call of program `p` that waited `on` this, which came.
+    fn came(&mut self, p: usize, on: On, e: [u32; 3]) -> Result<Vec<u64>, Bad> {
+        Ok(match on {
+            On::Copy(i) | On::End(i) => vec![self.st(|s| s.take_event(i))?[2] as u64],
+            On::Set(_, ptr) => {
+                self.event(p, ptr, e)?;
+                vec![e[0] as u64]
+            }
+            On::Call(i) => self.st(|s| {
+                s.lending_over(p, i);
+                match s.p3.waits.take(i).ok_or(Fault)?.what {
+                    What::Call(c) => Ok(c.flat),
+                    _ => Err(Fault),
+                }
+            })?,
+            On::Yield => vec![(e[0] == E_CANCELLED) as u64],
+            On::At(_) => Vec::new(),
+            On::Enter | On::Back(_) => return Err(Bad::Trap),
+        })
+    }
+
+    /// An event's handle and value, to where program `p` wants them.
+    fn event(&mut self, p: usize, ptr: u32, e: [u32; 3]) -> Result<(), Bad> {
+        if ptr % 4 != 0 {
+            return Err(Bad::Trap);
+        }
+        let v = (e[1] as u64 | (e[2] as u64) << 32).to_le_bytes();
+        Ok(self.mem(p, &mut |m, _| crate::guest::check(m.size(), ptr, 8).and_then(|_| m.write(ptr, &v)))?)
+    }
+
+    /// A host call of program `p` that waits: its results if that has come, else the
+    /// program is left in it.
+    fn park(&mut self, p: usize, on: On, cancellable: bool) -> Result<HostResult, Bad> {
+        let t = self.tasks.inst[p].running;
+        if !matches!(on, On::Yield) {
+            self.step(p)?;
+            if let Some(e) = self.ready(t, on, cancellable)? {
+                return Ok(HostResult::Ok(Results::from_slice(&self.came(p, on, e)?)));
+            }
+        }
+        let t = t.ok_or(Bad::Trap)?;
+        if !self.tasks.list.get(t)?.async_() {
+            return Err(Bad::Trap); // (a function that is not async may not wait)
+        }
+        self.sleep(t, on, cancellable)?;
+        Ok(HostResult::Leave)
+    }
+
+    fn sleep(&mut self, t: usize, on: On, cancellable: bool) -> Result<(), Bad> {
+        if let On::Back(Some(k)) | On::Set(k, _) = on {
+            self.st(|s| Ok(s.p3.sets.get(k)?.waiting += 1))?;
+        }
+        self.tasks.list.get(t)?.wait = Some((on, cancellable));
+        self.tasks.waiting.push(t);
+        Ok(())
+    }
+
+    /// Go on with task `t`, if what it waits for has come.
+    fn go(&mut self, t: usize) -> Result<bool, Bad> {
+        let k = self.tasks.list.get(t)?;
+        let (p, callback, (on, cancellable)) = (k.prog, k.callback, k.wait.ok_or(Bad::Trap)?);
+        let Some(e) = self.ready(Some(t), on, cancellable)? else { return Ok(false) };
+        self.tasks.waiting.retain(|&x| x != t);
+        self.tasks.list.get(t)?.wait = None;
+        if let On::Back(Some(k)) | On::Set(k, _) = on {
+            self.st(|s| Ok(s.p3.sets.get(k)?.waiting -= 1))?;
+        }
+        mbox::pass();
+        let r = match on {
+            On::Enter => {
+                self.tasks.inst[p].entering -= 1;
+                self.begin(t)?;
+                return Ok(true);
+            }
+            On::Back(_) => {
+                self.tasks.inst[p].exclusive = Some(t);
+                let mut a: Vec<u64> = e.iter().map(|&x| x as u64).collect();
+                a.append(&mut self.tasks.list.get(t)?.storage);
+                self.run_in(Some(t), p, callback.ok_or(Bad::Trap)?, &a)?
+            }
+            _ => {
+                let res = self.came(p, on, e)?;
+                self.run_in(Some(t), p, mbox::LEFT, &res)?
+            }
+        };
+        self.after(t, r)?;
+        Ok(true)
+    }
+
+    /// With no program running: one task goes on, or time passes.
+    fn turn(&mut self) -> Result<(), Bad> {
+        mbox::pass();
+        for p in 0..self.comp.progs.len() {
+            self.step(p)?;
+        }
+        let mut due: Option<Instant> = None;
+        for t in self.tasks.waiting.clone() {
+            if self.go(t)? {
+                return Ok(());
+            }
+            if let Some((On::At(d), _)) = self.tasks.list.get(t)?.wait {
+                due = Some(due.map_or(d, |x| x.min(d)));
+            }
+        }
+        // (a wait that nothing can end traps)
+        let u = self.wasi.lock().unwrap().next(due).ok_or(Bad::Trap)?;
+        wasi2::wait(u);
+        if (self.alive)() { Ok(()) } else { Err(Bad::Over) }
+    }
+
+    // ------------------------------------------------------------------ tasks
+    /// Run function `f` of program `p`, for task `t`; None: the program was left in a
+    /// host call.
+    pub(crate) fn run_in(&mut self, t: Option<usize>, p: usize, f: u32, a: &[u64]) -> Result<Option<Vec<u64>>, Bad> {
+        let was = std::mem::replace(&mut self.tasks.inst[p].running, t);
+        let r = self.run(p, f, a)?;
+        self.tasks.inst[p].running = was;
+        // the program that waited for this one can be given what it is owed
+        if let Some(&p) = self.tasks.stack.last() {
+            while let Some(k) = self.tasks.owed.iter().position(|o| o.0 == p) {
+                match self.tasks.owed.remove(k).1 {
+                    Owe::Result(i, c, ret, v) => self.give_result(p, i, c, ret, v)?,
+                    Owe::Elems(b, e, v) => self.put(b, &e, v)?,
+                }
+            }
+        }
+        Ok(r)
+    }
+
+    /// Program `p` calls another's function `c`.
+    pub(crate) fn cross(&mut self, p: usize, c: &'a Callee, args: &[u64]) -> Result<HostResult, Bad> {
+        mbox::pass();
+        let np = if c.async_ { c.ty.core_async().0 } else { c.ty.core(true).0 };
+        if args.len() != np {
+            return Err(Bad::Trap);
+        }
+        let ret = c.ty.in_memory(c.async_).1.then(|| args[np - 1] as u32);
+        let what = What::Call(Call { state: STARTING, due: None, task: None, cancelled: false, told: false, flat: Vec::new() });
+        let i = self.st(|s| Ok(s.p3.waits.add(Wait { prog: p, handle: 0, set: None, event: None, what })))?;
+        let t = self.tasks.list.add(Task { prog: c.prog, run: c.func, callback: c.callback, callee: Some(c), caller: p,
+                                           call: i, args: args.to_vec(), ret, storage: Vec::new(), returned: false,
+                                           cancel: false, told: false, wait: None });
+        self.st(|s| Ok(s.p3.call(i)?.task = Some(t)))?;
+        self.enter(t)?;
+        if !c.async_ {
+            return self.park(p, On::Call(i), false);
+        }
+        let v = self.st(|s| {
+            let state = s.p3.call(i)?.state;
+            if state >= RETURNED {
+                s.lending_over(p, i);
+                s.p3.waits.take(i);
+                return Ok(state);
+            }
+            Ok(state | s.handle(p, i)? << 4)
+        })?;
+        Ok(HostResult::Ok(Results::from_slice(&[v as u64])))
+    }
+
+    /// Start task `t`, now or when its program lets it in.
+    fn enter(&mut self, t: usize) -> Result<(), Bad> {
+        let k = self.tasks.list.get(t)?;
+        let (async_, a) = (k.async_(), &mut self.tasks.inst[k.prog]);
+        if async_ && (a.pressure > 0 || a.exclusive.is_some() || a.entering > 0) {
+            a.entering += 1;
+            return self.sleep(t, On::Enter, false);
+        }
+        self.begin(t)
+    }
+
+    fn begin(&mut self, t: usize) -> Result<(), Bad> {
+        let k = self.tasks.list.get(t)?;
+        let (q, run, p, i, args) = (k.prog, k.run, k.caller, k.call, std::mem::take(&mut k.args));
+        if k.async_() {
+            self.tasks.inst[q].exclusive = Some(t);
+        }
+        let mut a = Vec::new();
+        if let Some(c) = k.callee {
+            let ty = &c.ty;
+            let spills = ty.in_memory(c.async_).0;
+            let v = self.mem(p, &mut |m, w| {
+                w.p2.by = i;
+                let mut l = Lift { m, st: &mut w.p2, tab: p };
+                if spills { l.at(&ty.params, args[0] as u32) } else { l.flat(&ty.params, &args[..ty.params.flat.len()]) }
+            })?;
+            let to = canon::Into { tab: q, owner: self.comp.progs[q].owner };
+            let (f, mut l) = self.st(|s| {
+                s.by = i;
+                canon::lower_params(ty, v, s, to)
+            })?;
+            self.give(q, &mut l)?;
+            a = f.done(&l);
+            if !l.is_empty() {
+                let mut l = Some(l);
+                self.mem(q, &mut |m, _| l.take().unwrap().finish(m))?;
+            }
+            self.st(|s| s.p3.now(i, STARTED))?;
+        }
+        let r = self.run_in(Some(t), q, run, &a)?;
+        self.after(t, r)
+    }
+
+    /// Task `t`'s function returned this, or was left in a host call.
+    fn after(&mut self, t: usize, r: Option<Vec<u64>>) -> Result<(), Bad> {
+        let Some(got) = r else { return Ok(()) };
+        let k = self.tasks.list.get(t)?;
+        let (q, callee, returned) = (k.prog, k.callee, k.returned);
+        if k.callback.is_some() {
+            let code = *got.first().ok_or(Bad::Trap)? as u32;
+            k.storage = got[1..].to_vec();
+            return match code & 0xF {
+                0 if returned => self.end(t),
+                x @ (1 | 2) => {
+                    self.tasks.inst[q].exclusive = None;
+                    let set = if x == 2 { Some(self.st(|s| s.set_of(q, code >> 4))?) } else { None };
+                    self.sleep(t, On::Back(set), true)
+                }
+                _ => Err(Bad::Trap),
+            };
+        }
+        let v = match callee {
+            None => Some(Val::Case(got.first().map_or(2, |&v| v as u32), None)),
+            Some(c) => match &c.ty.result {
+                None => None,
+                Some(ty) => {
+                    let (spills, x) = (c.ty.spills_result(), *got.first().ok_or(Bad::Trap)?);
+                    Some(self.mem(q, &mut |m, w| {
+                        let mut l = Lift { m, st: &mut w.p2, tab: q };
+                        if spills { l.at(ty, x as u32) } else { l.flat(ty, &got) }
+                    })?)
+                }
+            },
+        };
+        self.result(t, v, false)?;
+        if let Some(f) = callee.and_then(|c| c.post) {
+            self.run_in(Some(t), q, f, &got)?;
+        }
+        self.end(t)
+    }
+
+    /// Task `t` returned `v`, or ended because it was cancelled.
+    fn result(&mut self, t: usize, v: Option<Val>, cancelled: bool) -> Result<(), Bad> {
+        let k = self.tasks.list.get(t)?;
+        if std::mem::replace(&mut k.returned, true) {
+            return Err(Bad::Trap);
+        }
+        let (q, p, i, ret) = (k.prog, k.caller, k.call, k.ret);
+        let Some(c) = k.callee else {
+            self.tasks.status = match v {
+                Some(Val::Case(c @ (0 | 1), _)) => Some(c),
+                _ => return Err(Bad::Trap),
+            };
+            return Ok(());
+        };
+        self.st(|s| {
+            if s.has_lent(q, i) {
+                return Err(Fault);
+            }
+            s.p3.call(i)?.task = None;
+            s.p3.now(i, if cancelled { CANCELLED_BEFORE_RETURNED } else { RETURNED })
+        })?;
+        match v {
+            Some(v) if self.tasks.below(p) => {
+                self.tasks.owed.push((p, Owe::Result(i, c, ret, v)));
+                Ok(())
+            }
+            Some(v) => self.give_result(p, i, c, ret, v),
+            None => Ok(()),
         }
     }
 
-    /// The end of `i`'s copy: its value, or BLOCKED.
-    fn settled(&mut self, p: usize, i: usize, async_: bool) -> Result<u32, Bad> {
-        if !self.st(|s| Ok(s.p3.has_event(i)))? {
-            if async_ {
-                return Ok(BLOCKED);
-            }
-            self.until(p, None, &mut |a| Ok(a.has_event(i).then_some(())))?;
+    /// The result `v` of program `p`'s call `i` of `c`: into its memory at `ret`, or kept
+    /// for the call to return.
+    fn give_result(&mut self, p: usize, i: usize, c: &Callee, ret: Option<u32>, v: Val) -> Result<(), Bad> {
+        let ty = c.ty.result.as_ref().ok_or(Bad::Trap)?;
+        if let Some(r) = ret {
+            ty.fits(r, self.size_of(p))?;
         }
-        Ok(self.st(|s| s.p3.take(i))?[2])
+        let to = canon::Into { tab: p, owner: self.comp.progs[p].owner };
+        let (f, mut l) = self.st(|s| canon::lower_result(ty, v, ret, s, to))?;
+        self.give(p, &mut l)?;
+        let flat = f.done(&l);
+        if !l.is_empty() {
+            let mut l = Some(l);
+            self.mem(p, &mut |m, _| l.take().unwrap().finish(m))?;
+        }
+        if ret.is_none() {
+            self.st(|s| Ok(s.p3.call(i)?.flat = flat))?;
+        }
+        Ok(())
+    }
+
+    fn end(&mut self, t: usize) -> Result<(), Bad> {
+        let k = self.tasks.list.take(t).ok_or(Fault)?;
+        let a = &mut self.tasks.inst[k.prog];
+        if a.exclusive == Some(t) {
+            a.exclusive = None;
+        }
+        self.tasks.over |= k.callee.is_none();
+        Ok(())
+    }
+
+    /// Program `p` cancels its call with handle `h`.
+    fn cancel(&mut self, p: usize, h: u32, async_: bool) -> Result<HostResult, Bad> {
+        let i = self.st(|s| {
+            let i = s.wait_of(p, h)?;
+            let set = s.p3.waits.get(i)?.set;
+            let c = s.p3.call(i)?;
+            if c.told || c.cancelled || set.is_some() { Err(Fault) } else { Ok(i) }
+        })?;
+        self.step(p)?;
+        let task = self.st(|s| {
+            let c = s.p3.call(i)?;
+            if c.state >= RETURNED {
+                return Ok(None);
+            }
+            c.cancelled = true;
+            let t = c.task;
+            if t.is_none() {
+                s.p3.now(i, CANCELLED_BEFORE_RETURNED)?; // (the host's calls stop at once)
+            }
+            Ok(t)
+        })?;
+        if let Some(t) = task {
+            let k = self.tasks.list.get(t)?;
+            let q = k.prog;
+            match k.wait {
+                Some((On::Enter, _)) => {
+                    self.tasks.waiting.retain(|&x| x != t);
+                    self.tasks.inst[q].entering -= 1;
+                    self.tasks.list.take(t);
+                    self.st(|s| {
+                        s.p3.call(i)?.task = None;
+                        s.p3.now(i, CANCELLED_BEFORE_STARTED)
+                    })?;
+                }
+                w => {
+                    k.cancel = true;
+                    if w.is_some_and(|w| w.1) {
+                        self.go(t)?;
+                    }
+                }
+            }
+        }
+        if async_ && self.st(|s| Ok(s.p3.call(i)?.state))? < RETURNED {
+            return Ok(HostResult::Ok(Results::from_slice(&[BLOCKED as u64])));
+        }
+        self.park(p, On::End(i), false)
+    }
+
+    /// Run the composition: program `p`'s `run`, a task: its status.
+    pub(crate) fn main(&mut self, p: usize, run: u32, callback: Option<u32>) -> Result<HostResult, Bad> {
+        let t = self.tasks.list.add(Task { prog: p, run, callback, callee: None, caller: p, call: 0, args: Vec::new(),
+                                           ret: None, storage: Vec::new(), returned: false, cancel: false,
+                                           told: false, wait: None });
+        self.enter(t)?;
+        while !self.tasks.over {
+            self.turn()?;
+        }
+        Ok(HostResult::Exit(self.tasks.status.ok_or(Bad::Trap)?))
     }
 
     /// Read or write `n` elements at `ptr` through the end with handle `h`.
     fn copy(&mut self, p: usize, t: &EndTy, readable: bool, async_: bool, h: u32, ptr: u32, n: u32)
-            -> Result<u32, Bad> {
+            -> Result<HostResult, Bad> {
         let i = self.st(|s| s.end_of(p, h, t, readable))?;
         let size = self.size_of(p);
         let b = Buf { prog: p, ptr, n, done: 0 };
@@ -648,8 +1180,8 @@ impl Client<'_> {
                     Ok(s.handle(p, r)? as u64 | (s.handle(p, w)? as u64) << 32)
                 })?)
             }
-            0x0F | 0x10 => one(self.copy(p, end()?, f.op == 0x0F, f.async_, x(0), x(1), x(2))? as u64),
-            0x16 | 0x17 => one(self.copy(p, end()?, f.op == 0x16, f.async_, x(0), x(1), 1)? as u64),
+            0x0F | 0x10 => self.copy(p, end()?, f.op == 0x0F, f.async_, x(0), x(1), x(2)),
+            0x16 | 0x17 => self.copy(p, end()?, f.op == 0x16, f.async_, x(0), x(1), 1),
             // cancel-read, cancel-write
             0x11 | 0x12 | 0x18 | 0x19 => {
                 let t = end()?;
@@ -665,7 +1197,7 @@ impl Client<'_> {
                     }
                     Ok(i)
                 })?;
-                one(self.settled(p, i, f.async_)? as u64)
+                self.settled(p, i, f.async_)
             }
             // drop-readable, drop-writable
             0x13 | 0x14 | 0x1A | 0x1B => {
@@ -683,28 +1215,24 @@ impl Client<'_> {
             }
             // waitable-set.new, wait, poll, drop; waitable.join
             0x1F => one(self.st(|s| {
-                let k = s.p3.sets.add(Vec::new());
+                let k = s.p3.sets.add(Set::default());
                 s.new_in(p, Res::Set(k))
             })? as u64),
             0x20 | 0x21 => {
                 let s = self.st(|s| s.set_of(p, x(0)))?;
-                let e = if f.op == 0x20 {
-                    self.until(p, None, &mut |a| a.take_of(s))?
-                } else {
-                    self.step(p)?;
-                    self.st(|st| st.p3.take_of(s))?.unwrap_or_default()
-                };
-                if x(1) % 4 != 0 {
-                    return Err(Bad::Trap);
+                if f.op == 0x20 {
+                    return self.park(p, On::Set(s, x(1)), f.async_);
                 }
-                let v = (e[1] as u64 | (e[2] as u64) << 32).to_le_bytes();
-                self.mem(p, &mut |m, _| crate::guest::check(m.size(), x(1), 8).and_then(|_| m.write(x(1), &v)))?;
+                self.step(p)?;
+                let e = self.ready(self.tasks.inst[p].running, On::Set(s, x(1)), f.async_)?.unwrap_or_default();
+                self.event(p, x(1), e)?;
                 one(e[0] as u64)
             }
             0x22 => {
                 self.st(|s| {
                     let k = s.set_of(p, x(0))?;
-                    if !s.p3.sets.get(k)?.is_empty() {
+                    let set = s.p3.sets.get(k)?;
+                    if !set.elems.is_empty() || set.waiting != 0 {
                         return Err(Fault);
                     }
                     s.take(p, x(0));
@@ -722,31 +1250,11 @@ impl Client<'_> {
                 none
             }
             // subtask.cancel, subtask.drop
-            0x06 => {
-                self.st(|s| {
-                    let i = s.wait_of(p, x(0))?;
-                    let w = s.p3.waits.get(i)?;
-                    match w.what {
-                        What::Call { told: false, .. } if w.set.is_none() => Ok(()),
-                        _ => Err(Fault),
-                    }
-                })?;
-                self.step(p)?;
-                one(self.st(|s| {
-                    let i = s.wait_of(p, x(0))?;
-                    let w = s.p3.waits.get(i)?;
-                    // (the host's calls stop at once)
-                    if let (What::Call { state, .. }, None) = (&mut w.what, w.event) {
-                        *state = CANCELLED_BEFORE_RETURNED;
-                        w.event = Some(0);
-                    }
-                    s.p3.take(i)
-                })?[2] as u64)
-            }
+            0x06 => self.cancel(p, x(0), f.async_),
             0x0D => {
                 self.st(|s| {
                     let i = s.wait_of(p, x(0))?;
-                    if !matches!(s.p3.waits.get(i)?.what, What::Call { told: true, .. }) {
+                    if !matches!(s.p3.waits.get(i)?.what, What::Call(Call { told: true, .. })) {
                         return Err(Fault);
                     }
                     s.p3.join(i, None)?;
@@ -756,45 +1264,46 @@ impl Client<'_> {
                 })?;
                 none
             }
-            0x09 => {
+            // task.return, task.cancel: of a task lifted async
+            0x09 | 0x05 => {
+                let t = self.tasks.inst[p].running.ok_or(Bad::Trap)?;
+                let k = self.tasks.list.get(t)?;
+                let same = k.callee.is_none_or(|c| c.ty.result == f.ty);
+                if k.callback.is_none() || f.op == 0x05 && !k.told || f.op == 0x09 && !same {
+                    return Err(Bad::Trap);
+                }
                 let v = match &f.ty {
-                    Some(t) if a.len() == t.flat.len() => {
-                        Some(self.mem(p, &mut |m, w| Lift { m, st: &mut w.p2, tab: p }.flat(t, a))?)
-                    }
-                    Some(_) => return Err(Bad::Trap),
+                    Some(t) => Some(self.mem(p, &mut |m, w| {
+                        let mut l = Lift { m, st: &mut w.p2, tab: p };
+                        if t.flat.len() > canon::MAX_FLAT_PARAMS { l.at(t, a[0] as u32) } else { l.flat(t, a) }
+                    })?),
                     None => None,
                 };
-                self.st(|s| {
-                    if s.p3.returned.iter().any(|r| r.0 == p) {
-                        return Err(Fault);
-                    }
-                    s.p3.returned.push((p, v));
-                    Ok(())
-                })?;
+                self.result(t, v, f.op == 0x05)?;
                 none
             }
             // thread.yield, thread.index: the program has one thread
             0x0C => {
-                self.step(p)?;
-                one(0)
+                let a = &self.tasks;
+                let alone = a.waiting.is_empty() && a.stack.len() == 1;
+                let sync = match a.inst[p].running {
+                    Some(t) => !self.tasks.list.get(t)?.async_(),
+                    None => true,
+                };
+                if alone || sync {
+                    self.step(p)?;
+                    return one(0); // (nobody else could go on)
+                }
+                self.park(p, On::Yield, f.async_)
             }
             0x26 => one(1),
-            // (nobody calls into the program: nothing to hold back)
             0x24 | 0x25 => {
-                self.st(|s| {
-                    let a = &mut s.p3.pressure;
-                    let k = a.iter().position(|x| x.0 == p).unwrap_or_else(|| {
-                        a.push((p, 0));
-                        a.len() - 1
-                    });
-                    let n = if f.op == 0x24 { a[k].1.checked_add(1) } else { a[k].1.checked_sub(1) };
-                    a[k].1 = n.ok_or(Fault)?;
-                    Ok(())
-                })?;
+                let n = &mut self.tasks.inst[p].pressure;
+                let to = if f.op == 0x24 { n.checked_add(1) } else { n.checked_sub(1) };
+                *n = to.ok_or(Bad::Trap)?;
                 none
             }
-            // task.cancel, which nobody asked for; threads that resume another, or wait
-            // for one to resume them
+            // threads that resume another, or wait for one to resume them
             _ => Err(Bad::Trap),
         }
     }
@@ -809,6 +1318,7 @@ impl Client<'_> {
             return Err(Bad::Trap);
         }
         let v = self.mem(p, &mut |m, w| {
+            w.p2.by = HOST;
             let mut l = Lift { m, st: &mut w.p2, tab: p };
             if spills { l.at(&ty.params, a[0] as u32) } else { l.flat(&ty.params, &a[..ty.params.flat.len()]) }
         })?;
@@ -822,7 +1332,7 @@ impl Client<'_> {
             w.p2.select(p);
             *w.calls.entry(f).or_insert(0) += 1;
             let r = w.call3(f, v, size);
-            w.p2.host_over(p);
+            w.p2.lending_over(p, HOST);
             r?
         };
         let v = match r {
@@ -832,16 +1342,14 @@ impl Client<'_> {
             Ret::At(Some(due)) if due <= Instant::now() => None,
             Ret::At(Some(due)) if async_ => {
                 let h = self.st(|s| {
-                    let i = s.p3.waits.add(Wait { prog: p, handle: 0, set: None, event: None,
-                                                  what: What::Call { due, state: STARTED, told: false } });
+                    let what = What::Call(Call { state: STARTED, due: Some(due), task: None, cancelled: false,
+                                                 told: false, flat: Vec::new() });
+                    let i = s.p3.waits.add(Wait { prog: p, handle: 0, set: None, event: None, what });
                     s.handle(p, i)
                 })?;
                 return Ok(HostResult::Ok(Results::from_slice(&[(STARTED | h << 4) as u64])));
             }
-            Ret::At(due) => {
-                self.until(p, due, &mut |_| Ok((due <= Some(Instant::now())).then_some(())))?;
-                None
-            }
+            Ret::At(due) => return self.park(p, On::At(due.ok_or(Bad::Trap)?), false),
         };
         let mut res = Vec::new();
         match (&ty.result, v) {
@@ -864,40 +1372,6 @@ impl Client<'_> {
         // (a stream the program gave may have been waiting to be read)
         self.step(p)?;
         Ok(HostResult::Ok(Results::from_slice(&res)))
-    }
-
-    /// Run program `p`'s `run`, lifted async with a callback: its status.
-    pub(crate) fn task(&mut self, p: usize, run: u32, callback: u32) -> Result<HostResult, Bad> {
-        let mut r = self.run(p, run, &[])?;
-        loop {
-            let v = *r.first().ok_or(Bad::Trap)? as u32;
-            let e = match v & 0xF {
-                0 => break,
-                1 => {
-                    self.step(p)?;
-                    [0; 3]
-                }
-                2 => {
-                    let s = self.st(|s| s.set_of(p, v >> 4))?;
-                    self.until(p, None, &mut |a| a.take_of(s))?
-                }
-                _ => return Err(Bad::Trap),
-            };
-            mbox::pass();
-            r = self.run(p, callback, &e.map(|x| x as u64))?;
-        }
-        self.st(|s| {
-            let k = s.p3.returned.iter().position(|r| r.0 == p).ok_or(Fault)?;
-            match s.p3.returned.swap_remove(k).1 {
-                // (result, alone or as the tuple of what the task returned)
-                Some(Val::Case(c, _)) => Ok(HostResult::Exit(c)),
-                Some(Val::Seq(v)) => match v[..] {
-                    [Val::Case(c, _)] => Ok(HostResult::Exit(c)),
-                    _ => Err(Fault),
-                },
-                _ => Err(Fault),
-            }
-        })
     }
 }
 
@@ -1002,13 +1476,14 @@ fn path(v: Option<Val>) -> Result<Result<Vec<u8>, u64>, Fault> {
 }
 
 impl Wasi {
-    /// What to wait for on behalf of program `p`; None: nothing will ever come.
-    fn next(&mut self, p: usize, due: Option<Instant>) -> Option<Until> {
+    /// What to wait for, `due` besides what the programs' calls and copies wait for;
+    /// None: nothing will ever come.
+    fn next(&mut self, due: Option<Instant>) -> Option<Until> {
         let mut u = Until { input: None, at: due };
         let stdin = |h: &HostEnd| matches!(h, HostEnd::In(Input::Stdin, _));
-        for w in self.p2.p3.waits.0.iter().flatten().filter(|w| w.prog == p) {
+        for w in self.p2.p3.waits.0.iter().flatten() {
             match &w.what {
-                What::Call { due, state: STARTED, .. } => u.at = Some(u.at.map_or(*due, |a| a.min(*due))),
+                What::Call(Call { due: Some(due), state: STARTED, .. }) => u.at = Some(u.at.map_or(*due, |a| a.min(*due))),
                 What::End(End { buf: Some(_), other: Other::Host(h), .. }) if stdin(h) => u.input = self.stdin_fd,
                 _ => {}
             }

@@ -243,7 +243,19 @@ pub enum Outcome {
     Exit(u32),
     Halted,
     Preempted,
+    /// it is left in a host call that waits (`HostResult::Leave`): `Program::go_on`
+    Left,
 }
+
+/// The host call a program was left in: its operand stack pointer, its results' masks.
+struct LeftIn {
+    sp: u32,
+    nres: usize,
+    masks: [u64; 16],
+}
+
+/// The registers of a context stopped in a host call that a call above it changes.
+const KEEP: [u32; 9] = [r::PC, r::SP, r::FP, r::NLOC, r::CSP, r::HC_KIND, r::HC_IDX, r::HC_NARGS, r::HC_NRES];
 
 /// How a waiting thread's park went (`park_waiter`).
 enum Waited {
@@ -341,6 +353,9 @@ pub enum HostResult {
     /// the results need memory of the program's (WASI 0.2, D-095): blocks its
     /// cabi_realloc is to allocate, align << 32 | size each; then `Host::resume`
     Guest(Results),
+    /// the call waits: leave the program in it; its results come with `Program::go_on`
+    /// (a composition's program, D-101)
+    Leave,
     /// the host could not serve it (a worker died): the call fails in the manager
     Fail(String),
 }
@@ -770,6 +785,12 @@ pub struct Program {
     realloc: Option<u32>,
     /// it runs cabi_realloc from inside a host call (`allocate_in_guest`)
     nested: bool,
+    /// a function runs above a host call the program was left in: not to be left itself
+    above: bool,
+    /// the host call it was left in (D-101)
+    left: Option<LeftIn>,
+    /// the result types of the call it is in
+    returns: Vec<u8>,
 }
 
 /// What a new thread of a program takes from the one that spawns it (R2): the
@@ -936,7 +957,8 @@ impl Program {
                               prof: std::env::var_os("WPU_PROFILE").map(|_| Box::new([(0, 0); PROF_N])),
                               t_go: None, t_stop: None, t_res: None, cyc_go: 0,
                               group: None, slot: 0, shared_mem: thread.is_some(), mem_seen: 0,
-                              spawn_idx: None, dom: lim.dom, realloc: None, nested: false };
+                              spawn_idx: None, dom: lim.dom, realloc: None, nested: false,
+                              above: false, left: None, returns: Vec::new() };
         p.realloc = p.img.component.as_ref().and_then(|c| c.realloc).and_then(|i| p.img.func(i)).map(|f| f.0);
         if ctx >= wpu.nctx {
             return Err(format!("no context {ctx} (the WPU has {})", wpu.nctx));
@@ -1519,9 +1541,54 @@ impl Program {
 
     /// The last call returned: it may be swapped out, or called again.
     pub fn returned(&mut self) {
-        if !self.is_parked() {
+        if !self.is_parked() && self.left.is_none() {
             self.set(r::STATE, S_READY);
         }
+    }
+
+    /// The composition is over: a call the program was left in will not go on.
+    pub fn abandon(&mut self) {
+        self.left = None;
+        self.returned();
+    }
+
+    /// Go on with the call it was left in, whose results are `res` (D-101).
+    pub fn go_on(&mut self, res: &[u64], host: &mut dyn Host) -> Result<Outcome, String> {
+        let l = self.left.take().ok_or("the program was not left in a call")?;
+        if res.len() != l.nres {
+            return Err(format!("{} results for a call that has {}", res.len(), l.nres));
+        }
+        let mut w = [0u64; 16];
+        for (w, (x, m)) in w.iter_mut().zip(res.iter().zip(&l.masks)) {
+            *w = x & m;
+        }
+        self.wr64_block(self.region(P_STACK) + 8 * l.sp, &w[..l.nres]);
+        self.go(CMD_RESUME | self.generation << 16);
+        self.t_go = None;
+        self.until_done(host)
+    }
+
+    /// Call function `idx` while the program is left in a host call: above that call.
+    pub fn call_above(&mut self, idx: u32, args: &[u64], host: &mut dyn Host) -> Result<Outcome, String> {
+        let sp = self.left.as_ref().ok_or("the program was not left in a call")?.sp;
+        let (entry, ft) = self.func(idx)?;
+        if args.len() != ft.params.len() {
+            return Err(format!("function {idx} takes {} arguments", ft.params.len()));
+        }
+        let a: Vec<u64> = args.iter().zip(&ft.params).map(|(v, t)| v & vmask(*t)).collect();
+        let keep = KEEP.map(|o| self.reg(o));
+        let mut v = vec![0; ft.results.len()];
+        let was = std::mem::replace(&mut self.above, true);
+        let end = self.above_call(&keep, sp, entry, &a, &mut v, host);
+        self.above = was;
+        Ok(match end? {
+            Some(o) => o,
+            None => Outcome::Done(v.iter().zip(&ft.results).map(|(v, t)| v & vmask(*t)).collect()),
+        })
+    }
+
+    pub fn is_left(&self) -> bool {
+        self.left.is_some()
     }
 
     pub fn exported(&self, func: u32) -> bool {
@@ -1537,7 +1604,8 @@ impl Program {
         let mut at = Vec::with_capacity(reqs.len());
         for req in reqs {
             self.nested = true; // (it may not call out, as in a host call)
-            let o = self.call_index(f, &[0, 0, req >> 32, req & 0xFFFF_FFFF], None, host);
+            let a = [0, 0, req >> 32, req & 0xFFFF_FFFF];
+            let o = if self.is_left() { self.call_above(f, &a, host) } else { self.call_index(f, &a, None, host) };
             self.nested = false;
             match o? {
                 Outcome::Done(v) => at.push(v.first().copied().unwrap_or(0)),
@@ -1672,11 +1740,16 @@ impl Program {
         self.go(CMD_INVOKE);
         self.generation = self.reg(r::GEN);
         self.t_go = None;
+        self.returns.clone_from(&ft.results);
+        self.until_done(host)
+    }
+
+    fn until_done(&mut self, host: &mut dyn Host) -> Result<Outcome, String> {
         if let Some(o) = self.run(host)? {
             return Ok(o);
         }
-        let v = self.rd64_block(self.region(P_STACK), ft.results.len());
-        Ok(Outcome::Done(v.iter().zip(&ft.results).map(|(v, t)| v & vmask(*t)).collect()))
+        let v = self.rd64_block(self.region(P_STACK), self.returns.len());
+        Ok(Outcome::Done(v.iter().zip(&self.returns).map(|(v, t)| v & vmask(*t)).collect()))
     }
 
     /// Drive the started context until its call returns (None: DONE, its results at the
@@ -1873,41 +1946,52 @@ impl Program {
     /// ended meanwhile. Nothing here allocates (`Vals`).
     fn allocate_in_guest(&mut self, reqs: &[u64], sp: u32, host: &mut dyn Host)
                          -> Result<Result<Results, Outcome>, String> {
-        const KEEP: [u32; 9] = [r::PC, r::SP, r::FP, r::NLOC, r::CSP, r::HC_KIND, r::HC_IDX, r::HC_NARGS, r::HC_NRES];
         let Some(entry) = self.realloc else {
             return Err(format!("context {}: a result needs memory, and the program has no cabi_realloc", self.ctx));
         };
         let keep = KEEP.map(|o| self.reg(o));
-        let base = sp + self.reg(r::HC_NARGS).max(self.reg(r::HC_NRES));
-        if base + 4 > self.sizes[P_STACK] {
-            // (the port does not check the region's end: the core does, from INVOKE on)
-            return Ok(Err(self.end_in_trap(trap::STACK_OVERFLOW)));
-        }
         let mut at = Results::zeros(reqs.len());
         for (at, req) in at.iter_mut().zip(reqs) {
-            self.wr64_block(self.region(P_STACK) + 8 * base, &[0, 0, req >> 32, req & 0xFFFF_FFFF]);
-            self.set(r::SP, base + 4);
-            self.set(r::ENTRY, entry);
-            self.go(CMD_INVOKE);
-            self.generation = self.reg(r::GEN);
-            self.t_go = None;
+            let mut v = [0u64];
             self.nested = true;
-            let end = self.run(host);
+            let end = self.above_call(&keep, sp, entry, &[0, 0, req >> 32, req & 0xFFFF_FFFF], &mut v, host);
             self.nested = false;
             if let Some(o) = end? {
                 return Ok(Err(o));
             }
-            // the results are at the frame's base (in another context, maybe)
-            let mut v = [0u64];
-            self.rd64_into(self.region(P_STACK) + 8 * base, &mut v);
             *at = v[0] & 0xFFFF_FFFF;
-            for (o, v) in KEEP.into_iter().zip(keep) {
-                self.set(o, v);
-            }
+        }
+        Ok(Ok(at))
+    }
+
+    /// Run the function at `entry` in the context, which is stopped in a host call
+    /// (operand stack pointer `sp`; `keep`: its KEEP registers), in a frame above the
+    /// call's own; its results into `out`. The host call is as it was then, or the
+    /// program ended (Some).
+    fn above_call(&mut self, keep: &[u32; 9], sp: u32, entry: u32, args: &[u64], out: &mut [u64],
+                  host: &mut dyn Host) -> Result<Option<Outcome>, String> {
+        let base = sp + keep[7].max(keep[8]);
+        if base + args.len().max(out.len()) as u32 > self.sizes[P_STACK] {
+            // (the port does not check the region's end: the core does, from INVOKE on)
+            return Ok(Some(self.end_in_trap(trap::STACK_OVERFLOW)));
+        }
+        self.wr64_block(self.region(P_STACK) + 8 * base, args);
+        self.set(r::SP, base + args.len() as u32);
+        self.set(r::ENTRY, entry);
+        self.go(CMD_INVOKE);
+        self.generation = self.reg(r::GEN);
+        self.t_go = None;
+        if let Some(o) = self.run(host)? {
+            return Ok(Some(o));
+        }
+        // the results are at the frame's base (in another context, maybe)
+        self.rd64_into(self.region(P_STACK) + 8 * base, out);
+        for (&o, &v) in KEEP.iter().zip(keep) {
+            self.set(o, v);
         }
         self.set(r::STATE, S_HOSTCALL);
         self.t_go = None;
-        Ok(Ok(at))
+        Ok(None)
     }
 
     /// End the stopped context with trap `code`, at its PC.
@@ -2296,6 +2380,17 @@ impl Program {
                 (r, t)
             };
             crate::mark::mark(crate::mark::M::Hc1, self.ctx as u64, idx as u64);
+            if let HostResult::Leave = r {
+                if self.nested || self.above {
+                    return Err(format!("context {}: host call {idx} waits in a call that may not", self.ctx));
+                }
+                if nres != nrt {
+                    return Err(format!("host function {idx} has {nrt} results, expected {nres}"));
+                }
+                self.left = Some(LeftIn { sp, nres, masks });
+                self.host_ns += t0.elapsed().as_nanos() as u64;
+                return Ok(Some(Outcome::Left));
+            }
             // the program's turn ended during the call, or this thread has had the context
             // for SLICE and a sibling waits: out of it now, as RUNNING would be (a program
             // that calls the host over and over is seldom RUNNING when its turn ends)
@@ -2322,7 +2417,7 @@ impl Program {
                 HostResult::Exit(c) => format!("exit {c}"),
                 HostResult::Trap(c) => format!("trap {c}"),
                 HostResult::Fail(e) => format!("fail {e}"),
-                HostResult::Guest(_) => unreachable!("served above"),
+                HostResult::Guest(_) | HostResult::Leave => unreachable!("served above"),
             };
             eprintln!("[trace ctx {}] {name}{args:?} -> {res}", self.ctx);
         }
@@ -2356,7 +2451,7 @@ impl Program {
                 Err(format!("context {}: host call {idx}: {e}", self.ctx))
             }
             HostResult::Trap(code) => Ok(Some(self.end_in_trap(code))),
-            HostResult::Guest(_) => unreachable!("served above"),
+            HostResult::Guest(_) | HostResult::Leave => unreachable!("served above"),
         }
     }
 }

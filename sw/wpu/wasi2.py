@@ -149,7 +149,7 @@ class Wasi2Part(Wasi2):
         self.realloc_name = whole.realloc_name
         self.mem = self.call = None
         self.handles, self.free, self.in_realloc = [None], [], False
-        self.lent: list[int] = []             # borrowed handles of the call it is in
+        self.lent: dict[int, object] = {}     # borrowed handles: the call each is of
 
     def __getattr__(self, name: str):          # (only what this object has not)
         return getattr(self.whole, name)
@@ -163,7 +163,7 @@ class Wasi2Part(Wasi2):
     def drop(self, h: int, kind):
         if h in self.lent:
             self.get(h, kind)
-            self.lent.remove(h)
+            del self.lent[h]
             kind = self.handles[h][0]
         return super().drop(h, kind)
 

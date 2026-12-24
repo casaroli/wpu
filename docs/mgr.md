@@ -126,6 +126,9 @@ memory slice, its uid) on stdin.
   lifted async the daemon posts CALL with the index TASK and no program running; the
   worker answers RUN for `run` and for each callback, and at last the task's status
   (`r3.md` §6).
+- **A call that waits** (D-101): DONE with the status LEAVE leaves the program in its
+  host call. Whoever ran it gets RAN with the count LEFT; RUN of function LEFT goes on
+  with the call, its results as the arguments (`r3.md` §7).
 - **Memory:** the worker maps its tenant's region (64 KiB-aligned in the buffer) from
   `/dev/mem` and closes it. The mapping is device memory, so it copies with aligned
   accesses. The broker tells it per call whether DDR is current (the drain check

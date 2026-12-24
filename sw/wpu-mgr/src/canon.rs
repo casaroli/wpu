@@ -76,6 +76,8 @@ pub struct Func {
     /// the parameters as one tuple
     pub params: Ty,
     pub result: Option<Ty>,
+    /// an async function: it may wait
+    pub async_: bool,
 }
 
 fn up(a: u32, n: u32) -> u32 {
@@ -234,7 +236,7 @@ impl Func {
         let ps = (0..n).map(|_| Ty::parse(c, nres, 0)).collect::<Result<_, _>>()?;
         let params = Ty::rec(ps)?;
         let result = if c.u8()? != 0 { Some(Ty::parse(c, nres, 0)?) } else { None };
-        Ok(Func { params, result })
+        Ok(Func { params, result, async_: false })
     }
     pub fn spills_params(&self) -> bool {
         self.params.flat.len() > MAX_FLAT_PARAMS

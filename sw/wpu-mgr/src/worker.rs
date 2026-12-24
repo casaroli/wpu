@@ -153,14 +153,15 @@ impl SliceMem {
     }
 
     /// What was written, into the mailbox for its next message (in a composition:
-    /// program `prog`'s memory); after an earlier report, the whole memory.
+    /// program `prog`'s memory); after an earlier report, the whole memory of both.
     pub fn report(self, mb: &Shared, prog: u32) {
         let m = mb.m();
         if !self.dirty && self.wr.is_empty() {
             return;
         }
-        m.wprog = prog;
-        if self.dirty || m.dirty != 0 || m.nw != 0 {
+        let told = m.dirty == 0 && m.nw == 0;
+        m.wprogs = 1 << prog | if told { 0 } else { m.wprogs };
+        if self.dirty || !told {
             (m.dirty, m.nw) = (1, 0);
         } else {
             m.nw = self.wr.len() as u32;
@@ -407,6 +408,7 @@ pub fn serve(mb: &Shared, slice: Option<Slice>, w: &std::sync::Mutex<Wasi>, aliv
                 std::thread::sleep(d);
             }
             let m = mb.m();
+            m.wprogs = 1; // (its own memory: a program alone is program 0)
             m.dirty = dirty as u32;
             m.nw = wr.len() as u32;
             m.wr[..wr.len()].copy_from_slice(&wr);

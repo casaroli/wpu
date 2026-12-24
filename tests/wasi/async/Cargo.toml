@@ -1,0 +1,8 @@
+[workspace]
+members = ["shelf", "order"]
+resolver = "3"
+
+[profile.release]
+opt-level = 2
+debug = false
+panic = "abort"

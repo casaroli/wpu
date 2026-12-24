@@ -12,6 +12,10 @@
 //!                   RUN (or ALLOC in that program) ─▶ broker runs its function; the
 //!                   function's own host calls come as CALLs, served as any other
 //!                   ─▶ RAN ─▶ worker goes on
+//!                   or, for a call that waits (WASI 0.3, D-101): DONE with R_LEAVE: the
+//!                   program is left in its host call, and whoever ran it hears that by
+//!                   RAN; a RUN of function LEFT goes on with it, the call's results as
+//!                   its arguments
 //!   broker: QUIT ─▶ the worker exits
 //!
 //! A program with threads (R2) has a slot like this per thread, one after another
@@ -38,6 +42,8 @@ pub const QUIT: u32 = 5;
 /// `idx` of a CALL no program made: run the composition's task (wasi3.rs), answer
 /// with its status
 pub const TASK: u32 = u32::MAX;
+/// `idx` of a RUN: go on with the call the program was left in, whose results are `args`
+pub const LEFT: u32 = u32::MAX;
 /// `results[..nres]`: the blocks to allocate, align << 32 | size each
 pub const ALLOC: u32 = 6;
 /// `results`: their addresses; `mem_size` and `direct` as for CALL (the memory may
@@ -46,7 +52,8 @@ pub const ALLOCATED: u32 = 7;
 /// run function `idx` of program `prog` with `args[..nargs]` (a composition, D-098)
 pub const RUN: u32 = 8;
 /// it returned `results[..nres]` (or the addresses of an ALLOC in another program than
-/// the caller); `mem_size` and `direct`: that program's
+/// the caller), or nres LEFT: it was left in a host call; `mem_size` and `direct`: that
+/// program's
 pub const RAN: u32 = 9;
 
 pub const MAX_ARGS: usize = 64;
@@ -68,6 +75,7 @@ pub const SYS_STEP: usize = 256 << 10;
 pub const R_OK: u32 = 0;
 pub const R_EXIT: u32 = 1;
 pub const R_TRAP: u32 = 2;
+pub const R_LEAVE: u32 = 3;
 // memory requests
 pub const M_READ: u32 = 1;
 pub const M_WRITE: u32 = 2;
@@ -109,8 +117,8 @@ pub struct Mbox {
     // a composition (D-098); else 0
     /// CALL: whose; ALLOC, RUN: the program to run in; MEMOP: whose memory
     pub prog: u32,
-    /// whose memory `dirty` and `wr` are about
-    pub wprog: u32,
+    /// whose memory `dirty` is about, a bit each (`wr`: one program's)
+    pub wprogs: u32,
     pub args: [u64; MAX_ARGS],
     pub results: [u64; MAX_RESULTS],
     pub data: [u8; DATA],
@@ -219,6 +227,7 @@ impl Shared {
                 m.status = R_TRAP;
                 m.code = c;
             }
+            HostResult::Leave => m.status = R_LEAVE,
             HostResult::Guest(_) | HostResult::Fail(_) => unreachable!(),
         }
     }

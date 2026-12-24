@@ -495,7 +495,9 @@ async def compositions(dut):
     import time
     sys.path.insert(0, str(ROOT))
     from tests.sw import compose_cases as cc
-    from tests.sw import p3_cases
+    sys.path.insert(0, str(ROOT / "tests" / "sw"))
+    import p3_cases
+    import p3_compose
     from wpu import compose
     t = await _setup(dut)
     d = RUN / "comp"
@@ -504,7 +506,7 @@ async def compositions(dut):
     sock = d / "wpu.sock"
     env = {"PATH": os.environ["PATH"], "WPU_SOCKET": str(sock), "WPU_NO_SANDBOX": "1"}
     progs = {}
-    p3 = p3_cases.all_cases()
+    p3 = p3_cases.all_cases() | p3_compose.all_cases()
     for name, (data, *want) in (cc.all_cases(range(-len(cc.EDGES), 6)) | p3).items():
         progs[name] = want
         (d / f"{name}.wpu").write_bytes(compose.file_bytes(data))
