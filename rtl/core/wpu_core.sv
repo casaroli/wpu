@@ -35,7 +35,8 @@
 //   0x2  operand-stack pool   (64-bit slots: slot i = 8*i, low word first)
 //   0x3  call-stack pool      (64-bit entries {nloc[15:0], fp[15:0], ret_pc[31:0]})
 //   0x4  globals pool         (64-bit)
-//   0x5  table pool           (64-bit entries {16'b0, type_id[15:0], entry_pc[31:0]})
+//   0x5  table pool           (64-bit entries {16'b0, type_id[15:0], entry_pc[31:0]};
+//        after a context's table its gates, see R_GATES)
 //   0x8+ linear-memory pool   (bytes; 32-bit little-endian word access; the whole
 //        upper half of the window, 0x800_0000..0xFFF_FFFF, so up to 128 MiB)
 // Pool addresses are physical. The host reaches the pools through the second port of
@@ -112,9 +113,13 @@ module wpu_core
     // ------------------------------------------------------------ constants
     // S_WAITING (R2, D-076): the context executed a wait that blocks; it is not
     // scheduled until a notify on its wait address wakes it (or the host: CMD_WAKE)
-    localparam logic [2:0] S_READY = 3'd0, S_RUNNING = 3'd1, S_DONE = 3'd2,
-                           S_TRAPPED = 3'd3, S_HOSTCALL = 3'd4, S_HALTED = 3'd5,
-                           S_PREEMPTED = 3'd6, S_WAITING = 3'd7;
+    // S_CALLING (VERSION 13, D-105): in a host call the core made itself: another
+    // context, entered through the import's gate, runs it. It ends by that context's
+    // return (RUNNING), or becomes an ordinary HOSTCALL: when the callee stops in any
+    // other way, or by HALT; the host then makes the call, and finds the callee in it
+    localparam logic [3:0] S_READY = 4'd0, S_RUNNING = 4'd1, S_DONE = 4'd2,
+                           S_TRAPPED = 4'd3, S_HOSTCALL = 4'd4, S_HALTED = 4'd5,
+                           S_PREEMPTED = 4'd6, S_WAITING = 4'd7, S_CALLING = 4'd8;
     // host-call kinds (HC_KIND): an import, memory.grow, the rest of a notify (D-076)
     localparam logic [1:0] HC_IMPORT = 2'd0, HC_GROW = 2'd1, HC_NOTIFY = 2'd2;
     // ATOM class: op = {kind[5:3], i64[2], log2 size[1:0]} (isa.md, D-075)
@@ -155,6 +160,8 @@ module wpu_core
     // ENGINE (read): [0] the save engine is busy, [7:4] its context, [31:16] the copies
     // it has finished (a command it ignored leaves them as they were)
     localparam logic [11:0] G_PORT_DOM = 12'h0E8, G_ENGINE = 12'h0EC;
+    // VERSION 13 (D-105): the calls the core made through gates (read)
+    localparam logic [11:0] G_CALLS = 12'h0F0;
     // the notify filter (VERSION 10): kept-wait address i at 0x080 + 4*i (bit 0 valid,
     // [MEM_AW-1:2] a physical address in the window, as WAIT_PA)
     localparam logic [11:0] G_KW = 12'h080;
@@ -192,7 +199,13 @@ module wpu_core
         R_WAIT_PA = 8'hB0, R_WAIT_INFO = 8'hB4, R_HC = 8'hB8, R_GROW = 8'hBC,
         R_DOM = 8'hE4,                  // the context's domain (VERSION 11, D-089)
         R_FILL_LEFT = 8'hE8,            // bytes left of the context's fill (VERSION 11)
-        R_IMG = 8'hEC;                  // the context's image in the window (VERSION 12)
+        R_IMG = 8'hEC,                  // the context's image in the window (VERSION 12)
+        // VERSION 13 (D-105): GATES: how many gates follow the context's table in its
+        // region of the table pool, one an import from import 0 on. A gate: [31:0] the
+        // callee's entry, [47:32] its tag, [51:48] the arguments, [63] valid. LINK: [31:16]
+        // the context's tag (rw); read: [0] open, [1] entered through a gate and not
+        // returned to its caller, [11:8] that caller
+        R_GATES = 8'hF0, R_LINK = 8'hF4;
     // Commands (CMD register of a context; bits [31:16] = GEN for RESUME and WAKE):
     //   INVOKE: call ENTRY with the arguments the host placed on the stack.
     //   RESUME: continue after HALTED / PREEMPTED, or complete a host call.
@@ -205,11 +218,15 @@ module wpu_core
     //           (VERSION 10, D-080: the manager takes a waiter out to give its context
     //           away; decided against a notify in the same cycle, as WAKE is), only if
     //           its notifies reach the host: its address in the filter, or its SWAIT bit
+    //   OPEN:   (VERSION 13) a READY or DONE context may be entered through a gate that
+    //           names its tag, by a context of its domain. Any other write to one of its
+    //           registers shuts it. A return through the gate opens it again.
     // A WAITING context leaves WAITING only by a notify, WAKE or PARK: INVOKE and STATE
     // writes are ignored while it waits.
     localparam logic [7:0] CMD_INVOKE = 8'd1, CMD_RESUME = 8'd2, CMD_HALT = 8'd3,
                            CMD_FILL = 8'd4, CMD_WAKE = 8'd5, CMD_PARK = 8'd6,
-                           CMD_SAVE = 8'd7, CMD_LOAD = 8'd8;   // VERSION 12 (D-093)
+                           CMD_SAVE = 8'd7, CMD_LOAD = 8'd8,   // VERSION 12 (D-093)
+                           CMD_OPEN = 8'd9;                    // VERSION 13 (D-105)
 
     // ------------------------------------------------------------ context state
     // Architectural state: the core updates it while the context runs.
@@ -247,6 +264,7 @@ module wpu_core
         logic [31:0]           n_globals;
         logic [TABLE_AW-1:0]   table_base;
         logic [31:0]           table_len;
+        logic [5:0]            n_gates;        // gates after the table (VERSION 13)
         logic [MEM_AW-1:0]     mem_base;       // bytes, word-aligned
         logic [32:0]           mem_bytes;
         logic [63:0]           import_cap;
@@ -262,10 +280,20 @@ module wpu_core
     // matching context's size in one cycle; `bank(c)` is the descriptor with them
     logic [MEM_AW-1:0] mb_base  [NCTX];
     logic [32:0]       mb_bytes [NCTX];
-    logic [2:0]  st_b   [NCTX];     // context states
+    logic [3:0]  st_b   [NCTX];     // context states
     logic [1:0]  rs_b   [NCTX];     // how to continue
     logic        halt_b [NCTX];     // HALT requested
     logic [15:0] gen_b  [NCTX];     // generation: +1 per INVOKE, checked by RESUME
+    // calls between contexts (VERSION 13, D-105). open_b: the context may be entered
+    // through a gate (it is READY or DONE). cl_v: it was, by context cl_from, and has not
+    // returned there; cl_nr: with a result. cl_to: the context a CALLING one waits for.
+    logic          open_b  [NCTX];
+    logic [15:0]   tag_b   [NCTX];
+    logic          cl_v    [NCTX];
+    logic          cl_nr   [NCTX];
+    logic [CW-1:0] cl_from [NCTX];
+    logic [CW-1:0] cl_to   [NCTX];
+    logic [31:0]   calls;
     // wait/notify (R2, D-076). A WAITING context waits on the word at wt_pa (an offset
     // in the DDR window: physical, so a notify matches only waiters in its own memory
     // region). w_old[i][j]: i started waiting before j (notify wakes the oldest first).
@@ -375,9 +403,16 @@ module wpu_core
         U_BT1, U_BT2, U_MVR, U_MVW, U_MVDONE, U_RETPOP, U_RETW,
         U_CI, U_CIW, U_CF0, U_CF1, U_CZ, U_RET1, U_RET2, U_HCR,
         U_AA, U_NTF, U_APUSH,               // atomics (R2): address, notify, push
+        // calls through a gate (VERSION 13): read the gate (G0, G1), match its tag (G2),
+        // take the arguments (G0 .. GA), enter the callee (GC), put them on its stack
+        // (GW); GR: back to the caller
+        U_G0, U_G1, U_G2, U_GA, U_GC, U_GW, U_GR,
         U_SWITCH
     } ustate_t;
     ustate_t us;
+    // the core saves the active context and loads another in this cycle: the host's
+    // writes to contexts wait
+    wire     u_sw = us == U_SWITCH || us == U_GC || us == U_GR;
 
     // current instruction
     logic [31:0] w0, ib;
@@ -429,6 +464,15 @@ module wpu_core
     logic [31:0]   c_target, c_ret, zcnt;
     logic          c_tail;              // the call is a tail call: no call-stack push
     logic          c_invoke;
+    // calls through a gate: the gate, the arguments on their way
+    logic [63:0]   g_ent;
+    logic [63:0]   g_buf [16];
+    logic [3:0]    g_i, g_qi;           // next argument; the one arriving now (g_q)
+    logic          g_q;
+    wire           g_take = (us == U_G0 || us == U_G1 || us == U_G2 || us == U_GA) &&
+                            16'(g_i) < a.hc_nargs;
+    logic [NCTX-1:0] g_m;               // open contexts with the gate's tag, of cur's domain
+    logic [CW-1:0] g_to;                // the callee
     // br_table
     logic [35:0]   bt_ent;
     // multiplier (pipelined: inputs, product, 2 more stages, so DSP48 cascades meet timing)
@@ -479,7 +523,8 @@ module wpu_core
     wire sr_ok = sr_off < d.stack_limit;
     wire ka_ok = ka_off < d.cstack_limit;
     wire ga_ok = ga_off < d.n_globals;
-    wire ta_ok = ta_off < d.table_len;
+    // (a gate is after the table: U_G0 alone reads there)
+    wire ta_ok = us == U_G0 ? a.hc_idx < d.n_gates : ta_off < d.table_len;
     wire ma_ok = ma_off < d.mem_bytes;
     wire fence_hit = (ca0_req && !ca0_ok) || (ca1_req && !ca1_ok) || (sa_req && !sa_ok) || (sr_req && !sr_ok) || (ka_req && !ka_ok) ||
                      (ga_req && !ga_ok) || (ta_req && !ta_ok) || (ma_req && !ma_ok);
@@ -605,16 +650,20 @@ module wpu_core
 
     // ------------------------------------------------------------ helpers
     assign o_running = loaded;
-    // live: RUNNING, or WAITING for a notify (a timed wait is the manager's, a stop)
+    // live: RUNNING, or WAITING for a notify (a timed wait is the manager's, a stop), or
+    // CALLING (its callee is live, or it leaves CALLING in this cycle)
     always_comb for (int c = 0; c < NCTX; c++)
-        o_run[c] = st_b[c] == S_RUNNING || (st_b[c] == S_WAITING && !wt_tm[c]);
+        o_run[c] = st_b[c] == S_RUNNING || (st_b[c] == S_WAITING && !wt_tm[c]) ||
+                   st_b[c] == S_CALLING;
     logic [NCTX-1:0] f_pend;        // contexts with a fill pending
     always_comb for (int c = 0; c < NCTX; c++) f_pend[c] = fx_len[c] != 0;
     assign layout_ok = !loaded && o_run == '0 && f_pend == '0 && !e_on;
     // Stop interrupt (D-069): a context leaving RUNNING sets its IRQ_PEND bit; the host
     // clears bits by writing 1s; the line is high while an enabled bit is pending.
     logic [NCTX-1:0] run_q, irq_en, irq_pend;
-    wire  [NCTX-1:0] run_fell = run_q & ~o_run;
+    // (a callee's return to its caller, which opens it, is no stop: VERSION 13)
+    logic [NCTX-1:0] run_fell;
+    always_comb for (int c = 0; c < NCTX; c++) run_fell[c] = run_q[c] && !o_run[c] && !open_b[c];
 
     wire step_on = d.ctrl[0] && d.debug_en;
     wire fuel_en = d.ctrl[1];
@@ -627,6 +676,13 @@ module wpu_core
         logic [32:0] room;
         room = (33'd1 << aw) - 33'(base);
         return (33'(v) > room) ? room : 33'(v);
+    endfunction
+
+    // the gates of a table that ends at `at`: inside the pool
+    function automatic logic [5:0] gates_lim(input logic [5:0] v, input logic [32:0] at);
+        logic [32:0] room;
+        room = (33'd1 << TABLE_AW) - at;
+        return (33'(v) > room) ? 6'(room) : v;
     endfunction
 
     // limit for a linear-memory region at `base`: inside the window, not into the code
@@ -651,6 +707,7 @@ module wpu_core
         y.cstack_limit = CSW'(lim(32'(x.cstack_limit), CSTACK_AW, 32'(x.cstack_base)));
         y.n_globals    = 32'(lim(x.n_globals, GLOBALS_AW, 32'(x.globals_base)));
         y.table_len    = 32'(lim(x.table_len, TABLE_AW, 32'(x.table_base)));
+        y.n_gates      = gates_lim(x.n_gates, 33'(x.table_base) + 33'(y.table_len));
         y.mem_base     = {x.mem_base[MEM_AW-1:2], 2'b00};
         y.mem_bytes    = (x.mem_bytes > mem_lim(32'hFFFF_FFFF, 32'(y.mem_base)))
                          ? mem_lim(32'hFFFF_FFFF, 32'(y.mem_base)) : x.mem_bytes;
@@ -765,6 +822,8 @@ module wpu_core
     wire [63:0] nos = fw_v ? fw_d : stk_rdata;   // in U_X: stack[sp - 2] or the local
     wire [63:0] alu_y = alu(icls, iop, alu_unary ? tos : nos, alu_unary ? 64'd0 : tos);
 
+    always_ff @(posedge clk) if (g_q && !stall) g_buf[g_qi] <= stk_rdata;
+
     always_ff @(posedge clk) begin
         mul_a  <= p1;              // the low bits of a product depend only on the low bits
         mul_b  <= p0;
@@ -810,13 +869,13 @@ module wpu_core
     // A context may be loaded: RUNNING; with slots on, of the slot's domain while it
     // runs (VERSION 11); and its linear memory is not being filled (a fill of its
     // region, at instantiation or memory.grow, ends before it runs).
-    logic [NCTX-1:0] can_run, f_blk;
+    logic [NCTX-1:0] can_run, may_load, f_blk;
     always_comb for (int c = 0; c < NCTX; c++) begin
         f_blk[c] = 0;
         for (int k = 0; k < NCTX; k++)
             if (fx_len[k] != 0 && fx_base[k] == mb_base[c]) f_blk[c] = 1;
-        can_run[c] = st_b[c] == S_RUNNING && (!sl_on || (sl_go && dom_b[c] == sl_dom)) &&
-                     !f_blk[c];
+        may_load[c] = (!sl_on || (sl_go && dom_b[c] == sl_dom)) && !f_blk[c];
+        can_run[c] = st_b[c] == S_RUNNING && may_load[c];
     end
     // next context that may run after `cur`, round-robin (cur itself last)
     logic          nxt_v;
@@ -831,6 +890,17 @@ module wpu_core
             if (can_run[CW'(j)]) begin nxt_v = 1; nxt = CW'(j); end
         end
     end
+    // the context a load takes: the scheduler's, or a call's other end (VERSION 13)
+    wire [CW-1:0] ld_n = us == U_GC ? g_to : us == U_GR ? cl_from[cur] : nxt;
+    // a call may enter its callee now: still open with the gate's tag (g_m is a cycle
+    // old, and whatever the host writes to a context shuts it), and it may be loaded
+    wire g_enter = g_m[g_to] && open_b[g_to] && may_load[g_to] && !halt_b[cur];
+    // the callee may return to its caller now: that still waits for it, is of its domain
+    // still (the host may give a WAITING context another), and gets as many results as
+    // it expects
+    wire g_back  = cl_v[cur] && st_b[cl_from[cur]] == S_CALLING && cl_to[cl_from[cur]] == cur &&
+                   dom_b[cl_from[cur]] == dom_b[cur] &&
+                   a.sp == SW'(cl_nr[cur]) && may_load[cl_from[cur]];
     logic others_running;
     always_comb begin
         others_running = 0;
@@ -882,7 +952,9 @@ module wpu_core
     wire  [7:0]  h_off = h_addr[7:0];
     // A context's registers can be written only while it is not RUNNING and not in the core.
     // (VERSION 12) nor while the save engine copies it
-    wire         h_ctx_busy = st_b[hctx] == S_RUNNING || (loaded && cur == hctx) ||
+    // (VERSION 13) nor while it waits for a context it called
+    wire         h_ctx_busy = st_b[hctx] == S_RUNNING || st_b[hctx] == S_CALLING ||
+                              (loaded && cur == hctx) ||
                               (e_on && e_ctx == hctx);
     // the signature with the last commit folded in (the fold is one cycle late)
     wire [63:0] sig_f = cr_v ? sig_next(a.sig, cr_pc, cr_opc, 16'(cr_sp), cr_tv, cr_tos,
@@ -902,17 +974,18 @@ module wpu_core
     assign hd_s = sanitize(hd);
     // CMD_SAVE and CMD_LOAD (VERSION 12): the slots of each region the copy takes (the
     // stack to SP and the larger of the host call's arguments and results above it;
-    // the call stack to CSP; all globals; the whole table), each at most its limit, and
+    // the call stack to CSP; all globals; the whole table and the gates), each at most its limit, and
     // whether the image then lies inside the window and out of the code area (below it,
     // or above it, as linear memory may: p2_mem)
     wire [31:0] ec_top = 32'(ha.sp) + 32'(ha.hc_nargs > 16'(ha.hc_nres) ? ha.hc_nargs : 16'(ha.hc_nres));
     wire [31:0] ec_n0  = ec_top < 32'(hd_s.stack_limit) ? ec_top : 32'(hd_s.stack_limit);
     wire [31:0] ec_n1  = 32'(ha.csp) < 32'(hd_s.cstack_limit) ? 32'(ha.csp) : 32'(hd_s.cstack_limit);
-    wire [35:0] ec_bytes = (36'(ec_n0) + 36'(ec_n1) + 36'(hd_s.n_globals) + 36'(hd_s.table_len)) << 3;
+    wire [31:0] ec_n3  = hd_s.table_len + 32'(hd_s.n_gates);
+    wire [35:0] ec_bytes = (36'(ec_n0) + 36'(ec_n1) + 36'(hd_s.n_globals) + 36'(ec_n3)) << 3;
     wire [35:0] ec_end   = 36'(img_b[hctx]) + ec_bytes;
     wire        ec_fits  = ec_end <= 36'(lo_top) ||
                            (36'(img_b[hctx]) >= 36'(code_off) + 36'(CODE_SZ) && ec_end <= 36'(win_top));
-    wire        e_start  = h_new && h_we && h_isctx && h_ctx_ok && us != U_SWITCH &&
+    wire        e_start  = h_new && h_we && h_isctx && h_ctx_ok && !u_sw &&
                            h_off == R_CMD && (h_wdata[7:0] == CMD_SAVE || h_wdata[7:0] == CMD_LOAD) &&
                            !h_ctx_busy && !e_on && st_b[hctx] != S_WAITING && ec_fits;
 
@@ -929,7 +1002,7 @@ module wpu_core
                o == R_N_GLOBALS || o == R_TABLE_LEN || o == R_MEM_LO || o == R_CAP_LO ||
                o == R_CAP_HI || o == R_FILL_ADDR || o == R_FILL_LEN || o == R_CODE_BASE ||
                o == R_STACK_BASE || o == R_CSTACK_BASE || o == R_GLOBALS_BASE ||
-               o == R_TABLE_BASE || o == R_MEM_BASE || o == R_DEBUG;
+               o == R_TABLE_BASE || o == R_MEM_BASE || o == R_DEBUG || o == R_GATES;
     endfunction
 
     function automatic arch_t arch_write(input arch_t x, input logic [7:0] o,
@@ -982,8 +1055,9 @@ module wpu_core
             R_CSTACK_LIM:   y.cstack_limit = CSW'(lim(v, CSTACK_AW, 32'(x.cstack_base)));
             R_GLOBALS_BASE: begin y.globals_base = GLOBALS_AW'(v); y.n_globals = '0; end
             R_N_GLOBALS:    y.n_globals = 32'(lim(v, GLOBALS_AW, 32'(x.globals_base)));
-            R_TABLE_BASE:   begin y.table_base = TABLE_AW'(v); y.table_len = '0; end
+            R_TABLE_BASE:   begin y.table_base = TABLE_AW'(v); y.table_len = '0; y.n_gates = '0; end
             R_TABLE_LEN:    y.table_len = 32'(lim(v, TABLE_AW, 32'(x.table_base)));
+            R_GATES:        y.n_gates = v[5:0];         // (clamped as it is loaded: sanitize)
             R_MEM_BASE:     begin y.mem_base = {v[MEM_AW-1:2], 2'b00}; y.mem_bytes = '0; end
             R_MEM_LO:       y.mem_bytes = mem_lim(v, 32'(x.mem_base));
             R_CAP_LO:       y.import_cap[31:0] = v;
@@ -1000,7 +1074,7 @@ module wpu_core
                                              input arch_t x, input desc_t y);
         case (o)
             R_CTX:          return 32'(c);
-            R_STATE:        return {29'd0, st_b[c]};
+            R_STATE:        return {28'd0, st_b[c]};
             R_TRAP:         return {27'd0, x.trap_code};
             R_TRAP_PC:      return x.trap_pc;
             R_CTRL:         return {28'd0, y.ctrl};
@@ -1051,6 +1125,8 @@ module wpu_core
             R_DOM:          return {28'd0, dom_b[c]};
             R_FILL_LEFT:    return fx_len[c];
             R_IMG:          return 32'(img_b[c]);
+            R_GATES:        return {26'd0, y.n_gates};
+            R_LINK:         return {tag_b[c], 4'd0, 4'(cl_from[c]), 6'd0, cl_v[c], open_b[c]};
             // what a WAITING context waits on, or a notify stopped to the host
             // (HC_NOTIFY) notifies: an offset in the DDR window
             R_WAIT_PA:      return 32'(wt_pa[c]);
@@ -1062,11 +1138,12 @@ module wpu_core
     function automatic logic [31:0] glob_read(input logic [11:0] o);
         logic [63:0] states;
         states = '0;
-        for (int c = 0; c < NCTX; c++) states[4*c +: 4] = {1'b0, st_b[c]};
+        for (int c = 0; c < NCTX; c++) states[4*c +: 4] = st_b[c];
         case (o)
             G_ID:          return 32'h5750_5531;          // "WPU1"
-            G_VERSION:     return 32'd12;  // save engine, PORT_DOM (D-093); 11: slots (D-089)
+            G_VERSION:     return 32'd13;  // calls through gates (D-105); 12: save engine, PORT_DOM (D-093)
             G_PORT_DOM:    return {23'd0, pd_miss, 4'd0, port_dom};
+            G_CALLS:       return calls;
             G_ENGINE:      return {e_cnt, 8'd0, 4'(e_ctx), 3'd0, e_on};
             // [2] (VERSION 12): a pad, its switch done (the save engine may take any
             // context's words)
@@ -1132,13 +1209,13 @@ module wpu_core
 
     // A context register write the host makes this cycle (it waits while a switch
     // uses the bank's write port to save the active context).
-    wire h_ctx_wr  = h_new && h_we && h_isctx && h_ctx_ok && us != U_SWITCH && !h_ctx_busy;
+    wire h_ctx_wr  = h_new && h_we && h_isctx && h_ctx_ok && !u_sw && !h_ctx_busy;
     wire h_arch_wr = h_ctx_wr && is_arch_reg(h_off);
     wire h_desc_wr = h_ctx_wr && is_desc_reg(h_off);
 
     // ------------------------------------------------------------ wait and notify (D-076)
     // The host's CMD_WAKE: a WAITING context runs again (timeouts, the manager's wakeups)
-    wire h_wake = h_new && h_we && h_isctx && h_ctx_ok && us != U_SWITCH &&
+    wire h_wake = h_new && h_we && h_isctx && h_ctx_ok && !u_sw &&
                   h_off == R_CMD && h_wdata[7:0] == CMD_WAKE &&
                   !h_ctx_busy && h_wdata[31:16] == gen_b[hctx] && st_b[hctx] == S_WAITING;
     // The host's CMD_PARK (VERSION 10, D-080): a WAITING context goes to HALTED, with
@@ -1152,7 +1229,7 @@ module wpu_core
         pk_kept = swait[hctx];
         for (int i = 0; i < NKW; i++) if (kw_v[i] && kw_pa[i] == wt_pa[hctx]) pk_kept = 1;
     end
-    wire h_park = h_new && h_we && h_isctx && h_ctx_ok && us != U_SWITCH &&
+    wire h_park = h_new && h_we && h_isctx && h_ctx_ok && !u_sw &&
                   h_off == R_CMD && h_wdata[7:0] == CMD_PARK && !h_ctx_busy &&
                   h_wdata[31:16] == gen_b[hctx] && st_b[hctx] == S_WAITING && pk_kept;
     // Grow by region (R_GROW, VERSION 10, D-080): a write of a size to context c's GROW
@@ -1162,7 +1239,7 @@ module wpu_core
     // switch, or idle with one to run), so a context loaded with the old size is
     // never missed; it is taken in any state of c.
     wire h_grow_req = h_new && h_we && h_isctx && h_ctx_ok && h_off == R_GROW;
-    wire h_grow_wait = us == U_SWITCH || (us == U_IDLE && nxt_v);
+    wire h_grow_wait = u_sw || (us == U_IDLE && nxt_v);
     wire h_grow = h_grow_req && !h_grow_wait;
     wire [MEM_AW-1:0] g_base  = mb_base[hctx];
     wire [32:0]       g_bytes = mem_lim(h_wdata, 32'(g_base));
@@ -1208,7 +1285,7 @@ module wpu_core
                       h_wdata[7:0] == CMD_HALT && st_b[hctx] == S_RUNNING &&
                       !(loaded && cur == hctx) && rs_b[hctx] != RS_INVOKE;
     wire h_halt_wait = (us == U_SWITCH || us == U_IDLE) && nxt_v && nxt == hctx;
-    wire h_halt_go = h_halt_now && !h_halt_wait && us != U_SWITCH;
+    wire h_halt_go = h_halt_now && !h_halt_wait && !u_sw;
 
     // the bank write ports: one each
     logic          abank_we;
@@ -1216,7 +1293,7 @@ module wpu_core
     arch_t         abank_wd;
     always_comb begin
         abank_we = 0; abank_wa = cur; abank_wd = a_sv;
-        if (us == U_SWITCH && loaded) begin
+        if (u_sw && loaded) begin
             abank_we = 1; abank_wa = cur; abank_wd = a_sv;
         end else if (h_arch_wr) begin
             abank_we = 1; abank_wa = hctx; abank_wd = arch_write(abank[hctx], h_off, h_wdata);
@@ -1577,6 +1654,17 @@ module wpu_core
                              sa_wdata = stk_rdata; end
                 U_RETPOP: if (a.csp != 0) begin ka_req = 1; ka_off = a.csp - 1'b1; end
                 U_CI: begin ta_req = 1; ta_off = p0[31:0]; end
+                // a call through a gate: the gate; the arguments, one a cycle; then onto
+                // the callee's stack (it is the active context then)
+                U_G0, U_G1, U_G2, U_GA: begin
+                    if (us == U_G0 && a.hc_idx < d.n_gates) begin
+                        ta_req = 1; ta_off = d.table_len + 32'(a.hc_idx);
+                    end
+                    if (g_take) begin sa_req = 1; sa_off = a.sp + SW'(g_i); end
+                end
+                U_GW: if (a.sp < d.stack_limit) begin
+                    sa_req = 1; sa_we = 1; sa_off = a.sp; sa_wdata = g_buf[g_i];
+                end
                 U_CF0: if (c_target[1:0] == 0 && {1'b0, c_target} + 33'd8 <= {1'b0, d.code_len})
                     fetch({1'b0, c_target});
                 U_CZ: begin
@@ -1687,7 +1775,7 @@ module wpu_core
 
     // ------------------------------------------------------------ main sequential logic
     // stop the active context; it leaves the core in U_SWITCH
-    task automatic stop(input logic [2:0] s, input logic [7:0] why);
+    task automatic stop(input logic [3:0] s, input logic [7:0] why);
         st_b[cur] <= s;
         a.dbg     <= why;
         us        <= U_SWITCH;
@@ -1777,7 +1865,9 @@ module wpu_core
         wt_go     <= 0;
         a_yld     <= 0;
         from_pf   <= 0;
-        if (r_done) begin
+        if (r_done && cl_v[cur]) begin
+            us <= U_GR;                         // entered through a gate: to its caller
+        end else if (r_done) begin
             st_b[cur] <= S_DONE;
             us <= U_SWITCH;
         end else if (wt_go) begin
@@ -1932,7 +2022,14 @@ module wpu_core
                         a.hc_idx   <= b[5:0];
                         a.hc_nargs <= w[31:16];
                         a.hc_nres  <= w[15:12];
-                        stop(S_HOSTCALL, 8'd0);
+                        if (d.n_gates == 0) stop(S_HOSTCALL, 8'd0);
+                        else begin
+                            // (VERSION 13) by the core itself, if the import has a gate and
+                            // its callee is open; any step below may still stop here
+                            a.dbg <= 8'd0;
+                            g_i <= '0; g_q <= 0;
+                            us  <= U_G0;
+                        end
                     end
                 end
                 default: ;
@@ -1940,8 +2037,10 @@ module wpu_core
         end
     endtask
 
-    // load context n into the core and continue it as rs_b[n] says
-    task automatic load(input logic [CW-1:0] n);
+    // load context ld_n into the core and continue it as its rs_b says
+    task automatic load();
+        logic [CW-1:0] n;
+        n = ld_n;
         a        <= abank[n];
         d        <= sanitize(bank(n));
         cur      <= n;
@@ -1984,6 +2083,11 @@ module wpu_core
                 wp_mode[i] <= '0; wp_ctx[i] <= '0; wp_lo[i] <= '0; wp_hi[i] <= '0;
             end
             cur <= '0; loaded <= 0; skip_bp <= 0;
+            for (int c = 0; c < NCTX; c++) begin
+                open_b[c] <= 0; tag_b[c] <= '0; cl_v[c] <= 0; cl_nr[c] <= 0;
+                cl_from[c] <= '0; cl_to[c] <= '0;
+            end
+            calls <= '0; g_ent <= '0; g_i <= '0; g_qi <= '0; g_q <= 0; g_m <= '0; g_to <= '0;
             cycles <= '0; quantum <= 32'd64; q_cnt <= '0; fence_cnt <= '0; switches <= '0;
             for (int c = 0; c < NCTX; c++) begin
                 fx_addr[c] <= '0; fx_len[c] <= '0; fx_base[c] <= '0; fx_dom[c] <= '0;
@@ -2184,9 +2288,12 @@ module wpu_core
                         h_ready <= !h_grow_wait;
                         if (h_grow && loaded && d.mem_base == g_base && g_bytes > d.mem_bytes)
                             d.mem_bytes <= g_bytes;         // the loaded copy, at once
-                    end else if (us != U_SWITCH) begin       // writes wait out a switch
+                    end else if (!u_sw) begin       // writes wait out a switch
                         h_rdata <= 32'd0;
                         h_ready <= 1;
+                        // (VERSION 13) a write shuts the context (but OPEN, below)
+                        if (!h_ctx_busy) open_b[hctx] <= 0;
+                        if (!h_ctx_busy && h_off == R_LINK) tag_b[hctx] <= h_wdata[31:16];
                         if (h_off == R_CMD) begin
                             case (h_wdata[7:0])
                                 CMD_HALT: if (h_halt_now) begin
@@ -2195,6 +2302,8 @@ module wpu_core
                                         st_b[hctx] <= S_HOSTCALL; rs_b[hctx] <= RS_F0;
                                     end else st_b[hctx] <= S_HALTED;
                                 end else if (st_b[hctx] == S_RUNNING) halt_b[hctx] <= 1;
+                                // (VERSION 13) a caller: its call is the host's from here
+                                else if (st_b[hctx] == S_CALLING) st_b[hctx] <= S_HOSTCALL;
                                 // (a context whose memory is being filled is not loaded
                                 // until the fill ends: can_run; not while WAITING: only
                                 // a notify, WAKE or PARK ends a wait)
@@ -2203,6 +2312,11 @@ module wpu_core
                                     rs_b[hctx]   <= RS_INVOKE;
                                     halt_b[hctx] <= 0;
                                     gen_b[hctx]  <= gen_b[hctx] + 1'b1;
+                                    cl_v[hctx]   <= 0;
+                                end
+                                CMD_OPEN: if (!h_ctx_busy && (st_b[hctx] == S_READY ||
+                                                              st_b[hctx] == S_DONE)) begin
+                                    open_b[hctx] <= 1; cl_v[hctx] <= 0;
                                 end
                                 CMD_RESUME: if (!h_ctx_busy && h_wdata[31:16] == gen_b[hctx]) begin
                                     if (st_b[hctx] == S_HALTED || st_b[hctx] == S_PREEMPTED) begin
@@ -2233,7 +2347,7 @@ module wpu_core
                                     e_on <= 1; e_ld <= h_wdata[7:0] == CMD_LOAD; e_ctx <= hctx;
                                     e_st <= E_NEXT; e_pool <= '0; e_i <= '0;
                                     e_n[0] <= ec_n0; e_n[1] <= ec_n1;
-                                    e_n[2] <= hd_s.n_globals; e_n[3] <= hd_s.table_len;
+                                    e_n[2] <= hd_s.n_globals; e_n[3] <= ec_n3;
                                     e_sb <= hd_s.stack_base; e_cb <= hd_s.cstack_base;
                                     e_gb <= hd_s.globals_base; e_tb <= hd_s.table_base;
                                     e_addr <= img_b[hctx];
@@ -2258,14 +2372,14 @@ module wpu_core
                             // READY, or HALTED to continue at PC with RESUME (checkpoints),
                             // or TRAPPED (a host call the manager answers with a trap);
                             // not while WAITING (PARK takes a waiter out)
-                            if (h_wdata[2:0] == S_READY || h_wdata[2:0] == S_HALTED ||
-                                h_wdata[2:0] == S_TRAPPED) begin
-                                st_b[hctx] <= h_wdata[2:0];
+                            if (h_wdata[3:0] == S_READY || h_wdata[3:0] == S_HALTED ||
+                                h_wdata[3:0] == S_TRAPPED) begin
+                                st_b[hctx] <= h_wdata[3:0];
                                 rs_b[hctx] <= RS_F0;
                             end
                             // or HOSTCALL: a context saved in a host call, restored
                             // (D-072); RESUME completes the call as usual
-                            if (h_wdata[2:0] == S_HOSTCALL) begin
+                            if (h_wdata[3:0] == S_HOSTCALL) begin
                                 st_b[hctx] <= S_HOSTCALL;
                                 rs_b[hctx] <= RS_F0;
                             end
@@ -2307,9 +2421,21 @@ module wpu_core
             // fold the last commit into the signature (U_SWITCH saves sig_f directly)
             if (cr_v) begin a.sig <= sig_f; cr_v <= 0; end
             fp_go <= 0;
+            // (VERSION 13) a caller whose callee stopped otherwise than by returning to it:
+            // the call is the host's
+            for (int c = 0; c < NCTX; c++)
+                if (st_b[c] == S_CALLING && !o_run[cl_to[c]]) st_b[c] <= S_HOSTCALL;
+            for (int c = 0; c < NCTX; c++)
+                g_m[c] <= open_b[c] && tag_b[c] == g_ent[47:32] && dom_b[c] == dom_b[cur];
+            // the arguments of a call through a gate, one a cycle
+            if (!stall) begin
+                g_q  <= g_take;
+                g_qi <= g_i;
+                if (g_take) g_i <= g_i + 1'b1;
+            end
             // a cache holds the core: the cycle repeats (its requests too)
             if (!stall) case (us)
-                U_IDLE: if (nxt_v) load(nxt);
+                U_IDLE: if (nxt_v) load();
 
                 // the active context stopped, or its quantum ended: save it (bank write
                 // port, above) and load the next RUNNING context in the same cycle
@@ -2318,7 +2444,7 @@ module wpu_core
                         q_cnt <= '0;                  // nobody else to run: continue
                         us    <= U_F;
                     end else if (nxt_v) begin
-                        load(nxt);
+                        load();
                     end else begin
                         loaded <= 0;
                         us     <= U_IDLE;
@@ -2783,6 +2909,78 @@ module wpu_core
                         tr_ret <= 1;
                         us     <= U_TR;
                     end
+                end
+
+                // ---------------------------------------- calls through a gate (D-105)
+                // The caller is as a host call leaves it, so any step may stop it in
+                // HOSTCALL: the host then makes the call.
+                U_G0: if (a.hc_idx < d.n_gates && a.hc_nargs < 16'd16 && a.hc_nres <= 4'd1)
+                          us <= U_G1;
+                      else stop(S_HOSTCALL, 8'd0);
+                U_G1: begin g_ent <= tb_rdata; us <= U_G2; end
+                U_G2: if (g_ent[63] && 16'(g_ent[51:48]) == a.hc_nargs) us <= U_GA;
+                      else stop(S_HOSTCALL, 8'd0);
+                U_GA: begin
+                    for (int c = NCTX - 1; c >= 0; c--) if (g_m[c]) g_to <= CW'(c);
+                    if (g_m == '0) stop(S_HOSTCALL, 8'd0);
+                    else if (16'(g_i) == a.hc_nargs) us <= U_GC;    // (the last arrives now)
+                end
+                // enter the callee: a new call of the gate's entry on an empty stack, as
+                // an INVOKE; the caller waits in CALLING. The quantum goes on: programs
+                // that call each other get no more of the core than one
+                U_GC: if (!g_enter) stop(S_HOSTCALL, 8'd0);
+                else begin
+                    st_b[cur]     <= S_CALLING;
+                    rs_b[cur]     <= RS_F0;             // (not as an earlier start left it)
+                    cl_to[cur]    <= g_to;
+                    st_b[g_to]    <= S_RUNNING;
+                    rs_b[g_to]    <= RS_F0;
+                    halt_b[g_to]  <= 0;
+                    gen_b[g_to]   <= gen_b[g_to] + 1'b1;
+                    open_b[g_to]  <= 0;
+                    cl_v[g_to]    <= 1;
+                    cl_from[g_to] <= cur;
+                    cl_nr[g_to]   <= a.hc_nres[0];
+                    calls         <= calls + 1;
+                    load();
+                    q_cnt    <= q_cnt;
+                    a.sp     <= '0;
+                    a.fp     <= '0;
+                    a.nloc   <= '0;
+                    a.csp    <= '0;
+                    a.sig    <= '0;
+                    a.pc     <= HOST_RET;               // traps during the call report pc -1
+                    g_i      <= '0;
+                    c_target <= g_ent[31:0];
+                    c_ret    <= HOST_RET;
+                    c_invoke <= 1;
+                    c_tail   <= 0;
+                    us       <= (a.hc_nargs == 0) ? U_CF0 : U_GW;
+                end
+                // the arguments onto the callee's stack
+                U_GW: if (a.sp >= d.stack_limit) trap(TRAP_STACK_OVERFLOW);
+                else begin
+                    a.sp <= a.sp + 1'b1;
+                    g_i  <= g_i + 1'b1;
+                    if (g_i + 1'b1 == g_ent[51:48]) us <= U_CF0;
+                end
+                // the callee has returned (its result is tos): push it for the caller and
+                // retire its HOSTCALL; the callee is open again. A caller that does not
+                // wait any more, or cannot run now: DONE, as after an INVOKE
+                U_GR: if (!g_back) begin st_b[cur] <= S_DONE; us <= U_SWITCH; end
+                else begin
+                    st_b[cur]    <= S_DONE;
+                    open_b[cur]  <= 1;
+                    cl_v[cur]    <= 0;
+                    st_b[ld_n]   <= S_RUNNING;
+                    rs_b[ld_n]   <= RS_F0;
+                    halt_b[ld_n] <= 0;
+                    load();
+                    q_cnt   <= q_cnt;
+                    w0      <= {20'd0, OPC_HOSTCALL, LEN_64};
+                    next_pc <= abank[ld_n].pc + 32'd8;
+                    a_res   <= tos;
+                    us      <= cl_nr[cur] ? U_APUSH : U_HCR;
                 end
                 default: begin us <= U_IDLE; loaded <= 0; end   // unused encodings
             endcase

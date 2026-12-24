@@ -8,14 +8,14 @@ use std::net::TcpStream;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use crate::regs::{CTX_REGS, REG, S_RUNNING, S_WAITING, r};
+use crate::regs::{CTX_REGS, REG, S_CALLING, S_RUNNING, S_WAITING, r};
 
 /// Is a context live, as the core's o_run says: RUNNING, or WAITING for a notify the
 /// core delivers (a wait without a timeout, R2). One that is not waits for the host.
 pub fn live<T: Transport + ?Sized>(t: &T, ctx: u32) -> bool {
     let base = REG | CTX_REGS | ctx << 8;
     match t.read(base | r::STATE) {
-        S_RUNNING => true,
+        S_RUNNING | S_CALLING => true,
         S_WAITING => t.read(base | r::WAIT_INFO) & 1 == 0,
         _ => false,
     }

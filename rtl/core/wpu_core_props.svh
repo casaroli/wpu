@@ -51,10 +51,28 @@
 //     context's domain's run window; the memory cache's port b has one user at a time.
 //     With PORT_DOM set and slots on, a host access to linear memory starts only in
 //     that domain's run window.
+//  P11 calls through gates (VERSION 13, D-105): besides an INVOKE, a context that was
+//     READY or DONE starts only while it is open, by a context in the core of its own
+//     domain, through a gate in that context's own gates that names its tag, and at
+//     that gate's entry. It is opened only by the host's OPEN, or by its return to its
+//     caller. A CALLING context runs again only by the return of the context it called,
+//     and becomes HOSTCALL when that one stops otherwise, or by HALT; each waits for one
+//     callee that no other waits for. (Its arguments and result are
+//     moved by the core through the fence of the context they belong to: P1.)
 
     logic f_past = 1'b0;
     always_ff @(posedge clk) f_past <= 1'b1;
     always_comb if (!f_past) assume (!rst_n);              // start in reset
+
+    // the core enters a callee through a gate, or goes back to its caller (VERSION 13)
+    wire f_enter = !stall && loaded && us == U_GC && g_enter;
+    wire f_back  = !stall && loaded && us == U_GR && g_back;
+
+    logic f_st_ok;                                          // every context's state is one
+    always_comb begin
+        f_st_ok = 1;
+        for (int c = 0; c < NCTX; c++) if (st_b[c] > S_CALLING) f_st_ok = 0;
+    end
 
     // ---- invariants the proofs rely on ----------------------------------------------
     always_comb if (rst_n) begin
@@ -64,6 +82,7 @@
         inv_win:      assert (win_top <= WIN_MAX);
         inv_code_off: assert (34'(code_off) + 34'(CODE_SZ) <= 34'(WIN_MAX));
         inv_us:   assert (us <= U_SWITCH);              // a valid state encoding
+        inv_st:   assert (f_st_ok);
         // a blocking wait (wt_go) goes from its read straight to its push and retire
         // (which clears wt_go); a trap at the push leaves it to the switch, stopped
         if (loaded && wt_go) begin
@@ -109,7 +128,8 @@
         end
         if (tb_a_en) begin
             p1_table: assert (34'(tb_phys) >= 34'(d.table_base) &&
-                              34'(tb_phys) < 34'(d.table_base) + 34'(d.table_len));
+                              34'(tb_phys) < 34'(d.table_base) + 34'(d.table_len) +
+                                             (us == U_G0 ? 34'(d.n_gates) : 34'd0));
         end
         if (mm_a_en) begin
             p1_mem: assert (34'(mm_phys) >= 34'(d.mem_base) &&
@@ -123,7 +143,7 @@
             p2_stack:   assert (34'(d.stack_base) + 34'(d.stack_limit) <= 34'(1) << STACK_AW);
             p2_cstack:  assert (34'(d.cstack_base) + 34'(d.cstack_limit) <= 34'(1) << CSTACK_AW);
             p2_globals: assert (34'(d.globals_base) + 34'(d.n_globals) <= 34'(1) << GLOBALS_AW);
-            p2_table:   assert (34'(d.table_base) + 34'(d.table_len) <= 34'(1) << TABLE_AW);
+            p2_table:   assert (34'(d.table_base) + 34'(d.table_len) + 34'(d.n_gates) <= 34'(1) << TABLE_AW);
             // (an empty region may start anywhere: no access passes its fence)
             p2_mem:     assert (d.mem_bytes == 0 ||
                                 34'(d.mem_base) + 34'(d.mem_bytes) <= 34'(lo_top) ||
@@ -133,13 +153,14 @@
     end
 
     // ---- P3 ------------------------------------------------------------------------
-    // a context leaves the core only through U_SWITCH; while it stays, its descriptor
+    // a context leaves the core only through U_SWITCH, or a call through a gate and its
+    // return (u_sw); while it stays, its descriptor
     // and number are constant, but for its memory's size, which a grow of its region
     // raises (P8)
     desc_t f_d_nm;                                // d without the size
     always_comb begin f_d_nm = d; f_d_nm.mem_bytes = '0; end
     always_ff @(posedge clk) if (f_past && rst_n && $past(rst_n)) begin
-        if ($past(loaded) && $past(us) != U_SWITCH) begin
+        if ($past(loaded) && !$past(u_sw)) begin
             p3_stays:      assert (loaded);
             p3_cur:        assert (cur == $past(cur));
             p3_descriptor: assert (f_d_nm == $past(f_d_nm));
@@ -194,7 +215,12 @@
                 p5_state: assert ($past(host_here && h_we) ||
                                   ($past(loaded) && $past(cur) == CW'(c)) ||
                                   ($past(n_wake) && $past(n_oi) == CW'(c) &&
-                                   $past(st_b[c]) == S_WAITING && st_b[c] == S_RUNNING));
+                                   $past(st_b[c]) == S_WAITING && st_b[c] == S_RUNNING) ||
+                                  ($past(f_enter) && $past(g_to) == CW'(c) && st_b[c] == S_RUNNING) ||
+                                  ($past(f_back) && $past(cl_from[cur]) == CW'(c) &&
+                                   $past(st_b[c]) == S_CALLING && st_b[c] == S_RUNNING) ||
+                                  ($past(st_b[c]) == S_CALLING && st_b[c] == S_HOSTCALL &&
+                                   !$past(o_run[cl_to[c]])));
             end
             if (wt_pa[c] != $past(wt_pa[c]) || wt_tm[c] != $past(wt_tm[c])) begin
                 p5_wait: assert ($past(loaded) && $past(cur) == CW'(c));
@@ -218,7 +244,7 @@
                                            34'($past(d.mem_base)) + 34'($past(d.mem_bytes)));
             end
             // a context running in the core is never written by the host
-            if ($past(loaded) && $past(cur) == CW'(c) && $past(us) != U_SWITCH &&
+            if ($past(loaded) && $past(cur) == CW'(c) && !$past(u_sw) &&
                 abank[c] != $past(abank[c])) begin
                 p5_no_host_write_while_in_core: assert (0);
             end
@@ -250,7 +276,7 @@
         end
     end
     always_comb if (rst_n) begin
-        if (loaded && us != U_SWITCH) begin
+        if (loaded && !u_sw) begin
             p7_not_scheduled: assert (st_b[cur] != S_WAITING);
         end
         if (n_wake) begin
@@ -267,20 +293,22 @@
     // again after it left)
     wire f_load = !stall && nxt_v &&
                   (us == U_IDLE || (us == U_SWITCH && !(nxt == cur && st_b[cur] == S_RUNNING)));
+    // ... or in a call through a gate (VERSION 13)
+    wire f_loads = f_load || f_enter || f_back;
     // each context's fill (VERSION 11): within the region its context had at the FILL,
     // and no context of that region is loaded while it runs
     for (genvar c = 0; c < NCTX; c++) begin : g_fill
         desc_t f_desc;                            // the descriptor at the FILL (sanitized)
         always_ff @(posedge clk)
             if (h_new && h_isctx && h_ctx_ok && h_we && h_off == R_CMD && h_wdata[7:0] == CMD_FILL &&
-                us != U_SWITCH && !h_ctx_busy && hctx == CW'(c) && fx_len[c] == 0)
+                !u_sw && !h_ctx_busy && hctx == CW'(c) && fx_len[c] == 0)
                 f_desc <= sanitize(bank(hctx));
         always_comb if (rst_n && f_past && fx_len[c] != 0) begin
             inv_f_aligned:  assert (fx_len[c][1:0] == 2'b00);
             inv_f_desc:     assert (34'(f_desc.mem_base) + 34'(f_desc.mem_bytes) <= 34'(1) << MEM_AW);
             inv_f_base:     assert (fx_base[c] == f_desc.mem_base);
-            if (f_load) begin
-                p6_no_load: assert (mb_base[nxt] != fx_base[c]);
+            if (f_loads) begin
+                p6_no_load: assert (mb_base[ld_n] != fx_base[c]);
             end
             p6_in_region:   assert (34'(fx_addr[c]) >= 34'(f_desc.mem_base) &&
                                     34'(fx_addr[c]) + 34'(fx_len[c]) <= 34'(f_desc.mem_base) +
@@ -298,8 +326,8 @@
             inv_sl_run: assert (!sl_inv && !sl_flushed);
         end
         inv_sl_idx: assert (5'(sl_idx) < 5'd16 && sched_n >= 5'd1 && sched_n <= 5'd16);
-        if (sl_on && f_load) begin
-            p9_load_dom: assert (dom_b[nxt] == sl_dom);
+        if (sl_on && f_loads) begin
+            p9_load_dom: assert (dom_b[ld_n] == sl_dom);
             p9_load_go:  assert (sl_go);
         end
         if (sl_on && sl_run && loaded) begin
@@ -386,7 +414,8 @@
                                                       : (e_st != E_R0 && e_st != E_R1)));
             inv_e_i:    assert (e_st == E_NEXT ? e_i <= e_n[e_pool] : e_i < e_n[e_pool]);
             inv_e_n:    assert (e_n[0] <= 32'(f_edesc.stack_limit) && e_n[1] <= 32'(f_edesc.cstack_limit) &&
-                                e_n[2] <= f_edesc.n_globals && e_n[3] <= f_edesc.table_len);
+                                e_n[2] <= f_edesc.n_globals &&
+                                e_n[3] <= f_edesc.table_len + 32'(f_edesc.n_gates));
             inv_e_base: assert (e_sb == f_edesc.stack_base && e_cb == f_edesc.cstack_base &&
                                 e_gb == f_edesc.globals_base && e_tb == f_edesc.table_base);
             // (in the address's width: an image may end at the window's top)
@@ -396,6 +425,7 @@
                                 (34'(e_lo) >= 34'(code_off) + 34'(CODE_SZ) && e_hi <= win_top));
             // the context stays out of the core, its regions as they were
             p10_out:    assert (st_b[e_ctx] != S_RUNNING && st_b[e_ctx] != S_WAITING &&
+                                st_b[e_ctx] != S_CALLING && !open_b[e_ctx] &&
                                 !(loaded && cur == e_ctx));
             p10_desc:   assert (f_ecur.stack_base == f_edesc.stack_base &&
                                 f_ecur.stack_limit == f_edesc.stack_limit &&
@@ -404,7 +434,8 @@
                                 f_ecur.globals_base == f_edesc.globals_base &&
                                 f_ecur.n_globals == f_edesc.n_globals &&
                                 f_ecur.table_base == f_edesc.table_base &&
-                                f_ecur.table_len == f_edesc.table_len);
+                                f_ecur.table_len == f_edesc.table_len &&
+                                f_ecur.n_gates == f_edesc.n_gates);
         end
         // its words: inside the image; with slots on, only where it may
         if (e_use) begin
@@ -423,7 +454,8 @@
                 2'd2: p10_globals: assert (34'(gl_b_addr) >= 34'(f_edesc.globals_base) &&
                                            34'(gl_b_addr) < 34'(f_edesc.globals_base) + 34'(f_edesc.n_globals));
                 default: p10_table: assert (34'(tb_b_addr) >= 34'(f_edesc.table_base) &&
-                                            34'(tb_b_addr) < 34'(f_edesc.table_base) + 34'(f_edesc.table_len));
+                                            34'(tb_b_addr) < 34'(f_edesc.table_base) + 34'(f_edesc.table_len) +
+                                                             34'(f_edesc.n_gates));
             endcase
         end
         // a host write to a pool carries the host's word, whatever the engine does in
@@ -449,11 +481,105 @@
         end
     end
 
+    // ---- P11 -----------------------------------------------------------------------
+    // the gate the active context's call uses, as the table pool gave it (the entry of
+    // its import, P1), and the entry a callee is to start at
+    logic [63:0] f_gate;
+    logic        f_g1;
+    always_ff @(posedge clk) if (!stall) begin
+        f_g1 <= us == U_G0 && tb_a_en;
+        if (us == U_G1) f_gate <= tb_rdata;
+    end
+    wire f_gcall = us == U_G2 || us == U_GA || us == U_GC;
+    for (genvar c = 0; c < NCTX; c++) begin : g_call
+        wire f_host = h_new && h_isctx && h_ctx_ok && h_we && hctx == CW'(c);
+        always_comb if (rst_n && f_past) begin
+            if (open_b[c]) begin
+                inv_open: assert ((st_b[c] == S_READY || st_b[c] == S_DONE) && !cl_v[c] &&
+                                  !(loaded && cur == CW'(c) && us != U_SWITCH));
+            end
+            if (cl_v[c]) begin
+                inv_from: assert (32'(cl_from[c]) < NCTX && cl_from[c] != CW'(c));
+            end
+            if (st_b[c] == S_CALLING) begin
+                inv_calling: assert (32'(cl_to[c]) < NCTX && cl_to[c] != CW'(c) &&
+                                     !(loaded && cur == CW'(c)));
+                // while its callee is live they belong together
+                if (o_run[cl_to[c]]) begin
+                    inv_link: assert (cl_v[cl_to[c]] && cl_from[cl_to[c]] == CW'(c));
+                end
+            end
+            // (g_m is a cycle old: what it says holds while the context stays open)
+            if (loaded && (us == U_GA || us == U_GC) && g_m[c] && open_b[c]) begin
+                inv_g_m: assert (tag_b[c] == g_ent[47:32] && dom_b[c] == dom_b[cur] && CW'(c) != cur);
+            end
+        end
+        always_ff @(posedge clk) if (f_past && rst_n && $past(rst_n)) begin
+            // a context with nothing to do starts by INVOKE, or by a call of its domain
+            // that names it, at the gate's entry with no frame
+            if ($past(st_b[c] == S_READY || st_b[c] == S_DONE) && st_b[c] == S_RUNNING) begin
+                p11_enter: assert ($past(f_host && h_off == R_CMD && h_wdata[7:0] == CMD_INVOKE) ||
+                                   ($past(f_enter && g_to == CW'(c) && open_b[c] &&
+                                          f_gate[63] && f_gate[47:32] == tag_b[c] &&
+                                          dom_b[cur] == dom_b[c] && st_b[cur] == S_RUNNING) &&
+                                    cur == CW'(c) && c_target == $past(f_gate[31:0]) &&
+                                    c_ret == HOST_RET && c_invoke && !c_tail &&
+                                    a.sp == 0 && a.fp == 0 && a.nloc == 0 && a.csp == 0));
+            end
+            // opened by OPEN, or by its return to the caller that waits for it
+            if (open_b[c] && !$past(open_b[c])) begin
+                p11_open: assert ($past(f_host && h_off == R_CMD && h_wdata[7:0] == CMD_OPEN) ||
+                                  $past(f_back && cur == CW'(c)));
+            end
+            // its tag and domain stay while it is open
+            if (open_b[c] && $past(open_b[c])) begin
+                p11_open_keeps: assert (tag_b[c] == $past(tag_b[c]) && dom_b[c] == $past(dom_b[c]));
+            end
+            // a caller runs again only by its own callee's return, which leaves that open
+            if ($past(st_b[c]) == S_CALLING && st_b[c] != S_CALLING) begin
+                p11_back: assert (($past(f_back && cl_from[cur] == CW'(c) && cl_to[c] == cur &&
+                                         dom_b[cur] == dom_b[c]) && st_b[c] == S_RUNNING &&
+                                   cur == CW'(c)) ||
+                                  (st_b[c] == S_HOSTCALL &&
+                                   ($past(!o_run[cl_to[c]]) ||
+                                    $past(f_host && h_off == R_CMD && h_wdata[7:0] == CMD_HALT))));
+            end
+            // it does not wait for one that has stopped
+            if (st_b[c] == S_CALLING && $past(st_b[c]) == S_CALLING) begin
+                p11_live: assert ($past(o_run[cl_to[c]]));
+            end
+        end
+        for (genvar k = 0; k < NCTX; k++) if (k != c) begin : g_two
+            always_comb if (rst_n && f_past && st_b[c] == S_CALLING && st_b[k] == S_CALLING &&
+                            o_run[cl_to[c]] && o_run[cl_to[k]]) begin
+                p11_one: assert (cl_to[c] != cl_to[k]);
+            end
+        end
+    end
+    always_comb if (rst_n && f_past) begin
+        if (f_gcall) begin
+            inv_g_ent: assert (g_ent == f_gate);
+            inv_g_n:   assert (us == U_G2 || (g_ent[63] && 16'(g_ent[51:48]) == a.hc_nargs));
+        end
+        if (us == U_G1) begin
+            inv_g1: assert (f_g1);
+        end
+        if (us == U_GC || us == U_GA) begin
+            inv_g_to: assert (us == U_GA || 32'(g_to) < NCTX);
+        end
+        if (us == U_GR) begin
+            inv_gr: assert (cl_v[cur] && 32'(cl_from[cur]) < NCTX);
+        end
+    end
+
     // ---- reachability (cover task): the proofs are not vacuous ----------------------
 `ifdef COVER_R2
     always_ff @(posedge clk) if (rst_n) begin                     // the cover_r2 task
         c_wake:   cover (n_wake);                                    // a notify that wakes
         c_park:   cover (h_park);                                    // a waiter parked
+        c_enter:  cover (f_enter);                                   // a call through a gate
+        c_shut:   cover (!stall && loaded && us == U_GA && g_m == '0);  // a gate's program is not open: the host's call
+        c_back:   cover (f_back);                                    // and its return to the caller
         c_grow:   cover (h_grow && loaded && d.mem_base == g_base &&
                          g_bytes > d.mem_bytes);                     // a grow reaches the core
     end

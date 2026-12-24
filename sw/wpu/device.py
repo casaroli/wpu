@@ -53,7 +53,7 @@ G = dict(ID=0x000, VERSION=0x004, NCTX=0x008, BUILD=0x00C, CODE_MAX=0x010, STACK
          PORT_BASE=0x074, SWAIT=0x078, NKW=0x07C, KW=0x080,
          SLOTS=0x0C0, SLOT_LEN=0x0C4, SLOT_PAD=0x0C8, SCHED_N=0x0CC, SCHED0=0x0D0,
          SCHED1=0x0D4, SLOT_AT_LO=0x0D8, SLOT_AT_HI=0x0DC, SLOT_LATE=0x0E0, SW_MAX=0x0E4,
-         PORT_DOM=0x0E8, ENGINE=0x0EC)
+         PORT_DOM=0x0E8, ENGINE=0x0EC, CALLS=0x0F0)
 # SLOTS... (VERSION 11, D-089): SLOTS [0] on, read [1] a domain runs, [7:4] the slot's
 # domain, [11:8] its index; SLOT_LEN and SLOT_PAD in cycles; SCHED_N slots a round and
 # SCHED0/1 their domains, 4 bits each; SLOT_AT the cycle the slot's grid started;
@@ -71,18 +71,23 @@ R = dict(CTX=0x00, STATE=0x08, TRAP=0x0C, TRAP_PC=0x10, CMD=0x14, CTRL=0x18, ENT
          FILL_ADDR=0x98, FILL_LEN=0x9C, SIG_LO=0xA0, SIG_HI=0xA4, STOP_LO=0xA8,
          STOP_HI=0xAC, CODE_BASE=0xC0, STACK_BASE=0xC4, CSTACK_BASE=0xC8,
          GLOBALS_BASE=0xCC, TABLE_BASE=0xD0, MEM_BASE=0xD4, DEBUG=0xD8, DBG=0xDC, GEN=0xE0,
-         WAIT_PA=0xB0, WAIT_INFO=0xB4, HC=0xB8, GROW=0xBC, DOM=0xE4, FILL_LEFT=0xE8, IMG=0xEC)
+         WAIT_PA=0xB0, WAIT_INFO=0xB4, HC=0xB8, GROW=0xBC, DOM=0xE4, FILL_LEFT=0xE8, IMG=0xEC,
+         GATES=0xF0, LINK=0xF4)
 CMD_INVOKE, CMD_RESUME, CMD_HALT, CMD_FILL, CMD_WAKE, CMD_PARK = 1, 2, 3, 4, 5, 6
 CMD_SAVE, CMD_LOAD = 7, 8                # the save engine (VERSION 12, D-093)
-S_READY, S_RUNNING, S_DONE, S_TRAPPED, S_HOSTCALL, S_HALTED, S_PREEMPTED, S_WAITING = range(8)
+# calls the core makes itself (VERSION 13, D-105): a context's GATES gates follow its table,
+# one an import from import 0 on; an OPEN context may be entered through one that names
+# its tag (LINK [31:16]). LINK reads [0] open, [1] entered and not returned, [11:8] by whom
+CMD_OPEN = 9
+S_READY, S_RUNNING, S_DONE, S_TRAPPED, S_HOSTCALL, S_HALTED, S_PREEMPTED, S_WAITING, S_CALLING = range(9)
 STATE_NAMES = ("READY", "RUNNING", "DONE", "TRAPPED", "HOSTCALL", "HALTED", "PREEMPTED",
-               "WAITING")
+               "WAITING", "CALLING")
 HC_IMPORT, HC_GROW, HC_NOTIFY = 0, 1, 2          # HC_KIND (R2: the rest of a notify)
 CTRL_STEP, CTRL_FUEL, CTRL_STOP, CTRL_YIELD = 1, 2, 4, 8
 DBG_NAMES = {1: "BRK", 2: "STEP", 3: "STOP", 4: "HALT", 5: "BREAKPOINT", 6: "WATCHPOINT",
              7: "ENTRY"}
 CORE_ID = 0x57505531
-VERSION = 12
+VERSION = 13
 IC_SPREAD = 64 << 10      # carve(): spread code bases over an instruction cache this size
 
 CAPS = ("CODE_MAX", "STACK_MAX", "CSTACK_MAX", "GLOBALS_MAX", "TABLE_MAX", "MEM_MAX")
@@ -176,11 +181,11 @@ class Transport:
         raise NotImplementedError("this transport has no DDR window for linear memory")
 
     def live(self, ctx: int) -> bool:
-        """The core's o_run bit: RUNNING, or WAITING for a notify the core delivers
-        (a wait without a timeout). A context that is not live waits for the host."""
+        """The core's o_run bit: RUNNING, WAITING for a notify the core delivers (a wait
+        without a timeout), or CALLING another context. A context that is not live waits for the host."""
         base = REG | CTX_REGS | ctx << 8
         st = self.read(base | R["STATE"])
-        return st == S_RUNNING or (st == S_WAITING and not self.read(base | R["WAIT_INFO"]) & 1)
+        return st in (S_RUNNING, S_CALLING) or (st == S_WAITING and not self.read(base | R["WAIT_INFO"]) & 1)
 
     def wait_stop(self, ctx: int, timeout_s: float) -> bool:
         """Wait until context `ctx` is not live (see `live`); False on timeout."""
@@ -569,8 +574,10 @@ class Device:
         """Stop the context and make it READY: HALT if it runs; PARK if it waits
         (since VERSION 10 only PARK, WAKE or a notify end a wait; a notify may come
         first, and then it runs again)."""
-        while (st := self.state) in (S_RUNNING, S_WAITING):
-            if st == S_RUNNING:
+        while (st := self.state) in (S_RUNNING, S_WAITING, S_CALLING):
+            if st == S_CALLING:
+                self.set("CMD", CMD_HALT)       # its call is the host's now: HOSTCALL
+            elif st == S_RUNNING:
                 self.set("CMD", CMD_HALT)
                 end = time.monotonic() + 1.0
                 while self.state == S_RUNNING:
@@ -1267,7 +1274,7 @@ class Program:
     def __init__(self, wpu: Wpu, module, imports: dict | None = None,
                  stack_slots: int = 2048, call_depth: int = 128, max_pages: int = 1,
                  ctx: int | None = None, debug: bool = True, name: str = "",
-                 share_code: bool = True, mem_of: Program | None = None):
+                 share_code: bool = True, mem_of: Program | None = None, gates: int = 0):
         if isinstance(module, (bytes, bytearray)):
             from .convert import convert
             module = convert(bytes(module))
@@ -1280,7 +1287,7 @@ class Program:
         table = table_reserve(img)
         dev.allocate({"CODE_MAX": -(-len(img.code) // 4) * 4, "STACK_MAX": stack_slots,
                       "CSTACK_MAX": call_depth, "GLOBALS_MAX": len(img.globals),
-                      "TABLE_MAX": table, "MEM_MAX": pages * PAGE},
+                      "TABLE_MAX": table + gates, "MEM_MAX": pages * PAGE},
                      code_key=hashlib.sha256(bytes(img.code)).digest() if share_code else None,
                      mem_of=mem_of.dev if mem_of is not None else None)
         mctx = Context(dataclasses.replace(img, start=None), imports=self.host,

@@ -9,7 +9,7 @@
 //! complete the writes and invalidate the cache, before RESUME. If the buffer does
 //! not drain in time (other contexts keep storing), that call uses the host port.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -89,6 +89,8 @@ struct Shared {
     images_at: u32,
     /// code regions shared by contexts running the same code: code -> (base, users)
     code: HashMap<Arc<[u8]>, (u32, u32)>,
+    /// the tags of the programs that others may call through gates (D-105)
+    tags: BTreeSet<u16>,
 }
 
 /// Context swapping (D-072, D-087): a program gives its contexts to waiting ones when
@@ -113,8 +115,8 @@ const DBG_HALT: u32 = 4;
 
 /// Registers a parked program keeps (D-072), written back in this order after the
 /// region bases (a base clears its limit, so limits come after).
-const PARK_REGS: [u32; 30] = [
-    r::CODE_LEN, r::STACK_LIM, r::CSTACK_LIM, r::N_GLOBALS, r::TABLE_LEN, r::MEM,
+const PARK_REGS: [u32; 31] = [
+    r::CODE_LEN, r::STACK_LIM, r::CSTACK_LIM, r::N_GLOBALS, r::TABLE_LEN, r::GATES, r::MEM,
     r::CTRL, r::ENTRY, r::PC, r::FP, r::NLOC, r::SP, r::CSP, r::RET_LO, r::RET_HI,
     r::FUEL_LO, r::FUEL_HI, r::CYC_LO, r::CYC_HI, r::SIG_LO, r::SIG_HI, r::STOP_LO, r::STOP_HI,
     r::HC_KIND, r::HC_IDX, r::HC_NARGS, r::HC_NRES, r::CAP_LO, r::CAP_HI, r::DEBUG,
@@ -420,7 +422,7 @@ impl Wpu {
             .map(|(i, &s)| Pool { size: s, align: match i { P_CODE => 4, P_MEM => PAGE as u32, _ => 1 }, used: vec![] })
             .collect();
         Ok(Wpu { nctx, caps, t, sh: Mutex::new(Shared { pools, images: Pool { size: 0, align: PAGE as u32, used: vec![] },
-                                                     images_at: 0, code: HashMap::new() }), irq: Default::default(),
+                                                     images_at: 0, code: HashMap::new(), tags: BTreeSet::new() }), irq: Default::default(),
                  port: Mutex::new(()), swait: Mutex::new(0),
                  kw: Mutex::new(Kw { waits: Vec::new(), regs: vec![None; nkw as usize], shown: 0,
                                      quota: nkw as usize }),
@@ -714,11 +716,28 @@ pub struct Limits {
     /// the program's domain in the core's slots (VERSION 11; 0 without them): every
     /// context it takes gets it before anything else (its fills run in its slots)
     pub dom: u8,
+    /// room for the gates of its imports 0 to `gates` - 1, after its table (VERSION 13,
+    /// D-105); `Program::set_gates` writes them
+    pub gates: u32,
 }
+
+/// A gate: the function of another program that import `import` stands for, which the
+/// core calls itself while that program is resident and idle (docs/core.md).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Gate {
+    pub import: u32,
+    pub entry: u32,
+    pub tag: u16,
+    pub nargs: u32,
+}
+
+/// Gates a program has, at most (the register GATES), and arguments of a call through one.
+pub const MAX_GATES: u32 = 63;
+pub const MAX_GATE_ARGS: usize = 15;
 
 impl Default for Limits {
     fn default() -> Self {
-        Limits { stack_slots: 4096, call_depth: 512, max_pages: 64, dom: 0 } // D-088
+        Limits { stack_slots: 4096, call_depth: 512, max_pages: 64, dom: 0, gates: 0 } // D-088
     }
 }
 
@@ -791,6 +810,25 @@ pub struct Program {
     left: Option<LeftIn>,
     /// the result types of the call it is in
     returns: Vec<u8>,
+    /// its gates' number (after the table), and the tag others' gates name it by (D-105)
+    gates: u32,
+    tag: Option<u16>,
+    /// the core may enter it through a gate (OPEN), as far as the manager knows: since
+    /// then it may have been entered
+    opened: bool,
+    /// a caller entered it through a gate, and stopped before it returned: the call goes
+    /// on as an ordinary one (`call_index`)
+    entered: Option<Entered>,
+}
+
+/// How far a call through a gate was when the manager took it over.
+#[derive(Debug, PartialEq)]
+enum Entered {
+    /// stopped in a host call, or halted: as the context says
+    Stopped,
+    /// returned; its result, if it has one, in the low bits
+    Done(u64),
+    Trapped { code: u32, pc: u32 },
 }
 
 /// What a new thread of a program takes from the one that spawns it (R2): the
@@ -943,8 +981,10 @@ impl Program {
         // the most it can grow to: a buffer of its own (D-070) or a region of the window
         let region_pages = if img.memory.is_some() { max_pages } else { 0 };
         let code_len = (img.code.len() as u32).div_ceil(4) * 4;
+        // (gates begin where the table ends: a table that may grow leaves no room)
+        let gates = if table_reserve(&img) > img.table_size.unwrap_or(0) { 0 } else { lim.gates.min(MAX_GATES) };
         let mut sizes = [code_len, lim.stack_slots, lim.call_depth, img.globals.len() as u32,
-                         table_reserve(&img),
+                         table_reserve(&img) + gates,
                          u32::try_from(region_pages as u64 * PAGE).map_err(|_| "memory too large")?];
         if let Some((seed, _, _)) = &thread {
             sizes[P_MEM] = seed.mem_bytes;
@@ -958,7 +998,8 @@ impl Program {
                               t_go: None, t_stop: None, t_res: None, cyc_go: 0,
                               group: None, slot: 0, shared_mem: thread.is_some(), mem_seen: 0,
                               spawn_idx: None, dom: lim.dom, realloc: None, nested: false,
-                              above: false, left: None, returns: Vec::new() };
+                              above: false, left: None, returns: Vec::new(), gates, tag: None, opened: false,
+                              entered: None };
         p.realloc = p.img.component.as_ref().and_then(|c| c.realloc).and_then(|i| p.img.func(i)).map(|f| f.0);
         if ctx >= wpu.nctx {
             return Err(format!("no context {ctx} (the WPU has {})", wpu.nctx));
@@ -1005,6 +1046,10 @@ impl Program {
         let tw: Vec<u64> = table.iter().map(|&(pc, tid)| pc as u64 | (tid as u64) << 32).collect();
         p.wr64_block(p.region(P_TABLE), &tw);
         p.set(r::TABLE_LEN, table.len() as u32);
+        if gates > 0 {
+            p.wr64_block(p.region(P_TABLE) + 8 * table.len() as u32, &vec![0; gates as usize]);
+            p.set(r::GATES, gates);
+        }
         if p.shared_mem {
             // a thread: the memory is shared and set up (its size is the program's;
             // `go` raises it if a thread grows it meanwhile)
@@ -1132,6 +1177,9 @@ impl Program {
             g.hold(self.slot, None);
         }
         let Some(key) = self.code_key.take() else { return };
+        if let Some(t) = self.tag.take() {
+            self.wpu.sh.lock().unwrap().tags.remove(&t);
+        }
         if self.parked.take().is_some() {
             // swapped out: its block-RAM regions are already free and the context is
             // someone else's; only code and memory remain
@@ -1193,6 +1241,7 @@ impl Program {
         self.set(r::CAP_LO, 0);
         self.set(r::CAP_HI, 0);
         self.set(r::DEBUG, 0);
+        self.set(r::LINK, 0);
     }
 
     /// The context ready for a new holder: a poke of it was for the last one (a
@@ -1245,6 +1294,7 @@ impl Program {
             return Err("already parked".into());
         }
         self.tlog(format_args!("park"));
+        self.settle()?;
         let st = self.reg(r::STATE);
         let state = match st {
             S_HALTED | S_PREEMPTED => S_HALTED,
@@ -1260,7 +1310,7 @@ impl Program {
         let get = |o: u32| regs.iter().find(|x| x.0 == o).map_or(0, |x| x.1) as usize;
         // a host call's arguments sit above SP, its results go there
         let top = get(r::SP) + if state == S_HOSTCALL { get(r::HC_NARGS).max(get(r::HC_NRES)) } else { 0 };
-        let n = [top, get(r::CSP), get(r::N_GLOBALS), get(r::TABLE_LEN)];
+        let n = [top, get(r::CSP), get(r::N_GLOBALS), get(r::TABLE_LEN) + get(r::GATES)];
         // the regions: by the save engine into the program's image (VERSION 12), or
         // through the port into the manager's memory if it has no image
         pk.seen = swap_check().then(|| {
@@ -1342,6 +1392,9 @@ impl Program {
         }
         for &(o, v) in &pk.regs {
             self.set(o, v);
+        }
+        if let Some(t) = self.tag {
+            self.set(r::LINK, (t as u32) << 16);
         }
         // the regions: from the image by the engine, as many slots as the registers
         // just restored say (as at the save); else (no image) through the port
@@ -1461,7 +1514,8 @@ impl Program {
         let t = &self.wpu.t;
         while t.read(REG | g::MCACHE) & 1 == 0 {}
         let top = (self.reg(r::SP) + self.reg(r::HC_NARGS).max(self.reg(r::HC_NRES))).min(self.reg(r::STACK_LIM));
-        let n = [top, self.reg(r::CSP).min(self.reg(r::CSTACK_LIM)), self.reg(r::N_GLOBALS), self.reg(r::TABLE_LEN)];
+        let n = [top, self.reg(r::CSP).min(self.reg(r::CSTACK_LIM)), self.reg(r::N_GLOBALS),
+                 self.reg(r::TABLE_LEN) + self.reg(r::GATES)];
         let mut off = self.image.map_or(0, |x| x.0);
         n.map(|k| {
             let mut b = vec![0u8; 8 * k as usize];
@@ -1546,9 +1600,94 @@ impl Program {
         }
     }
 
+    // ------------------------------------------- calls through gates (D-105)
+    /// A tag of its own among the live programs, for others' gates to name it by.
+    pub fn give_tag(&mut self) -> Result<u16, String> {
+        if let Some(t) = self.tag {
+            return Ok(t);
+        }
+        let mut sh = self.wpu.sh.lock().unwrap();
+        let t = (1..=u16::MAX).find(|t| !sh.tags.contains(t)).ok_or("no tag left")?;
+        sh.tags.insert(t);
+        drop(sh);
+        self.tag = Some(t);
+        if !self.is_parked() {
+            self.set(r::LINK, (t as u32) << 16);
+        }
+        Ok(t)
+    }
+
+    /// Write its gates, before it runs: those with room (`Limits::gates`).
+    pub fn set_gates(&mut self, gates: &[Gate]) {
+        let at = self.region(P_TABLE) + 8 * self.img.table_size.unwrap_or(0);
+        for g in gates.iter().filter(|g| g.import < self.gates && g.nargs as usize <= MAX_GATE_ARGS) {
+            let e = g.entry as u64 | (g.tag as u64) << 32 | (g.nargs as u64) << 48 | 1 << 63;
+            self.wr64_block(at + 8 * g.import, &[e]);
+        }
+    }
+
+    /// Its own gates, usable or not: a function that may not leave the program
+    /// (cabi_realloc) runs without them.
+    fn use_gates(&self, on: bool) {
+        if self.gates > 0 {
+            self.set(r::GATES, if on { self.gates } else { 0 });
+        }
+    }
+
+    /// Resident and idle: the core may enter it through a gate. Whatever the manager
+    /// writes to its context after this shuts it.
+    pub fn open(&mut self) {
+        if self.tag.is_some() && !self.is_parked() && self.left.is_none() && self.entered.is_none() {
+            self.set(r::CMD, CMD_OPEN);
+            self.opened = true;
+        }
+    }
+
+    /// If the core entered it through a gate since it was opened and it has not
+    /// returned to its caller: stop it, and keep what the call came to for
+    /// `call_index`. Its caller waits in an ordinary host call by then.
+    pub fn settle(&mut self) -> Result<(), String> {
+        if !std::mem::take(&mut self.opened) || self.is_parked() {
+            return Ok(());
+        }
+        if self.reg(r::LINK) & 2 == 0 {
+            // never entered, or every call returned, the last one leaving it DONE: idle
+            // again, and shut
+            self.set(r::STATE, S_READY);
+            return Ok(());
+        }
+        let end = Instant::now() + Duration::from_secs(1);
+        while crate::transport::live(&*self.wpu.t, self.ctx) {
+            // (again each time: the core drops a HALT that loses to another stop)
+            self.set(r::CMD, CMD_HALT);
+            self.wpu.wait_stop(self.ctx, HALT_WAIT);
+            self.wpu.unpoke(self.ctx);
+            if Instant::now() > end {
+                return Err(format!("context {}: a call through a gate does not stop", self.ctx));
+            }
+        }
+        self.generation = self.reg(r::GEN);
+        self.entered = Some(match self.reg(r::STATE) {
+            S_DONE => {
+                let mut v = [0u64];
+                self.rd64_into(self.region(P_STACK), &mut v);
+                self.set(r::STATE, S_READY);
+                Entered::Done(v[0])
+            }
+            S_TRAPPED => {
+                let (code, pc) = (self.reg(r::TRAP), self.reg(r::TRAP_PC));
+                self.set(r::STATE, S_READY);
+                Entered::Trapped { code, pc }
+            }
+            _ => Entered::Stopped,
+        });
+        Ok(())
+    }
+
     /// The composition is over: a call the program was left in will not go on.
     pub fn abandon(&mut self) {
         self.left = None;
+        self.entered = None;
         self.returned();
     }
 
@@ -1602,6 +1741,7 @@ impl Program {
             return Err("a value needs memory of a program without cabi_realloc".into());
         };
         let mut at = Vec::with_capacity(reqs.len());
+        self.use_gates(false);
         for req in reqs {
             self.nested = true; // (it may not call out, as in a host call)
             let a = [0, 0, req >> 32, req & 0xFFFF_FFFF];
@@ -1612,6 +1752,7 @@ impl Program {
                 o => return Ok(o),
             }
         }
+        self.use_gates(true);
         Ok(Outcome::Done(at))
     }
 
@@ -1723,6 +1864,17 @@ impl Program {
         if args.len() != ft.params.len() {
             return Err(format!("function {idx} takes {} arguments", ft.params.len()));
         }
+        if let Some(e) = self.entered.take() {
+            // it is in this call already: its caller made it through a gate, and then
+            // one of the two stopped
+            self.returns.clone_from(&ft.results);
+            self.t_go = None;
+            return match e {
+                Entered::Stopped => self.until_done(host),
+                Entered::Done(v) => Ok(Outcome::Done(self.returns.iter().take(1).map(|t| v & vmask(*t)).collect())),
+                Entered::Trapped { code, pc } => Ok(Outcome::Trap { code, pc }),
+            };
+        }
         let a: Vec<u64> = args.iter().zip(&ft.params).map(|(v, t)| v & vmask(*t)).collect();
         self.wr64_block(self.region(P_STACK), &a);
         self.set(r::SP, a.len() as u32);
@@ -1791,7 +1943,7 @@ impl Program {
                 if halting || host.cancelled() {
                     // again every tick: a HALT (or a waiter's PARK) the core dropped
                     match st {
-                        S_RUNNING => self.set(r::CMD, CMD_HALT),
+                        S_RUNNING | S_CALLING => self.set(r::CMD, CMD_HALT),
                         S_WAITING => {
                             let (t, rb, gn) = (self.wpu.t.clone(), self.rbase, self.generation);
                             self.wpu.with_swait(self.ctx, || t.write(rb | r::CMD, CMD_PARK | gn << 16));
@@ -1951,6 +2103,7 @@ impl Program {
         };
         let keep = KEEP.map(|o| self.reg(o));
         let mut at = Results::zeros(reqs.len());
+        self.use_gates(false);
         for (at, req) in at.iter_mut().zip(reqs) {
             let mut v = [0u64];
             self.nested = true;
@@ -1961,6 +2114,7 @@ impl Program {
             }
             *at = v[0] & 0xFFFF_FFFF;
         }
+        self.use_gates(true);
         Ok(Ok(at))
     }
 
@@ -2473,7 +2627,7 @@ pub fn stop_ctx(t: &dyn Transport, ctx: u32) -> bool {
     loop {
         match t.read(a | r::STATE) {
             S_READY => return true,
-            S_RUNNING => t.write(a | r::CMD, CMD_HALT),
+            S_RUNNING | S_CALLING => t.write(a | r::CMD, CMD_HALT),
             S_WAITING => {
                 let gn = t.read(a | r::GEN);
                 t.write(a | r::CMD, CMD_PARK | gn << 16);

@@ -835,7 +835,7 @@ class FuncConverter:
                 self.pop_vals(t.params, off)
                 if self.live():
                     if f < m.n_imported_funcs:
-                        self.c.call_import(f, t, off)
+                        self.c.call_import(f, t, off, self.fidx)
                     else:
                         pc = e.emit("CALL", off, b=0)
                         self.c.call_fixups.append((pc, f))
@@ -1077,7 +1077,7 @@ class FuncConverter:
             n = len(t.params)
             k = len(t.results)
             if op == 0x12 and f < m.n_imported_funcs:
-                self.c.call_import(f, t, off)
+                self.c.call_import(f, t, off, self.fidx)
                 e.emit("RETURN", off, k=k)
             elif op == 0x12 and n <= 15:
                 self.c.call_fixups.append((e.emit("RETURN_CALL", off, k=n, b=0), f))
@@ -1368,12 +1368,16 @@ class FuncConverter:
 
 class Converter:
     def __init__(self, data: bytes, debug: bool = False, permissive: bool = False,
-                 host_float: bool = False, natives: dict[int, tuple[str, int]] | None = None):
+                 host_float: bool = False, natives: dict[int, tuple[str, int]] | None = None,
+                 guards: dict[int, int] | None = None):
+        # guards: import index -> the function every other one calls in its place (it
+        # calls the import and checks what comes back, compose.py)
         self.data = data
         self.host_float = host_float
         self.permissive = permissive
         self.m = parse(data, permissive)
         self.natives = self.native_globals(natives or {})
+        self.guards = guards or {}
         self.e = Emitter()
         self.debug = debug
         self.type_ids: dict[tuple, int] = {}
@@ -1403,10 +1407,13 @@ class Converter:
             out[i] = ("GLOBAL_GET" if kind == "context.get" else "GLOBAL_SET"), g
         return out
 
-    def call_import(self, i: int, t: FuncType, off: int | None) -> None:
-        """A call of import i, its arguments on the stack."""
+    def call_import(self, i: int, t: FuncType, off: int | None, by: int | None = None) -> None:
+        """A call of import i, its arguments on the stack, in function `by`."""
         n, k = len(t.params), len(t.results)
-        if i in self.natives:
+        if self.guards.get(i, by) != by:
+            pc = self.e.emit("CALL", off, b=0)
+            self.call_fixups.append((pc, self.guards[i]))
+        elif i in self.natives:
             self.e.emit(self.natives[i][0], off, b=self.natives[i][1])
         elif i < MORE_IMPORT:
             self.e.emit("HOSTCALL", off, b=i, a=n, k=k)

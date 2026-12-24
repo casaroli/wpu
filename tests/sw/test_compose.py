@@ -52,6 +52,74 @@ def test_same_memory(seed, tmp_path):
 
 
 @needs_tools
+@pytest.mark.parametrize("seed", range(12))
+def test_values(seed, tmp_path):
+    """Functions of values only (the core may call them itself, D-105): both memories
+    as under Wasmtime, and every import but the hash's made direct."""
+    data = cc.values(seed, tmp_path)
+    assert all(im.direct for p in compose.link(data).progs for im in p.imports if im.kind == "call")
+    rc, r = run(data)
+    assert rc == 1
+    h = int.from_bytes(r.parts[-1].mem.read(0, 4), "little")
+    assert run(cc.values(seed, tmp_path, h))[0] == 0
+    p = wasmtime(tmp_path / "both.wasm")
+    assert p.returncode == 0, p.stderr
+
+
+@needs_tools
+def test_chain(tmp_path):
+    """Three programs, each calling the one before it."""
+    rc, r = run(cc.chain(tmp_path))
+    assert rc == 1 and r.calls == 360
+    h = int.from_bytes(r.parts[-1].mem.read(0, 4), "little")
+    assert run(cc.chain(tmp_path, h))[0] == 0
+    p = wasmtime(tmp_path / "both.wasm")
+    assert p.returncode == 0, p.stderr
+
+
+@needs_tools
+def test_values_bad(tmp_path):
+    data = cc.values(1, tmp_path, bad=True)
+    with pytest.raises(TrapError):
+        run(data)
+    assert wasmtime(tmp_path / "both.wasm").returncode not in (0, 1)
+
+
+def test_normal():
+    """The code that makes a core value what the ABI makes of it (compose._normal), for
+    random bits of every type: as canon.py lifts and lowers them, NaNs too."""
+    from wpu import canon
+    from wpu.convert import Converter
+    from wpu.model import Context
+    r = random.Random(3)
+    types = [*cc.VALUES, *(cc._typed((k, n)) for k in ("flags", "enum") for n in (1, 5, 8, 16, 31, 32, 257)
+                           if k == "enum" or n <= 32)]
+    leb = compose._leb
+    for t in types:
+        v, = compose._values(t)
+        f, = canon.flat(t)
+        code = compose._normal(v, 0) or b"\x20\0"
+        body = b"\0" + code + b"\x0b"
+        sec = [(1, b"\x01\x60\x01" + bytes([f]) + b"\x01" + bytes([f])), (3, b"\x01\0"), (7, b"\x01\x01f\0\0"),
+               (10, b"\x01" + leb(len(body)) + body)]
+        img = Converter(b"\0asm\x01\0\0\0" + b"".join(bytes([i]) + leb(len(b)) + b for i, b in sec)).run()
+        n = 64 if f in (compose.I64, 0x7C) else 32
+        cases = [r.getrandbits(n) >> r.randrange(n) for _ in range(60)]
+        cases += [0, 1, (1 << n) - 1, 0x7F80_0001, 0x7FF0_0000_0000_0001 % (1 << n), 0xD7FF, 0xD800, 0xDFFF, 0xE000,
+                  0x10_FFFF, 0x11_0000, 255, 256, 257, 0xFFC0_0000]
+        for x in cases:
+            try:
+                want = canon._lower_flat(None, t, canon._lift_flat(None, t, iter([x])))[0]
+            except canon.AbiTrap:
+                want = None
+            try:
+                got = Context(img).invoke("f", [x])[0]
+            except TrapError:
+                got = None
+            assert got == want, (t, hex(x))
+
+
+@needs_tools
 def test_resource(tmp_path):
     data = wat((HERE / "compose_resource.wat").read_text())
     (tmp_path / "r.wasm").write_bytes(data)

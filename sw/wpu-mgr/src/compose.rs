@@ -28,10 +28,10 @@ use crate::wasi::Wasi;
 use crate::wasi2::{Lower, ResDef, Served};
 use crate::wasi3::{self, Builtin};
 use crate::worker::{BrokerMem, Slice, SliceMem};
-use crate::wpu::{Host, HostResult, Mem, Outcome, Program, Results, Seed};
+use crate::wpu::{Host, HostResult, MAX_GATE_ARGS, MAX_GATES, Mem, Outcome, Program, Results, Seed};
 
 pub const MAGIC: &[u8; 4] = b"WPUC";
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 /// Programs in a composition, at most: each holds a memory of its own
 pub const MAX_PROGS: usize = 16;
 
@@ -64,7 +64,19 @@ pub struct Callee {
     pub slots: usize,
     /// the caller lowers it async
     pub async_: bool,
+    /// it takes and gives values only, and checks them itself (the converter's wrapper):
+    /// the core may call it with nobody in between (D-105)
+    pub direct: bool,
     pub ty: Func,
+}
+
+/// Import `import` of a program: function `func` of program `prog`, called by the core
+/// itself when it can.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Direct {
+    pub import: u32,
+    pub prog: usize,
+    pub func: u32,
 }
 
 pub struct Prog {
@@ -120,11 +132,12 @@ impl Composition {
                         let (prog, func) = (c.u32()? as usize, c.u32()?);
                         let (post, callback) = (opt(c.u32()?), opt(c.u32()?));
                         let (slots, async_, is_async) = (c.u8()? as usize, c.u8()? != 0, c.u8()? != 0);
+                        let direct = c.u8()? != 0;
                         let ty = Func { async_: is_async, ..Func::parse(&mut c, nres)? };
                         if prog >= i {
                             return Err("a program calls one instantiated after it".into());
                         }
-                        Target::Call(Box::new(Callee { prog, func, post, callback, slots, async_, ty }))
+                        Target::Call(Box::new(Callee { prog, func, post, callback, slots, async_, direct, ty }))
                     }
                     2 => Target::New(rid(&mut c)?),
                     3 => Target::Rep(rid(&mut c)?),
@@ -216,6 +229,22 @@ impl Composition {
             .filter(|(_, t)| !matches!(t, Target::Wasi(None) | Target::Core | Target::Host { f: None, .. })).map(|(k, _)| k as u32).collect()
     }
 
+    /// Program `i`'s calls the core may make itself: those the converter says take and
+    /// give values only, of the same core type on both sides. None in a WASI 0.3
+    /// program, whose calls are tasks.
+    pub fn direct(&self, i: usize) -> Vec<Direct> {
+        let p = &self.progs[i];
+        let ty = |k: u32| p.img.imports.iter().find(|m| m.wasm_index == k).and_then(|m| p.img.types.get(m.type_id as usize));
+        p.imports.iter().enumerate().take(MAX_GATES as usize).filter_map(|(k, t)| match t {
+            Target::Call(c) if self.task.is_none() && c.direct && !c.async_ && c.callback.is_none() && c.post.is_none() => {
+                let (a, b) = (ty(k as u32)?, self.progs[c.prog].img.func(c.func)?.1);
+                (a.params == b.params && a.results == b.results && a.params.len() <= MAX_GATE_ARGS && a.results.len() <= 1)
+                    .then_some(Direct { import: k as u32, prog: c.prog, func: c.func })
+            }
+            _ => None,
+        }).collect()
+    }
+
     /// The WASI imports, as `Wasi::bind_names` takes them: index | program << 16.
     pub fn wasi_names(&self) -> Vec<(u32, String)> {
         self.progs.iter().enumerate().flat_map(|(i, p)| p.imports.iter().enumerate().filter_map(move |(k, t)| match t {
@@ -267,15 +296,17 @@ pub struct CompHost {
     cur: usize,
     /// how a callee ended, if not by returning: the end of them all
     end: Option<Outcome>,
-    /// calls between programs
+    /// calls between programs, but those the core made itself
     pub calls: u64,
+    /// each program's calls that the core makes when it can (D-105)
+    direct: Vec<Vec<Direct>>,
 }
 
 impl CompHost {
-    pub fn new(base: ClientHost, progs: Vec<Program>) -> CompHost {
+    pub fn new(base: ClientHost, progs: Vec<Program>, direct: Vec<Vec<Direct>>) -> CompHost {
         CompHost { base, rest: RefCell::new(Rest { progs: progs.into_iter().map(|p| Some(Box::new(p))).collect(),
                                                    up: Vec::new() }),
-                   cur: 0, end: None, calls: 0 }
+                   cur: 0, end: None, calls: 0, direct }
     }
 
     /// Run `f` on program `i`, which does not run, in a context.
@@ -289,6 +320,9 @@ impl CompHost {
             Ok(true) => {
                 let r = f(&mut p, self);
                 p.returned();
+                if let Ok(Outcome::Done(_)) = r {
+                    p.open();
+                }
                 r
             }
             Ok(false) => Ok(Outcome::Halted),
@@ -435,16 +469,28 @@ impl CompHost {
         r
     }
 
-    pub fn give_rest(&mut self) {
+    /// The contexts of the programs that do not run, given back; false: one could not
+    /// be (it is still held).
+    pub fn give_rest(&mut self) -> bool {
         let (rest, base) = (&self.rest, &mut self.base);
-        if let Err(e) = rest.borrow_mut().give_all(&mut |c| base.give_back(c, false)) {
+        let r = rest.borrow_mut().give_all(&mut |c| base.give_back(c, false));
+        if let Err(e) = &r {
             eprintln!("wpu-mgrd: a composition's program not swapped out: {e}");
         }
+        r.is_ok()
     }
 }
 
 impl Host for CompHost {
     fn call(&mut self, idx: u32, args: &[u64], mem: &mut Mem) -> HostResult {
+        if let Some(d) = self.direct.get(self.cur).and_then(|d| d.iter().find(|d| d.import == idx)) {
+            // the core may have made the call, and one of the two stopped since: the
+            // callee stands still while the client is asked, as in any call
+            if let Some(p) = self.rest.borrow_mut().progs[d.prog].as_mut()
+                && let Err(e) = p.settle() {
+                return HostResult::Fail(e);
+            }
+        }
         self.go(Req::Call(idx, args), Some(mem))
     }
     fn resume(&mut self, at: &[u64], mem: &mut Mem) -> HostResult {
@@ -468,7 +514,9 @@ impl Host for CompHost {
             if let Some(c) = self.base.take_now() {
                 return Some(c);
             }
-            self.give_rest();
+            if !self.give_rest() {
+                return None; // (waiting with a context held could be for ever: the end)
+            }
         }
         self.base.take()
     }

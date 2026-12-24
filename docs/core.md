@@ -259,7 +259,7 @@ one-word loads and stores**, from 1.10 (fib_iter -O2) to 2.52 (fib_iter -O0). M4
 needed about 10.8. Fast calls and returns: **1.41**, fib_rec -O2 1.23 (from 1.66). Loads and stores
 continuing in the pipeline: **1.26**, sha256 -O2 1.06, sha256 -O0 1.22.
 
-## 3. Host port and register map (VERSION 12)
+## 3. Host port and register map (VERSION 13)
 
 A 32-bit request/acknowledge bus. The host holds `h_valid` until `h_ready`; on the
 board the AXI-Lite shell wraps it (M3). Address bits [27:24] select the region:
@@ -271,7 +271,7 @@ board the AXI-Lite shell wraps it (M3). Address bits [27:24] select the region:
 | `0x200_0000` | operand-stack pool (slot i at 8·i, low word first) |
 | `0x300_0000` | call-stack pool |
 | `0x400_0000` | globals pool |
-| `0x500_0000` | table pool (`{16'b0, type_id[15:0], entry_pc[31:0]}`; null = pc `0xFFFFFFFF`) |
+| `0x500_0000` | table pool (`{16'b0, type_id[15:0], entry_pc[31:0]}`; null = pc `0xFFFFFFFF`; a context's gates after its table, below) |
 | `0x800_0000`–`0xFFF_FFFF` | linear memory: 128 MiB of the DDR window from PORT_BASE, through the cache; bytes; 32-bit little-endian words |
 
 Pool addresses are **physical**: the manager adds the context's base
@@ -287,7 +287,7 @@ port between two of the fill's words.
 | Offset | Register | | Offset | Register |
 |---|---|---|---|---|
 | 0x000 | ID `0x57505531` ("WPU1") | | 0x030 | QUANTUM (instructions per slice, rw) |
-| 0x004 | VERSION (12 = the save engine and PORT_DOM, D-093; 11 = domains and the core's slots, D-089, D-092; 10 = R2 complete: PARK, grow by region, the notify filter, D-081; 9 = atomics, WAITING, wait/notify, D-075, D-076; 8 = R1) | | 0x034 | CUR (context in the core) |
+| 0x004 | VERSION (13 = calls through gates, D-105; 12 = the save engine and PORT_DOM, D-093; 11 = domains and the core's slots, D-089, D-092; 10 = R2 complete: PARK, grow by region, the notify filter, D-081; 9 = atomics, WAITING, wait/notify, D-075, D-076; 8 = R1) | | 0x034 | CUR (context in the core) |
 | 0x008 | NCTX | | 0x038/03C | STATES0/1: 4 bits per context |
 | 0x00C | BUILD (git hash of the bitstream) | | 0x040 | FENCE (accesses the fence blocked; must stay 0) |
 | 0x010–0x024 | CODE/STACK/CSTACK/GLOBALS/TABLE/MEM_MAX (pool sizes; MEM_MAX: DDR window below the code area) | | 0x044 | SWITCHES |
@@ -332,6 +332,8 @@ port between two of the fill's words.
 | | | | 0x0E4 | DOM (VERSION 11): the context's domain, 4 bits (reset 0); written as the other registers, while it is not RUNNING or in the core |
 | | | | 0x0E8 | FILL_LEFT (VERSION 11, read): bytes left of the context's fill |
 | | | | 0x0EC | IMG (VERSION 12): the context's image for the save engine, a window offset (8-byte aligned; reset 0); written as DOM |
+| | | | 0x0F0 | GATES (VERSION 13): how many gates follow the context's table in the table pool, 6 bits, one for each import from import 0 on; clamped to the pool, cleared by a TABLE_BASE write |
+| | | | 0x0F4 | LINK (VERSION 13): [31:16] the context's tag (rw), which gates name it by; read [0] open, [1] entered through a gate and not returned to its caller, [11:8] that caller's context |
 
 Writes to a context's registers (and commands other than HALT) are ignored while
 it is RUNNING or in the core, or (VERSION 12) while the save engine copies it, but GROW, which the core takes in any state (it waits
@@ -345,7 +347,7 @@ context saved in a host call, D-072: RESUME then completes the call from HC_NRES
 for one the core stopped in). HC_KIND/IDX/NARGS/NRES are writable for that.
 
 **States:** READY 0, RUNNING 1, DONE 2, TRAPPED 3, HOSTCALL 4, HALTED 5, PREEMPTED 6,
-WAITING 7 (R2).
+WAITING 7 (R2), CALLING 8 (VERSION 13: in a call the core made itself, below).
 
 **Commands** (write to a context's CMD):
 
@@ -356,8 +358,39 @@ WAITING 7 (R2).
 | 3 HALT | Stop after the current instruction (→ HALTED); works without the debug capability. Since VERSION 11 at once for a RUNNING context that is not in the core and not loading (→ HALTED; one RUNNING since a RESUME from HOSTCALL goes back to HOSTCALL, its results still to push, with DBG HALT: a host call proper stops with DBG 0, so the manager does not answer it twice, and a RESUME pushes the results), so the manager can stop a context outside its domain's slots |
 | 4 FILL | Zero FILL_LEN bytes of the context's linear memory from FILL_ADDR (must lie within MEM), one word per cycle in the background; acknowledged at once. The manager uses it at instantiation, for `memory.grow` and when a context is released. Since VERSION 11 each context has a fill of its own: ignored while the context's own runs (FILL_LEFT ≠ 0); no context whose MEM_BASE is a filling region's is loaded meanwhile (they wait, nothing else does); with slots on a fill runs only in the run windows of the domain its context had at the FILL, so one domain's fill never holds another's (the engine takes a word of the lowest context's fill of the slot's domain) |
 | 5 WAKE | Only with the current GEN in [31:16], from WAITING: the context runs on after its wait (a timeout: the manager first writes 2 over the result at stack[SP−1]; a notify the manager finishes: the result stays 0) |
-| 7 SAVE, 8 LOAD | VERSION 12 (D-093). The save engine copies the context's pool regions to its image (IMG, in DDR) or back: the stack's slots 0 to SP + the larger of HC_NARGS and HC_NRES (a host call's arguments and results above SP), the call stack's 0 to CSP, all N_GLOBALS globals and TABLE_LEN table entries, each at most its limit, in that order, a slot as two words, low first; LOAD takes as many as the context's registers say then (the manager restores them first). One copy at a time (ENGINE), of a context that is neither RUNNING nor WAITING nor in the core, and only if the image lies in the window out of the code area (below it, or above it as linear memory may); ignored otherwise. The context is busy until the copy ends (its registers and commands are ignored). The engine goes through the memory cache's port b, after the host's accesses and before the fill's words, a word every two cycles or so; with slots on it takes words only while slots are off, in a pad once the switch is done, or in the run window of its context's domain, so it never takes another domain's time. A slot's domain starts only once no host or engine word is in the cache and the write buffer is drained |
+| 7 SAVE, 8 LOAD | VERSION 12 (D-093). The save engine copies the context's pool regions to its image (IMG, in DDR) or back: the stack's slots 0 to SP + the larger of HC_NARGS and HC_NRES (a host call's arguments and results above SP), the call stack's 0 to CSP, all N_GLOBALS globals and TABLE_LEN table entries (and, VERSION 13, the GATES gates after them), each at most its limit, in that order, a slot as two words, low first; LOAD takes as many as the context's registers say then (the manager restores them first). One copy at a time (ENGINE), of a context that is neither RUNNING nor WAITING nor in the core, and only if the image lies in the window out of the code area (below it, or above it as linear memory may); ignored otherwise. The context is busy until the copy ends (its registers and commands are ignored). The engine goes through the memory cache's port b, after the host's accesses and before the fill's words, a word every two cycles or so; with slots on it takes words only while slots are off, in a pad once the switch is done, or in the run window of its context's domain, so it never takes another domain's time. A slot's domain starts only once no host or engine word is in the cache and the write buffer is drained |
 | 6 PARK | VERSION 10. Only with the current GEN in [31:16], from WAITING, and only if a notify on the wait's address reaches the host from then on (the address in the filter, KW, or the context's SWAIT bit set): HALTED, with WAIT_PA and WAIT_INFO kept; RESUME continues after the wait, in this context or, restored, another. Decided against a notify in the same cycle (the notify waits it out), so STATE read after it says which came first: HALTED, parked; WAITING, the address is not covered; anything else, woken |
+
+| 9 OPEN | VERSION 13. A READY or DONE context may be entered through a gate from now on, until anything else is written to its registers or its CMD |
+
+**Calls through gates** (VERSION 13, D-105; the design is `r4.md` §7). A HOSTCALL of an
+import may go to another program without the host. The caller's gate for import *i* is the
+table pool's entry TABLE_BASE + TABLE_LEN + *i*, which only the host writes:
+
+| Bits | Field |
+|---|---|
+| [31:0] | the callee's entry pc |
+| [47:32] | the callee's tag |
+| [51:48] | the number of arguments |
+| [63] | valid |
+
+- **The call.** With GATES > *i*, a valid gate, as many arguments as the HOSTCALL has (at
+  most 15) and at most one result, the core looks for an **open context with the gate's
+  tag and the caller's domain**. It starts that one at the gate's entry as an INVOKE
+  would, the arguments in its slots 0 to n − 1 (stack limit checked), GEN + 1. The caller
+  is CALLING; the callee is no longer open.
+- **The return** of the callee's outermost frame, with as many results as the caller
+  expects, pushes the result for the caller and retires its HOSTCALL. The callee is DONE
+  and open again. Neither step raises an interrupt.
+- **Whatever does not fit is an ordinary host call:** no gate, no such context, one that is
+  in use or shut. The caller stops in HOSTCALL, as if there were no gates.
+- **The callee stops otherwise** (a host call of its own, a trap, HALT): the caller becomes
+  an ordinary HOSTCALL one cycle later. The callee stays entered (LINK [1]); when it
+  returns after that, it stops in DONE. HALT of a CALLING context turns it into HOSTCALL at
+  once, and its callee runs on, on its own.
+- The two share one quantum, so programs that call each other get no more of the core than
+  one program. A CALLING context's registers are the core's, as a RUNNING one's.
+- The global register CALLS (0x0F0) counts the calls the core made.
 
 **Domains and slots** (VERSION 11, D-089, D-092). Each context has a domain (DOM).
 With SLOTS off every RUNNING context may be loaded, as before. With it on, time is cut
@@ -513,9 +546,14 @@ of its own, up to three at once (`WPU_JOBS`), with its log in
    elsewhere, its call answered there with the same result, retired count and
    signature as an unswapped run; then PORT_DOM dropping and flagging a write in
    another domain's window and letting one land in its own.
+   **VERSION 13** (`gates`, `gates_random`, D-105): programs calling each other through
+   gates, every commit of both as the model's; then each way a call goes to the host
+   instead (shut, another tag, another domain, no gate, another count, no gates, the
+   callee's host call, `memory.grow`, trap and stack limit, HALT of either). The random
+   one halts and shuts programs at any moment, with slots off and on.
    **Perf** (not in the default run's pass criteria): cycles per instruction of the
    demo programs, written to `build/sim/core/perf.json`.
-8. **Mutation check** (`make mutate`, `tools/mutate_core.py`): each of 83 safety
+8. **Mutation check** (`make mutate`, `tools/mutate_core.py`): each of 103 safety
    checks is removed in turn and must be caught by the check named for it: the
    random-image test (instruction checks, the fast-path overflow, and the fast-path
    guards: fetch-ahead and operand-read bounds, tos reload), the formal proof (the
@@ -545,7 +583,11 @@ of its own, up to three at once (`WPU_JOBS`), with its log in
    context busy, never a WAITING one, its image out of the code area, the stack only
    to its limit, words only where it may, after a fill's word in flight, and
    PORT_DOM's drop, caught by the proof; the slot it saves and the high word it
-   writes, caught by `version12`), 83 in all. The switch waiting for both caches
+   writes, caught by `version12`); VERSION 13 adds 15 (a gate beyond the program's or the
+   pool, not valid, with another tag or domain, a callee shut since or by a write, OPEN of a
+   stopped context, the callee's stack limit, a return to a caller that does not wait or
+   is of another domain, a callee that stops, caught by the proof; the counts of arguments
+   and results and where the caller goes on, caught by `gates`). The switch waiting for both caches
    survived the first full run on VERSION 12: no property said the caches were
    empty, only idle; P9 now states that each walked every line since the switch
    asked (`p9_switch_emptied`);
@@ -578,7 +620,11 @@ of its own, up to three at once (`WPU_JOBS`), with its log in
    RUNNING, WAITING or in the core meanwhile nor its regions changed, words only in a
    pad once the switch is done or in its context's domain's window, one user of the
    memory cache's port b at a time; and with PORT_DOM set a host access to linear
-   memory starts only in that domain's window (P10). A cover task shows stores,
+   memory starts only in that domain's window (P10); a context that is READY or DONE
+   starts only by an INVOKE, or by a call of its own domain through a gate of the
+   caller's with its tag, at that gate's entry with no frame, while it is open; only OPEN
+   and its own return open it; a CALLING context goes on only by its callee's return, and
+   is the host's as soon as that one stops; no two wait for one (P11, VERSION 13). A cover task shows stores,
    preemption, two RUNNING contexts, a fill beside a guest, a wait that blocks, an
    immediate HALT, a slot switch, the engine saving and loading, and PORT_DOM dropping
    an access are reachable (the proof is not vacuous); `cover_r2` (two contexts) reaches a

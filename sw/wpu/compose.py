@@ -557,7 +557,10 @@ class Import:
     `elem` the type it is of; "context": served by a global of the core, never called.
     `async_`: lowered `async`; an async built-in, or a cancellable one. Of a "call":
     `callback`: the function is lifted async, with this callback export; `slots`: how
-    many slots of the task's storage the callback takes and both give (`tasked`)."""
+    many slots of the task's storage the callback takes and both give (`tasked`);
+    `direct`: the export takes and gives values only, and makes those it takes what
+    lifting and lowering would, as the caller does the one it gets (`Prog.guards`), so the
+    core may call it with no manager in between (D-105)."""
     kind: str
     iface: str = ""
     name: str = ""
@@ -569,6 +572,7 @@ class Import:
     async_: bool = False
     callback: str | None = None
     slots: int = 0
+    direct: bool = False
 
 
 @dataclass
@@ -580,10 +584,13 @@ class Prog:
     # imports the core serves itself: index -> ("context.get" | "context.set", slot);
     # slot "tls": the shim's global
     natives: dict[int, tuple[str, int | str]] = field(default_factory=dict)
+    # imports that the program calls through a function added to it, which checks what
+    # comes back: index -> the function
+    guards: dict[int, int] = field(default_factory=dict)
 
     def image(self):
         from .convert import Converter
-        return Converter(self.main, natives=self.natives).run()
+        return Converter(self.main, natives=self.natives, guards=self.guards).run()
 
 
 @dataclass
@@ -597,6 +604,57 @@ class Linked:
     exports: list[str]
     async_: bool = False                      # a WASI 0.3 program
     callback: str | None = None               # run is lifted async: its callback export
+
+
+MAX_GATE_ARGS = 15                            # the core's (docs/core.md, "Calls through gates")
+
+
+def _values(t) -> list:
+    """The values type t is made of, one core value each: primitives, ("flags", n) and
+    ("enum", n). ValueError: there is more to it (memory, handles, a case's payload)."""
+    if isinstance(t, str):
+        if t == "string":
+            raise ValueError(t)
+        return [t]
+    if t[0] in ("record", "tuple"):
+        return [v for x in canon._fields(t) for v in _values(x)]
+    if t[0] == "flags":
+        return [("flags", len(t[1]))]
+    if t[0] in ("variant", "enum", "option", "result") and not any(x is not None for x in canon._cases(t)):
+        return [("enum", len(canon._cases(t)))]
+    raise ValueError(t[0])
+
+
+def _normal(t, x: int) -> bytes | None:
+    """Code that takes local x, any bits of its core type, and gives the value of type t
+    it stands for, as the canonical ABI lifts and lowers it. None: x is that already."""
+    def i32(v: int) -> bytes:                 # i32.const (signed LEB128)
+        out = bytearray(b"\x41")
+        v = v - (1 << 32) if v >> 31 else v
+        while not -64 <= v < 64:
+            out.append(v & 0x7F | 0x80)
+            v >>= 7
+        return bytes(out) + bytes([v & 0x7F])
+
+    get = b"\x20" + _leb(x)
+    trap = b"\x04\x40\x00\x0b"                # if unreachable end
+    if t in ("u32", "s32", "u64", "s64"):
+        return None
+    if t in ("u8", "u16"):
+        return get + i32(0xFF if t == "u8" else 0xFFFF) + b"\x71"
+    if t in ("s8", "s16"):
+        return get + (b"\xc0" if t == "s8" else b"\xc1")
+    if t == "bool":
+        return get + i32(0) + b"\x47"
+    if t == "char":                           # x >= 0x110000, or x - 0xD800 < 0x800
+        return (get + i32(0x11_0000) + b"\x4f" + get + i32(0xD800) + b"\x6b" + i32(0x800) + b"\x49\x72" + trap + get)
+    if t in ("f32", "f64"):                   # x == x ? x : the canonical NaN
+        nan = b"\x43\0\0\xc0\x7f" if t == "f32" else b"\x44\0\0\0\0\0\0\xf8\x7f"
+        return get + nan + get + get + (b"\x5b" if t == "f32" else b"\x61") + b"\x1b"
+    k, n = t
+    if k == "flags":
+        return None if n == 32 else get + i32((1 << n) - 1) + b"\x71"
+    return get + i32(n) + b"\x4f" + trap + get
 
 
 def link(data: bytes) -> Linked:
@@ -726,6 +784,47 @@ def link(data: bytes) -> Linked:
         wrapped[i, name, how] = new
         return new
 
+    def direct(i: int, name: str, t: canon.Func) -> str | None:
+        """Export `name` of program i as the core may call it from another program
+        (D-105): with every parameter as lifting and lowering it makes it (a value that
+        has no such form traps). Its caller's code has no part in it; the caller checks
+        the result (`guard`). None: the type has more than values in it, or too many."""
+        ps, rs = sig(i, name)
+        try:
+            prims = [x for _, a in t.params for x in _values(a)]
+            res = _values(t.result) if t.result is not None else []
+        except ValueError:
+            return None
+        if len(prims) > MAX_GATE_ARGS or len(res) > 1 or (len(prims), len(res)) != (len(ps), len(rs)):
+            return None
+        b = [_normal(x, n) for n, x in enumerate(prims)]
+        if not any(b):
+            return name
+        key = i, name, repr(prims)
+        if key not in wrapped:
+            fns = added.setdefault(i, [])
+            k = next((mods[i].n_funcs + n for n, f in enumerate(fns) if f[0] == name), None)
+            if k is None:
+                k = next(e.index for e in mods[i].exports if e.name == name and e.kind == 0)
+            code = b"\0" + b"".join(x or b"\x20" + _leb(n) for n, x in enumerate(b)) + b"\x10" + _leb(k) + b"\x0b"
+            wrapped[key] = f"wpu:direct-{len(fns)}"
+            fns.append((wrapped[key], ps, rs, code))
+        return wrapped[key]
+
+    def guard(i: int, j: int, t: canon.Func) -> int | None:
+        """The function program i calls for its import j, which the core may call directly:
+        it makes the result what lifting and lowering would, whatever the other program
+        gave (each program's code guards that program: D-008). None: no need."""
+        ct = mods[i].func_type(j)
+        ps, rs = tuple(ct.params), tuple(ct.results)
+        after = _normal(_values(t.result)[0], len(ps)) if rs else None
+        if after is None:
+            return None
+        fns = added.setdefault(i, [])
+        code = b"\x01\x01" + bytes(rs) + b"".join(b"\x20" + _leb(n) for n in range(len(ps)))
+        fns.append((f"wpu:guard-{len(fns)}", ps, rs, code + b"\x10" + _leb(j) + b"\x21" + _leb(len(ps)) + after + b"\x0b"))
+        return mods[i].n_funcs + len(fns) - 1
+
     def options(i: int, o: dict, t: canon.Func, what: str, lowering: bool) -> None:
         if canon.needs_memory(t) and "memory" not in o:
             raise NotAProgram(f"{what}: no memory given")
@@ -771,7 +870,7 @@ def link(data: bytes) -> Linked:
     # each program's slots of a task's storage that it reads and writes: (type, the
     # import that reads it, the one that writes it)
     storage: dict[int, list] = {}
-    wrapped: dict[tuple[int, str, str], str] = {}
+    wrapped: dict[tuple[int, str, str], str] = {}        # (`tasked`, `direct`)
     # each program's realloc: the one its functions are lifted and lowered with
     realloc: dict[int, str] = {}
     out = []
@@ -785,7 +884,7 @@ def link(data: bytes) -> Linked:
                                  for (op, s), j in sorted(by.items(), key=str)
                                  if op == "context.get" and s != "tls" and ("context.set", s) in by]
     for i, (x, m) in enumerate(zip(progs, mods)):
-        imps, natives = [], {}
+        imps, natives, guards = [], {}, {}
         for j, (mod, nm, _) in enumerate(m.imports):
             what = f"import {mod}.{nm}"
             if mod not in x.args:
@@ -843,11 +942,14 @@ def link(data: bytes) -> Linked:
                     name = tasked(k, name, "start" if back else "keep" if post else "sync")
                     back = back and tasked(k, back, "back")
                     post = post and tasked(k, post, "post")
-                    imps.append(Import("call", mod, name, f.type, k, post, async_=a, callback=back,
-                                       slots=len(storage[k]) if back or post else 0))
+                    to = None if a or back or post or f.type.async_ else direct(k, name, f.type)
+                    if to is not None and (g := guard(i, j, f.type)) is not None:
+                        guards[j] = g
+                    imps.append(Import("call", mod, to or name, f.type, k, post, async_=a, callback=back,
+                                       slots=len(storage[k]) if back or post else 0, direct=to is not None))
             if got != want:
                 raise NotAProgram(f"{what}: its core type {got} is not its type's {want}")
-        out.append(Prog(x.module, None, imps, x.owner, natives))
+        out.append(Prog(x.module, None, imps, x.owner, natives, guards))
 
     def starts() -> dict[int, str]:
         """What the fixups do last is the end of their program's own start."""
@@ -892,7 +994,7 @@ def link(data: bytes) -> Linked:
 
 
 # ------------------------------------------------------------------ the file
-MAGIC, FORMAT = b"WPUC", 3
+MAGIC, FORMAT = b"WPUC", 4
 NONE = 0xFFFF_FFFF
 MAX_PROGS = 16                                # sw/wpu-mgr/src/compose.rs
 PRIM_CODES = ("bool", "s8", "u8", "s16", "u16", "s32", "u32", "s64", "u64", "f32", "f64", "char", "string")
@@ -1005,7 +1107,7 @@ def to_bytes(ln: Linked) -> bytes:
                 text(im.name)
             elif im.kind == "call":
                 u32(im.prog, func(im.prog, im.name), func(im.prog, im.post), func(im.prog, im.callback))
-                out.extend((im.slots, im.async_, im.type.async_))
+                out.extend((im.slots, im.async_, im.type.async_, im.direct))
                 fn_type(im.type)
             else:
                 r = rid(im.res)

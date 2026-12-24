@@ -513,42 +513,22 @@ async def _daemon(dut, iso: list[str], want_swaps: bool = True):
     await bridge(body)()
 
 
-@cocotb.test()
-async def compositions(dut):
-    """Compositions (R3 step B, D-098) under the daemon: programs of one component
-    call each other through the client. Each ends as on the model; the ones over
-    random types compare both memories (compose_cases.py). Two contexts, so programs
-    of a composition are swapped (one has three), alone and beside another: programs
-    sharing the contexts, then in the core's slots (as `daemon_slots`)."""
-    import shutil
+def comp_daemon(dut, t, d: Path, progs: dict, bad: list):
+    """What `compositions` and `gate_calls` share: a daemon with compositions run one
+    after another, then some at once, on few contexts. progs: name -> (its end, its
+    output, its calls between programs), with name.wpu in d. `gates`: the share of a
+    lone composition's calls that the core has to have made itself."""
     import threading
     import time
-    sys.path.insert(0, str(ROOT))
-    from tests.sw import compose_cases as cc
-    sys.path.insert(0, str(ROOT / "tests" / "sw"))
-    import p3_cases
-    import p3_compose
-    from wpu import compose
-    t = await _setup(dut)
-    d = RUN / "comp"
-    shutil.rmtree(d, ignore_errors=True)
-    d.mkdir()
     sock = d / "wpu.sock"
     env = {"PATH": os.environ["PATH"], "WPU_SOCKET": str(sock), "WPU_NO_SANDBOX": "1"}
-    progs = {}
-    p3 = p3_cases.all_cases() | p3_compose.all_cases(slow=100)     # (the clients' clock is the host's)
-    for name, (data, *want) in (cc.all_cases(range(-len(cc.EDGES), 6)) | p3).items():
-        progs[name] = want
-        (d / f"{name}.wpu").write_bytes(compose.file_bytes(data))
 
-    bad: list = []
-
-    def daemon(iso, alone, beside):
+    def daemon(iso, alone, beside, contexts=2, gates=None):
         sock.unlink(missing_ok=True)    # (the clients wait for this daemon's)
         srv = Server(dut, t)
         sock.unlink(missing_ok=True)    # (the one before: clients wait for this daemon's)
         log: list[str] = []
-        p = subprocess.Popen([str(MGR), "--sim", f"127.0.0.1:{srv.port}", "daemon", "--no-irq", "--contexts", "2",
+        p = subprocess.Popen([str(MGR), "--sim", f"127.0.0.1:{srv.port}", "daemon", "--no-irq", "--contexts", str(contexts),
                               "--alive", "2", "--socket", str(sock), *iso], stdin=subprocess.DEVNULL,
                              stderr=subprocess.PIPE, text=True, env={**os.environ, "WPU_SWAP_CHECK": "1"})
         threading.Thread(target=lambda: log.extend(ln.rstrip() for ln in p.stderr), daemon=True).start()
@@ -590,11 +570,46 @@ async def compositions(dut):
             if "swap]" not in ln and "[park]" not in ln:
                 dut._log.info(ln)
         bad.extend(("swap", ln) for ln in log if ln.startswith("[swap]") and not ln.endswith(": ok"))
-        ends = [int(m.group(1)) for ln in log if (m := re.search(r"(\d+) calls between programs", ln))]
-        # (the daemon counts post-returns and destructors too)
+        bad.extend(("swap", ln) for ln in log if "not swapped out" in ln)
+        ends = [(int(m.group(1)), int(m.group(2))) for ln in log
+                if (m := re.search(r"(\d+) calls between programs, (\d+) made by the core", ln))]
+        # (the daemon counts post-returns and destructors too, and a call the core made
+        # and the manager finished counts twice)
         want = [progs[n][2] for n in alone]
-        if len(ends) != len(alone) + len(beside) or any(a < w for a, w in zip(ends, want)):
+        if len(ends) != len(alone) + len(beside) or any(sum(e) < w for e, w in zip(ends, want)):
             bad.append(("calls between programs", want, ends))
+        for n, (_, core) in zip(alone, ends):
+            if gates is not None and core < gates * progs[n][2]:
+                bad.append(("calls made by the core", n, core, progs[n][2]))
+    return daemon
+
+
+@cocotb.test()
+async def compositions(dut):
+    """Compositions (R3 step B, D-098) under the daemon: programs of one component
+    call each other through the client. Each ends as on the model; the ones over
+    random types compare both memories (compose_cases.py). Two contexts, so programs
+    of a composition are swapped (one has three), alone and beside another: programs
+    sharing the contexts, then in the core's slots (as `daemon_slots`)."""
+    import shutil
+    sys.path.insert(0, str(ROOT))
+    from tests.sw import compose_cases as cc
+    sys.path.insert(0, str(ROOT / "tests" / "sw"))
+    import p3_cases
+    import p3_compose
+    from wpu import compose
+    t = await _setup(dut)
+    d = RUN / "comp"
+    shutil.rmtree(d, ignore_errors=True)
+    d.mkdir()
+    progs = {}
+    p3 = p3_cases.all_cases() | p3_compose.all_cases(slow=100)     # (the clients' clock is the host's)
+    for name, (data, *want) in (cc.all_cases(range(-len(cc.EDGES), 6)) | p3).items():
+        progs[name] = want
+        (d / f"{name}.wpu").write_bytes(compose.file_bytes(data))
+
+    bad: list = []
+    daemon = comp_daemon(dut, t, d, progs, bad)
 
     def body():
         side = ["resource", "stream", "resource"]
@@ -602,6 +617,41 @@ async def compositions(dut):
         daemon(["--isolate", "slots", "--slot-len", "40000"], ["type-1", "trap"], side)
         # WASI 0.3's rules (R3 step C)
         daemon(["--isolate", "off"], list(p3), ["p3-timers", "resource", "p3-task-wait"])
+        for b in bad:
+            dut._log.error(repr(b))
+        assert not bad
+
+    await bridge(body)()
+
+
+@cocotb.test()
+async def gate_calls(dut):
+    """Calls the core makes itself between a composition's programs (R4 step A, D-105)
+    under the daemon: functions of values only, over random types, and three programs in
+    a chain with host calls and a trap inside such calls. Each ends as on the model.
+    Alone with a context for every program, nearly every call is the core's; with two
+    contexts and others beside, programs are halted and swapped out in the middle of
+    them and the manager finishes the calls."""
+    import shutil
+    sys.path.insert(0, str(ROOT))
+    from tests.sw import compose_cases as cc
+    from wpu import compose
+    t = await _setup(dut)
+    d = RUN / "gates"
+    shutil.rmtree(d, ignore_errors=True)
+    d.mkdir()
+    progs = {}
+    for name, (data, *want) in cc.gate_cases().items():
+        progs[name] = want
+        (d / f"{name}.wpu").write_bytes(compose.file_bytes(data))
+    bad: list = []
+    daemon = comp_daemon(dut, t, d, progs, bad)
+
+    def body():
+        side = ["chainlong", "values1", "chain", "chaintrap"]
+        daemon(["--isolate", "off"], list(progs), side, contexts=3, gates=0.8)
+        daemon(["--isolate", "off"], ["chain", "chaintrap"], side)
+        daemon(["--isolate", "slots", "--slot-len", "40000"], ["chain", "values2"], side, contexts=3)
         for b in bad:
             dut._log.error(repr(b))
         assert not bad
@@ -785,5 +835,5 @@ def test_mgr_verilator():
 
 
 # every cocotb test above, the longest first
-TESTS = ["daemon_threads", "daemon", "daemon_slots", "wasi_programs", "compositions", "wasi_p2", "file_system",
-         "demo"]
+TESTS = ["daemon_threads", "daemon", "daemon_slots", "wasi_programs", "compositions", "gate_calls", "wasi_p2",
+         "file_system", "demo"]

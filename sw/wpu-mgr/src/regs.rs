@@ -57,6 +57,7 @@ pub mod g {
     pub const SW_MAX: u32 = 0x0e4;
     pub const PORT_DOM: u32 = 0x0e8;
     pub const ENGINE: u32 = 0x0ec;
+    pub const CALLS: u32 = 0x0f0;
 }
 
 pub const CTX_REGS: u32 = 0x1000;
@@ -114,6 +115,8 @@ pub mod r {
     pub const DOM: u32 = 0xe4;
     pub const FILL_LEFT: u32 = 0xe8;
     pub const IMG: u32 = 0xec;
+    pub const GATES: u32 = 0xf0;
+    pub const LINK: u32 = 0xf4;
 }
 
 pub const CMD_INVOKE: u32 = 1;
@@ -124,6 +127,7 @@ pub const CMD_WAKE: u32 = 5;
 pub const CMD_PARK: u32 = 6;
 pub const CMD_SAVE: u32 = 7;
 pub const CMD_LOAD: u32 = 8;
+pub const CMD_OPEN: u32 = 9;
 pub const S_READY: u32 = 0;
 pub const S_RUNNING: u32 = 1;
 pub const S_DONE: u32 = 2;
@@ -132,6 +136,7 @@ pub const S_HOSTCALL: u32 = 4;
 pub const S_HALTED: u32 = 5;
 pub const S_PREEMPTED: u32 = 6;
 pub const S_WAITING: u32 = 7;
+pub const S_CALLING: u32 = 8;
 pub const HC_IMPORT: u32 = 0;
 pub const HC_GROW: u32 = 1;
 pub const HC_NOTIFY: u32 = 2;
@@ -140,7 +145,7 @@ pub const CTRL_FUEL: u32 = 2;
 pub const CTRL_STOP: u32 = 4;
 pub const CTRL_YIELD: u32 = 8;
 pub const CORE_ID: u32 = 0x57505531;
-pub const VERSION: u32 = 12;
+pub const VERSION: u32 = 13;
 
 /// trap codes (sw/wpu/isa.py Trap)
 pub mod trap {

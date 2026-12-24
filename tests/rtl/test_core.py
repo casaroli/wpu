@@ -1705,7 +1705,7 @@ async def version12(dut):
     from tests.common.simcore import run_jobs
     from wpu.convert import convert
     from wpu.device import (CMD_LOAD, CMD_RESUME, CMD_SAVE, MEM, S_DONE, S_HOSTCALL,
-                            S_READY, Program, Wpu)
+                            S_READY, VERSION, Program, Wpu)
     t, _ = await _setup(dut)
     img = convert(wasmtime.wat2wasm(SWAP_WAT))
     h = {"env.h": lambda a: [a[0] * a[1] + 1]}
@@ -1715,7 +1715,7 @@ async def version12(dut):
 
     def body():
         wpu = Wpu(t)
-        assert wpu.g("VERSION") == 12
+        assert wpu.g("VERSION") == VERSION
         ref = Program(wpu, img, imports=dict(h), ctx=3)
         assert ref.invoke("f", 5) == [want]
         ref_sig, ref_ret = ref.dev.reg64("SIG"), ref.dev.reg64("RET")
@@ -1882,6 +1882,394 @@ async def version12(dut):
                 break
         assert d.rd64_block(MEM + big, lim) == val, "the copy over many pads"
     await run_jobs([body])
+
+
+# three programs that call each other (gates: D-105): the first imports the second's
+# functions, the second the third's
+_SUM = " ".join(f"(param i{64 if k % 3 else 32})" for k in range(15))
+GATE_WAT = {
+    "c": """(module (memory 1) (global $n (mut i32) (i32.const 0))
+        (func (export "scale") (param i32) (result i32)
+          (global.set $n (i32.add (global.get $n) (i32.const 1)))
+          (i32.store (i32.const 8) (i32.add (i32.load (i32.const 8)) (local.get 0)))
+          (i32.xor (i32.mul (local.get 0) (i32.const 7)) (i32.load (i32.const 8)))))""",
+    "b": f"""(module (import "c" "scale" (func $scale (param i32) (result i32)))
+        (import "env" "h" (func $h (param i32) (result i32)))
+        (memory 1 4)
+        (func (export "add") (param i64 i64) (result i64) (local i64 i64)
+          (i64.store (i32.const 32) (local.get 0))
+          (local.set 2 (i64.add (i64.load (i32.const 32)) (local.get 1)))
+          (i64.add (local.get 2) (local.get 3)))
+        (func (export "none") (i32.store (i32.const 0) (i32.add (i32.load (i32.const 0)) (i32.const 1))))
+        (func (export "count") (result i32) (i32.load (i32.const 0)))
+        (func (export "sum") {_SUM} (result i64)
+          (i64.add (i64.extend_i32_u (local.get 0))
+            {" ".join("(i64.sub (local.get %d)" % k if k % 3 else "(i64.sub (i64.extend_i32_u (local.get %d))" % k
+                      for k in range(1, 14))} (local.get 14) {")" * 13}))
+        (func (export "via") (param i32) (result i32)
+          (i32.add (call $scale (local.get 0)) (call $scale (i32.const 3))))
+        (func (export "host") (param i32) (result i32)
+          (i32.add (call $h (local.get 0)) (i32.const 1)))
+        (func (export "spin") (param i32) (result i32)
+          (loop $l (br_if $l (local.tee 0 (i32.sub (local.get 0) (i32.const 1))))) (i32.const 77))
+        (func (export "grow") (param i32) (result i32) (memory.grow (local.get 0)))
+        (func (export "trap") (param i32) (result i32)
+          (if (i32.eq (local.get 0) (i32.const 13)) (then unreachable)) (local.get 0)))""",
+    "a": f"""(module
+        (import "b" "add" (func $add (param i64 i64) (result i64)))
+        (import "b" "none" (func $none)) (import "b" "count" (func $count (result i32)))
+        (import "b" "sum" (func $sum {_SUM} (result i64)))
+        (import "b" "via" (func $via (param i32) (result i32)))
+        (import "b" "host" (func $host (param i32) (result i32)))
+        (import "b" "spin" (func $spin (param i32) (result i32)))
+        (import "b" "grow" (func $grow (param i32) (result i32)))
+        (import "b" "trap" (func $trap (param i32) (result i32)))
+        (memory 1)
+        (func (export "add") (param i64 i64) (result i64) (i64.mul (call $add (local.get 0) (local.get 1)) (i64.const 3)))
+        (func (export "sum") (param i64) (result i64) (i64.add (i64.const 5) (call $sum
+          {" ".join("(i64.add (local.get 0) (i64.const %d))" % (k << 33 | k) if k % 3 else
+                    "(i32.wrap_i64 (i64.mul (local.get 0) (i64.const %d)))" % (k + 3) for k in range(15))})))
+        (func (export "calls") (param i32) (result i64) (local i64)
+          (loop $l
+            (local.set 1 (call $add (local.get 1) (i64.extend_i32_u (local.get 0))))
+            (call $none)
+            (local.set 1 (i64.xor (local.get 1) (i64.extend_i32_u (call $via (i32.wrap_i64 (local.get 1))))))
+            (i64.store (i32.const 16) (local.get 1))
+            (br_if $l (local.tee 0 (i32.sub (local.get 0) (i32.const 1)))))
+          (i64.add (i64.load (i32.const 16)) (i64.extend_i32_u (call $count))))
+        (func (export "mix") (param i32) (result i64) (local i64)
+          (loop $l
+            (local.set 1 (call $add (local.get 1) (i64.extend_i32_u (call $via (local.get 0)))))
+            (local.set 1 (i64.add (local.get 1) (i64.extend_i32_u (call $host (local.get 0)))))
+            (local.set 1 (i64.xor (local.get 1) (i64.extend_i32_u (call $spin (i32.const 40)))))
+            (local.set 1 (i64.add (local.get 1) (i64.extend_i32_u (call $grow (i32.const 0)))))
+            (br_if $l (local.tee 0 (i32.sub (local.get 0) (i32.const 1)))))
+          (local.get 1))
+        (func (export "host") (param i32) (result i32) (call $host (local.get 0)))
+        (func (export "spin") (param i32) (result i32) (call $spin (local.get 0)))
+        (func (export "trap") (param i32) (result i32) (call $trap (local.get 0))))"""}
+
+
+class Gated:
+    """The three programs of GATE_WAT in contexts, with a gate for each import from
+    another, and beside them the same on the model. The host serves a call the core
+    does not make, as the manager will: it goes on with the callee if a gate had
+    entered it, else it calls the export; then it opens the callee again."""
+
+    def __init__(self, wpu, demux, ctx=(0, 1, 2), dom=None, tags=(0x1234, 0x8001, 0x7FFF)):
+        import wasmtime
+        from wpu.convert import convert
+        from wpu.device import Program
+        from wpu.model import Context
+        self.wpu, self.demux = wpu, demux
+        self.p, self.m, self.lines, self.served = {}, {}, {}, {}
+        self.tag = dict(zip("abc", tags))
+        self.halted = 0
+        for c in ctx:
+            demux.take(c)
+        for name, c in reversed(list(zip("abc", ctx))):
+            img = convert(wasmtime.wat2wasm(GATE_WAT[name]))
+            called = {im.wasm_index: (im.module, im.name) for im in img.imports if im.module in "abc"}
+            env = {im.wasm_index: lambda a: [a[0] ^ 0x55] for im in img.imports if im.module == "env"}
+            dev = env | {i: self.host(*x) for i, x in called.items()}
+            mod = env | {i: (lambda a, x=x: self.m[x[0]].invoke(x[1], a)) for i, x in called.items()}
+            self.lines[name] = []
+            self.m[name] = Context(img, imports=mod, max_pages=4, sign=True, trace=self.lines[name].append)
+            # (a gate for each import up to the last that has one)
+            n = max(called, default=-1) + 1
+            q = self.p[name] = Program(wpu, img, imports=dev, ctx=c, max_pages=4, gates=n)
+            d = q.dev
+            for i, (m, f) in called.items():
+                self.gate(name, i, m, f)
+            d.set("GATES", n)
+            d.set("LINK", self.tag[name] << 16)
+            if dom is not None:
+                d.set("DOM", dom)
+        self.open("b")
+        self.open("c")
+
+    def gate(self, name, i, to, f, **kw):
+        q = self.p[to]
+        entry, ft = q._func(f)
+        d = self.p[name].dev
+        g = {"valid": 1, "nargs": len(ft.params), "tag": self.tag[to], "entry": entry} | kw
+        d.wr64(d.TABLE, d.reg("TABLE_LEN") + i,
+               g["valid"] << 63 | g["nargs"] << 48 | g["tag"] << 32 | g["entry"])
+
+    def open(self, name):
+        from wpu.device import CMD_OPEN
+        self.p[name].dev.set("CMD", CMD_OPEN)
+
+    def host(self, to, f):
+        def serve(args):
+            self.served[f] = self.served.get(f, 0) + 1
+            q = self.p[to]
+            if q.dev.reg("LINK") & 2:                # entered through the gate: go on
+                q.dev.gen = q.dev.reg("GEN")
+                q._rtypes = q._func(f)[1].results
+                o = self.wait(to)
+            else:
+                q.start(f, *args)
+                o = self.wait(to)
+            if o.kind != "ok":
+                raise RuntimeError(o)
+            self.open(to)
+            return list(o.values)
+        return serve
+
+    def wait(self, name):
+        from wpu.device import CMD_RESUME, S_HALTED
+        while True:
+            o = self.p[name].wait()
+            if o.kind != "halted":
+                return o
+            assert self.p[name].dev.stop_state == S_HALTED
+            self.halted += 1
+            self.p[name].dev.command(CMD_RESUME)
+
+    def call(self, f, *args):
+        """Program a's `f` on both sides: the results, and every commit of all three."""
+        self.p["a"].start(f, *args)
+        o = self.wait("a")
+        want = self.m["a"].invoke(f, list(args))
+        assert o.kind == "ok" and list(o.values) == want, (f, args, o, want)
+        self.same(f"{f}{args}")
+        return o.values
+
+    def same(self, what):
+        from wpu.device import compare_traces
+        for name, q in self.p.items():
+            compare_traces(self.lines[name], self.demux.take(q.dev.index), f"{what}: {name}")
+            self.lines[name].clear()
+            assert q.dev.retired == self.m[name].retired, (what, name)
+
+
+@cocotb.test()
+async def gates(dut):
+    """Calls the core makes itself (VERSION 13, D-105): one program enters another
+    through a gate, 0 to 15 arguments, with and without a result, and a call inside a
+    call; every commit of each program is the model's and the host sees none of the
+    calls. Then every way a call falls back to the host: the callee shut, another tag or
+    domain, no gate, another count of arguments; the callee stops in a host call, for
+    memory.grow, by a trap, or halted; the caller halted. Stack limits, shared core
+    time, and the cost."""
+    from tests.common.simcore import run_jobs
+    from wpu.convert import convert
+    from wpu.device import (CMD_HALT, CMD_INVOKE, CMD_OPEN, CMD_SAVE, S_CALLING, S_DONE, S_HOSTCALL,
+                            S_READY, S_RUNNING, S_TRAPPED, Program, Trap, Wpu)
+    t, demux = await _setup(dut)
+
+    def body():
+        wpu = Wpu(t)
+        g = Gated(wpu, demux)
+        a, b, c = (g.p[x].dev for x in "abc")
+        n0 = wpu.g("CALLS")
+
+        def calls():
+            nonlocal n0
+            n, n0 = wpu.g("CALLS") - n0, wpu.g("CALLS")
+            return n
+        g.call("add", 5, 1 << 40)
+        assert calls() == 1 and b.reg("LINK") == 0x8001 << 16 | 1 and b.state == S_DONE
+        for x in (0, 1, 0xFFFF_FFFF_FFFF_FFF0):
+            g.call("sum", x)
+        g.call("calls", 20)
+        n = calls()
+        assert n == 3 + 20 * 5 + 1 and not g.served, (n, g.served)
+
+        # the cost: caller cycles of a loop of calls are the core's between two reads
+        p, k = g.p["a"], 200
+        c0 = [d.cycles for d in (a, b, c)]
+        g.call("calls", k)
+        cyc = sum(d.cycles - x for d, x in zip((a, b, c), c0))
+        n = calls()
+        dut._log.info(f"gates: {n} calls in {cyc} cycles, {cyc / n:.1f} a call with what they do")
+        assert not g.served
+
+        # shut by any write; opened again by the host once it has served the call
+        def falls(why, f, args, want, undo=lambda: None):
+            g.served.clear()
+            g.call(f, *args)
+            assert g.served == want and calls() == 0, (why, g.served)
+            undo()
+            g.served.clear()
+            if g.p["b"].dev.reg("LINK") & 1 == 0:
+                g.open("b")
+            g.call(f, *args)
+            assert not g.served and calls() == 1, (why, "after", g.served)
+        b.set("STOP_LO", 0)
+        assert b.reg("LINK") & 1 == 0
+        falls("shut", "add", (1, 2), {"add": 1})
+        b.set("LINK", 0x8002 << 16); g.open("b")
+        falls("another tag", "add", (3, 4), {"add": 1}, lambda: b.set("LINK", 0x8001 << 16))
+        b.set("DOM", 5); g.open("b")
+        falls("another domain", "add", (5, 6), {"add": 1}, lambda: b.set("DOM", 0))
+        for why, kw in (("no gate", {"valid": 0}), ("another count", {"nargs": 3})):
+            g.gate("a", 0, "b", "add", **kw)
+            falls(why, "add", (7, 8), {"add": 1}, lambda: g.gate("a", 0, "b", "add"))
+        a.set("GATES", 0)
+        falls("no gates", "add", (9, 10), {"add": 1}, lambda: a.set("GATES", 9))
+        # OPEN is for a context that has nothing to do; LINK's tag for one that has not either
+        g.p["b"].start("host", 3)
+        assert t.wait_stop(1, 1.0) and b.state == S_HOSTCALL
+        b.set("CMD", CMD_OPEN)
+        assert b.reg("LINK") & 1 == 0, "OPEN of a context in a host call"
+        g.wait("b"); g.m["b"].invoke("host", [3]); g.same("b alone")
+        g.open("b")
+
+        # the callee stops for the host: the caller's call is the host's from there
+        for f, x in (("host", 9), ("mix", 3)):
+            g.served.clear()
+            g.call(f, x)
+            dut._log.info(f"gates: {f}: {calls()} calls by the core, the host went on with {g.served}")
+        assert g.served == {"host": 3, "grow": 3}
+        # its trap
+        g.p["a"].start("trap", 13)
+        assert t.wait_stop(0, 1.0)
+        assert a.state == S_HOSTCALL and b.state == S_TRAPPED and b.reg("TRAP") == Trap.UNREACHABLE
+        assert b.reg("LINK") >> 1 & 1 and b.reg("LINK") >> 8 & 15 == 0 and a.reg("DBG") == 0
+        a.set("STATE", S_READY); b.set("STATE", S_READY)
+        demux.take(0); demux.take(1)
+        g.m["a"].retired, g.m["b"].retired = a.retired, b.retired
+        g.open("b")
+        assert calls() == 1
+
+        # the caller halted while its callee runs: HOSTCALL at once; the callee runs on
+        # and ends DONE, its result on its own stack; and the callee halted
+        for who in (a, b):
+            g.served.clear()
+            g.p["a"].start("spin", 3000)
+            for _ in range(1000):
+                if a.state == S_CALLING:
+                    break
+            assert a.state == S_CALLING and b.state == S_RUNNING and t.live(0)
+            a.set("CMD", CMD_INVOKE); a.set("CMD", CMD_SAVE); a.set("CMD", CMD_OPEN); a.set("DOM", 9)
+            assert a.state == S_CALLING and a.reg("DOM") == 0, "a caller is the host's to halt only"
+            who.set("CMD", CMD_HALT)
+            assert t.wait_stop(0, 1.0) and a.state == S_HOSTCALL and a.reg("DBG") == 0
+            if who is a:
+                assert b.state == S_RUNNING
+            o = g.wait("a")
+            assert o.values == (77,) and g.served == {"spin": 1}
+            assert g.m["a"].invoke("spin", [3000]) == [77]
+            g.same("spin")
+            assert calls() == 1
+        assert g.halted == 1
+
+        # the limits: a callee without room for the arguments, a caller without room for
+        # the result (its own check, as after a host call)
+        lim = b.reg("STACK_LIM")
+        b.set("STACK_LIM", 14); g.open("b")
+        g.p["a"].start("sum", 1)
+        assert t.wait_stop(0, 1.0) and a.state == S_HOSTCALL and b.state == S_TRAPPED
+        assert (b.reg("TRAP"), b.reg("TRAP_PC"), b.reg("SP")) == (Trap.STACK_OVERFLOW, 0xFFFFFFFF, 14)
+        for d in (a, b):
+            d.set("STATE", S_READY)
+        b.set("STACK_LIM", lim); g.open("b")
+        demux.take(0); demux.take(1)
+        g.m["a"].retired, g.m["b"].retired = a.retired, b.retired
+
+        # a table's gates are read only where the context has them: 0 past the pool's end
+        assert a.reg("GATES") == 9
+        base = a.reg("TABLE_BASE")
+        a.set("TABLE_BASE", wpu.g("TABLE_MAX") - 4)
+        assert a.reg("GATES") == 0
+        a.set("GATES", 9)                       # (4 of them in the pool: import 4 has none)
+        a.set("TABLE_BASE", base); a.set("TABLE_LEN", 0); a.set("GATES", 9)
+        g.call("add", 1, 1)
+
+        # beside others: a spinning program, a small quantum; both get their share
+        spin = Program(wpu, convert(_wasm("evil_spin")), ctx=5)
+        wpu.gset("QUANTUM", 32)
+        r0 = [d.retired for d in (a, b, c)]
+        spin.start("run")
+        g.served.clear()
+        g.call("calls", 200)
+        s = spin.dev.retired
+        spin.dev.set("CMD", CMD_HALT)
+        mine = sum(d.retired - x for d, x in zip((a, b, c), r0))
+        dut._log.info(f"gates: {mine} instructions of three programs beside {s} of a spinning one")
+        assert not g.served and mine / 2 < s < 3 * mine, (mine, s)
+        assert wpu.g("ICACHE") >> 16 == 0 and wpu.g("MCACHE") >> 16 == 0, "AXI errors"
+        _fence_clear(wpu)
+    await run_jobs([body])
+
+
+@cocotb.test()
+async def gates_random(dut):
+    """Calls through gates (D-105) while the host halts the programs and shuts the
+    callees at any time, beside other programs, with slots off and on (two groups of
+    programs in two domains): every commit of every program is the model's."""
+    import wasmtime  # noqa: F401
+    from tests.common.simcore import run_jobs
+    from wpu.device import CMD_HALT, S_CALLING, Wpu
+    t, demux = await _setup(dut)
+    rounds = int(os.environ.get("WPU_GATE_ROUNDS", 60))
+    made = {}
+
+    def first():
+        wpu = Wpu(t)
+        made["wpu"] = wpu
+        made["g"] = [Gated(wpu, demux, ctx=(0, 3, 6), dom=1), Gated(wpu, demux, ctx=(7, 2, 1), dom=2,
+                                                                 tags=(1, 2, 3))]
+        wpu.gset("QUANTUM", 50)
+    await run_jobs([first])
+    wpu, groups = made["wpu"], made["g"]
+    for slots in (False, True):
+        left = [len(groups)]
+        halts = {"halt": 0, "caller": 0, "shut": 0}
+
+        def lane(k, g):
+            def f():
+                rng = random.Random(100 * slots + k)
+                try:
+                    for _ in range(rounds):
+                        f = rng.choice(["add", "sum", "calls", "calls", "mix", "mix", "host", "spin"])
+                        x = {"add": lambda: (rng.getrandbits(64), rng.getrandbits(64)),
+                             "sum": lambda: (rng.getrandbits(64),), "spin": lambda: (rng.randrange(1, 300),)
+                             }.get(f, lambda: (rng.randrange(1, 9),))()
+                        g.call(f, *x)
+                finally:
+                    left[0] -= 1
+            return f
+
+        def meddle():
+            rng = random.Random(slots)
+            while left[0]:
+                g = rng.choice(groups)
+                d = g.p[rng.choice("abc")].dev
+                k = rng.randrange(4)
+                if k == 0:                       # (what the write shuts, the lane opens)
+                    d.set("STOP_LO", 0)
+                    halts["shut"] += 1
+                elif k == 1:
+                    halts["caller"] += d.state == S_CALLING
+                    d.set("CMD", CMD_HALT)
+                    halts["halt"] += 1
+                else:
+                    for _ in range(rng.randrange(60)):
+                        wpu.g("CYC_LO")
+
+        def run_on():
+            if slots:
+                wpu.gset("SLOT_LEN", 9000)
+                wpu.gset("SLOT_PAD", 4000)
+                wpu.gset("SCHED_N", 2)
+                wpu.gset("SCHED0", 1 | 2 << 4)
+                wpu.gset("SLOTS", 1)
+            return wpu.g("CALLS")
+        n0 = (await run_jobs([run_on]))[0]
+        await run_jobs([lane(k, g) for k, g in enumerate(groups)] + [meddle])
+
+        def after():
+            wpu.gset("SLOTS", 0)
+            _fence_clear(wpu)
+            return wpu.g("CALLS") - n0, wpu.g("SLOT_LATE")
+        n, late = (await run_jobs([after]))[0]
+        served = [dict(g.served) for g in groups]
+        dut._log.info(f"gates_random: slots {'on' if slots else 'off'}: {n} calls by the core, {halts}, "
+                      f"{sum(g.halted for g in groups)} callees or callers resumed, served {served}, {late} late")
+        assert n > 100 and halts["caller"] > 0 and late == 0
 
 
 @cocotb.test()

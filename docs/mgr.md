@@ -121,6 +121,14 @@ memory slice, its uid) on stdin.
   daemon runs the export in that program's context and posts RAN with the results, or
   CALL first if the program itself makes a host call: calls nest. ALLOC names the
   program too (`r3.md` §5).
+- **Calls the core makes itself** (VERSION 13, D-105): the daemon writes a gate for every
+  import of a composition that takes and gives values only (the converter marks them),
+  and opens each program that is resident and has nothing to do. The core then calls it
+  with no manager in between. If one of the two stops in the middle, the caller's host call
+  arrives as always; the daemon stops the callee (`Program::settle`), asks the client, and
+  goes on with the callee where it was when the client says to run it. `cabi_realloc` runs
+  without gates: it may not leave its component. `WPU_GATES=0` in the daemon's environment
+  turns them off, to compare.
 - **WASI 0.3** (D-099): a program is a composition of one or more. Waits, streams and
   futures are the worker's own business, in the host call that needs them. For a task
   lifted async the daemon posts CALL with the index TASK and no program running; the

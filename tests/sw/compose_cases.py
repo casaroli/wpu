@@ -118,8 +118,9 @@ class _Static(canon.Side):
         return "".join(f"\\{b:02x}" for b in self.b[AREA:self.top])
 
 
-def wit(t) -> str:
-    """The WIT package: T and what it is made of as named types."""
+def _wit_types(ts) -> tuple[list[str], list[str]]:
+    """Each type's name, and the declarations they need: what they are made of, as named
+    types."""
     decls: list[str] = []
 
     def name(t) -> str:
@@ -144,7 +145,12 @@ def wit(t) -> str:
         n = f"t{len(decls)}"
         decls.append(f"  {k} {n} {{ {body} }}")
         return n
-    top = name(t)
+    return [name(t) for t in ts], decls
+
+
+def wit(t) -> str:
+    """The WIT package: T and what it is made of as named types."""
+    (top,), decls = _wit_types([t])
     return ("package demo:t;\ninterface lib {\n" + "\n".join(decls) + f"\n  type t = {top};\n"
             "  echo: func(x: list<t>) -> list<t>;\n  take: func(x: t);\n  give: func() -> t;\n"
             "  sum: func() -> u32;\n}\nworld lib-w { export lib; }\n"
@@ -239,9 +245,10 @@ def prog_wat(t, r: random.Random, want: int) -> str:
 RUN_WIT = "package wasi:cli@0.2.0;\ninterface run { run: func() -> result; }\n"
 
 
-def _compose(d: Path, wits: dict[str, str], progs: dict[str, str]) -> bytes:
+def _compose(d: Path, wits: dict[str, str], progs: dict[str, str], uses: dict[str, str] = {}) -> bytes:
     """`progs`: prog and those it needs (their WAT), each NAME for the world NAME-w,
-    composed in directory d. wits: files under wit/."""
+    composed in directory d. wits: files under wit/. uses: the one that uses a program of
+    three, if not all after it do."""
     for f, text in wits.items():
         (d / "wit" / f).parent.mkdir(parents=True, exist_ok=True)
         (d / "wit" / f).write_text(text)
@@ -254,7 +261,7 @@ def _compose(d: Path, wits: dict[str, str], progs: dict[str, str]) -> bytes:
         tool("component", "new", f"{name}.core.wasm", "-o", f"{name}.wasm")
     if len(progs) > 2:                        # each may use those before it: wac
         (d / "all.wac").write_text("package demo:all;\n" + "".join(
-            f"let {n} = new demo:{n} {{ {''.join(f'...{m}, ' for m in list(progs)[:i])}... }};\n"
+            f"let {n} = new demo:{n} {{ {''.join(f'...{m}, ' for m in list(progs)[:i] if n in uses.get(m, progs))}... }};\n"
             for i, n in enumerate(progs)) + "export prog...;\n")
         tool("compose", "all.wac", *(a for n in progs for a in ("--dep", f"demo:{n}={n}.wasm")), "-o", "both.wasm", by="wac")
     else:
@@ -267,6 +274,181 @@ def build(t, seed: int, d: Path, want: int = 0) -> bytes:
     r = random.Random(seed)
     return _compose(d, {"t.wit": wit(t), "deps/cli.wit": RUN_WIT},
                     {"lib": lib_wat(t, r), "prog": prog_wat(t, r, want)})
+
+
+# ------------------------------------------------- functions of values only (D-105)
+VALUES = [x for x in PRIM if x != "string"]
+
+
+def value_type(r: random.Random, depth: int = 1):
+    k = r.choice(["prim"] * 6 + ["record", "tuple", "flags", "enum", "result"])
+    if k in ("record", "tuple") and depth:
+        return random_type_of(r, k, [value_type(r, depth - 1) for _ in range(r.randint(1, 3))])
+    if k == "flags":
+        return (k, tuple(f"l{i}" for i in range(r.choice([1, 5, 8, 9, 16, 17, 32]))))
+    if k == "enum":
+        return (k, tuple(f"l{i}" for i in range(r.choice([1, 3, 256, 257]))))
+    return ("result", None, None) if k == "result" else r.choice(VALUES)
+
+
+def random_type_of(r: random.Random, k: str, ts: list):
+    return (k, tuple((f"f{i}", t) for i, t in enumerate(ts)) if k == "record" else tuple(ts))
+
+
+def raw(r: random.Random, t) -> int:
+    """Bits of t's core value: a valid value's, and any above those that lifting takes
+    (a NaN is the canonical one: Wasmtime passes others on)."""
+    bits = {"bool": 0, "u8": 8, "s8": 8, "u16": 16, "s16": 16}.get(t) if isinstance(t, str) else \
+        len(t[1]) if t[0] == "flags" else None
+    v = canon._lower_flat(None, t, random_value(r, t))[0]
+    if t == "bool":
+        return r.choice([0, 1, r.getrandbits(32)])
+    return v if bits is None else v & (1 << bits) - 1 | r.getrandbits(32) >> bits << bits
+
+
+def _const(f: int, v: int) -> str:
+    return {I32: f"(i32.const {v})", I64: f"(i64.const {v})", F32: f"(f32.reinterpret_i32 (i32.const {v}))",
+            F64: f"(f64.reinterpret_i64 (i64.const {v}))"}[f]
+
+
+def values(seed: int, d: Path, want: int = 0, bad: bool = False, rounds: int = 2) -> bytes:
+    """A library of functions that take and give values only, called with bits that are
+    no values yet: the core may make these calls itself. Both programs keep what they
+    get in memory. `bad`: the last call passes what is no char."""
+    from wpu import compose
+    r = random.Random(seed)
+    fns = []
+    while len(fns) < 6:
+        ps = [value_type(r) for _ in range(r.randint(0, 6))]
+        res = r.choice([None, value_type(r)])
+        t = canon.Func(tuple((f"p{i}", p) for i, p in enumerate(ps)), res)
+        if len(canon._flat_params(t)) <= 15 and not canon.spills_result(t):
+            fns.append(t)
+    if bad:
+        fns.append(canon.Func((("p0", "char"),), "char"))
+    names, decls = _wit_types([x for t in fns for x in [p for _, p in t.params] + [t.result] if x is not None])
+    it = iter(names)
+    funcs = []
+    for i, t in enumerate(fns):
+        ps = ", ".join(f"{n}: {next(it)}" for n, _ in t.params)
+        funcs.append(f"  f{i}: func({ps})" + (f" -> {next(it)};" if t.result is not None else ";"))
+    w = ("package demo:v;\ninterface lib {\n" + "\n".join(decls + funcs) + "\n  sum: func() -> u32;\n}\n"
+         "world lib-w { export lib; }\nworld prog-w { import lib; export wasi:cli/run@0.2.0; }\n")
+    keep = ("(func $keep (param i64) (i64.store (global.get $top) (local.get 0))"
+            " (global.set $top (i32.add (global.get $top) (i32.const 8))))")
+
+    def bits(f: int, x: str) -> str:
+        return {I32: f"(i64.extend_i32_u {x})", I64: x, F32: f"(i64.extend_i32_u (i32.reinterpret_f32 {x}))",
+                F64: f"(i64.reinterpret_f64 {x})"}[f]
+
+    lib, imports, calls = [], [], []
+    for i, t in enumerate(fns):
+        ps, rs = canon.core_sig(t, True)
+        prims = [x for _, p in t.params for x in compose._values(p)]
+        res = compose._values(t.result) if t.result is not None else []
+        lib.append(f'(func (export "demo:v/lib#f{i}") (param {_params(ps)}) (result {_params(rs)})'
+                   + "".join(f" (call $keep {bits(f, f'(local.get {n})')})" for n, f in enumerate(ps))
+                   + "".join(_const(f, raw(r, _typed(x))) for f, x in zip(rs, res)) + ")")
+        imports.append(f'(import "demo:v/lib" "f{i}" (func $f{i} (param {_params(ps)}) (result {_params(rs)})))')
+        for _ in range(3):
+            c = f"(call $f{i} " + "".join(_const(f, raw(r, _typed(x))) for f, x in zip(ps, prims)) + ")"
+            calls.append(f"(call $keep {bits(rs[0], c)})" if rs else c)
+    if bad:
+        calls.append(f"(drop (call $f{len(fns) - 1} (i32.const 0xD800)))")
+    return _compose(d, {"v.wit": w, "deps/cli.wit": RUN_WIT}, {
+        "lib": f"""(module {HEAD} {HASH} {keep}
+  {chr(10).join(lib)}
+  (func (export "demo:v/lib#sum") (result i32) (call $hash (i32.const -2128831035))))""",
+        "prog": f"""(module {chr(10).join(imports)}
+  (import "demo:v/lib" "sum" (func $sum (result i32)))
+  {HEAD} {HASH} {keep}
+  (func (export "wasi:cli/run@0.2.0#run") (result i32) (local $h i32) (local $n i32)
+    (loop $l
+      {(chr(10) + "      ").join(calls)}
+      (br_if $l (i32.lt_u (local.tee $n (i32.add (local.get $n) (i32.const 1))) (i32.const {rounds}))))
+    (local.set $h (call $hash (call $sum)))
+    (i32.store (i32.const 0) (local.get $h))
+    (i32.ne (local.get $h) (i32.const {want}))))"""})
+
+
+def chain(d: Path, want: int = 0, n: int = 120, work: int = 60, trap: int = 0) -> bytes:
+    """Three programs: prog calls mid's `step` `n` times, which calls lib's `work` twice.
+    lib and mid each make a host call (memory.grow) once in a while, inside a call the
+    core may have made; `trap`: lib's call of that number traps."""
+    w = """package demo:c;
+interface lib { work: func(x: u32) -> u32; }
+interface mid { step: func(x: u32, y: u64) -> u64; }
+world lib-w { export lib; }
+world mid-w { import lib; export mid; }
+world prog-w { import mid; export wasi:cli/run@0.2.0; }
+"""
+    count = "(global.set $n (i32.add (global.get $n) (i32.const 1)))"
+
+    def grow(every: int) -> str:
+        return (f"(if (i32.eqz (i32.rem_u (global.get $n) (i32.const {every})))"
+                " (then (drop (memory.grow (i32.const 0)))))")
+    lib = f"""(module {HEAD} (global $n (mut i32) (i32.const 0))
+  (func (export "demo:c/lib#work") (param $x i32) (result i32) (local $i i32)
+    {count} {grow(37)}
+    (if (i32.eq (global.get $n) (i32.const {trap})) (then (unreachable)))
+    (loop $l
+      (local.set $x (i32.add (i32.mul (local.get $x) (i32.const 1664525)) (i32.const 1013904223)))
+      (i32.store (i32.const 64) (i32.xor (i32.load (i32.const 64)) (local.get $x)))
+      (br_if $l (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const {work}))))
+    (i32.xor (local.get $x) (i32.load (i32.const 64)))))"""
+    mid = f"""(module (import "demo:c/lib" "work" (func $work (param i32) (result i32)))
+  {HEAD} (global $n (mut i32) (i32.const 0))
+  (func (export "demo:c/mid#step") (param $x i32) (param $y i64) (result i64)
+    {count} {grow(23)}
+    (i64.or (i64.shl (i64.extend_i32_u (call $work (local.get $x))) (i64.const 32))
+            (i64.extend_i32_u (call $work (i32.wrap_i64 (local.get $y)))))))"""
+    prog = f"""(module (import "demo:c/mid" "step" (func $step (param i32 i64) (result i64)))
+  {HEAD}
+  (func (export "wasi:cli/run@0.2.0#run") (result i32) (local $i i32) (local $h i64)
+    (loop $l
+      (local.set $h (i64.add (i64.mul (local.get $h) (i64.const 31)) (call $step (local.get $i) (local.get $h))))
+      (br_if $l (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const {n}))))
+    (local.set $i (i32.wrap_i64 (i64.xor (local.get $h) (i64.shr_u (local.get $h) (i64.const 32)))))
+    (i32.store (i32.const 0) (local.get $i))
+    (i32.ne (local.get $i) (i32.const {want}))))"""
+    return _compose(d, {"c.wit": w, "deps/cli.wit": RUN_WIT}, {"lib": lib, "mid": mid, "prog": prog},
+                    {"lib": "mid"})
+
+
+def gate_cases(seeds=range(4)) -> dict[str, tuple[bytes, int | str, bytes, int]]:
+    """Compositions whose calls the core may make itself, as `all_cases`."""
+    import tempfile
+    from wpu import compose
+    from wpu.model import TrapError
+    from wpu.wasi2 import Wasi2
+    out: dict = {}
+
+    def add(name: str, make) -> None:
+        def run(want: int):
+            with tempfile.TemporaryDirectory() as x:
+                data = make(Path(x), want)
+            r = compose.model(data, Wasi2(), max_pages=2)
+            try:
+                return data, r.run(), r
+            except TrapError as e:
+                return data, e.code.name, r
+        data, end, r = run(0)
+        if end == 1:                          # (with the hash the model came to)
+            data, end, r = run(int.from_bytes(r.parts[-1].mem.read(0, 4), "little"))
+        out[name] = data, end, b"", r.calls
+    for s in seeds:
+        add(f"values{s}", lambda d, w, s=s: values(s, d, w))
+    add("valuesbad", lambda d, w: values(1, d, w, bad=True))
+    add("chain", chain)
+    add("chaintrap", lambda d, w: chain(d, w, trap=101))
+    add("chainlong", lambda d, w: chain(d, w, n=25, work=1500))
+    assert all(v[1] == ("UNREACHABLE" if k in ("valuesbad", "chaintrap") else 0) for k, v in out.items())
+    return out
+
+
+def _typed(x):
+    """compose._values' type as canon.py has it."""
+    return x if isinstance(x, str) else (x[0], tuple(f"l{i}" for i in range(x[1])))
 
 
 # ----------------------------------------------------------------- a WASI resource
