@@ -258,6 +258,8 @@ struct Wait {
     set: Option<usize>,
     /// it has an event: for an end, the elements copied
     event: Option<u32>,
+    /// when it happened
+    at: Instant,
     what: What,
 }
 
@@ -320,7 +322,7 @@ impl P3 {
     }
 
     fn add_end(&mut self, ty: EndTy, readable: bool, other: Other) -> usize {
-        self.waits.add(Wait { prog: 0, handle: 0, set: None, event: None,
+        self.waits.add(Wait { prog: 0, handle: 0, set: None, event: None, at: Instant::now(),
                               what: What::End(End { ty, readable, at: At::Idle, other, buf: None }) })
     }
 
@@ -333,8 +335,19 @@ impl P3 {
 
     /// The copy got `n` elements far: an event, whose value is settled when taken.
     fn notify(&mut self, i: usize, n: u32) -> Result<(), Fault> {
-        self.waits.get(i)?.event = Some(n);
+        let w = self.waits.get(i)?;
+        (w.event, w.at) = (Some(n), Instant::now());
         Ok(())
+    }
+
+    /// The event of set `s` that happened first, however late anybody looks (what comes
+    /// first must not depend on how busy the core is): when, and its place in the set.
+    fn first_of(&mut self, s: usize) -> Result<Option<(Instant, usize)>, Fault> {
+        let elems = std::mem::take(&mut self.sets.get(s)?.elems);
+        let first = elems.iter().enumerate()
+            .filter_map(|(k, &i)| self.waits.get(i).ok().filter(|w| w.event.is_some()).map(|w| (w.at, k))).min();
+        self.sets.get(s)?.elems = elems;
+        Ok(first)
     }
 
     fn has_event(&mut self, i: usize) -> bool {
@@ -378,10 +391,9 @@ impl P3 {
 
     /// The next event of set `s`.
     fn take_of(&mut self, s: usize) -> Result<Option<[u32; 3]>, Fault> {
-        let elems = std::mem::take(&mut self.sets.get(s)?.elems);
-        let k = elems.iter().position(|&i| self.has_event(i));
-        let mut elems = elems;
-        let got = k.map(|k| {
+        let first = self.first_of(s)?;
+        let mut elems = std::mem::take(&mut self.sets.get(s)?.elems);
+        let got = first.map(|(_, k)| {
             let i = elems.remove(k); // (the next one first, next time)
             elems.push(i);
             i
@@ -447,7 +459,7 @@ impl P3 {
             if let What::Call(Call { due: Some(due), state, .. }) = &mut w.what
                 && w.prog == p && *state == STARTED && *due <= *now.get_or_insert_with(Instant::now) {
                 *state = RETURNED;
-                w.event = Some(0);
+                (w.event, w.at) = (Some(0), *due);
             }
         }
     }
@@ -463,6 +475,7 @@ impl P3 {
     fn now(&mut self, i: usize, state: u32) -> Result<(), Fault> {
         self.call(i)?.state = state;
         let w = self.waits.get(i)?;
+        w.at = Instant::now();
         if w.handle != 0 {
             w.event = Some(0);
         }
@@ -588,8 +601,9 @@ struct Task<'a> {
     /// asked to end, and told so
     cancel: bool,
     told: bool,
-    /// what it waits for, and whether a cancel ends that
+    /// what it waits for, and whether a cancel ends that; since when
     wait: Option<(On, bool)>,
+    since: Instant,
 }
 
 impl Task<'_> {
@@ -773,9 +787,30 @@ impl<'a> Client<'a> {
         if let On::Back(Some(k)) | On::Set(k, _) = on {
             self.st(|s| Ok(s.p3.sets.get(k)?.waiting += 1))?;
         }
-        self.tasks.list.get(t)?.wait = Some((on, cancellable));
+        let k = self.tasks.list.get(t)?;
+        (k.wait, k.since) = (Some((on, cancellable)), Instant::now());
         self.tasks.waiting.push(t);
         Ok(())
+    }
+
+    /// When what task `t` waits for came: whoever waited for the first goes on first.
+    fn when(&mut self, t: usize) -> Result<Option<Instant>, Bad> {
+        let k = self.tasks.list.get(t)?;
+        let Some((on, cancellable)) = k.wait else { return Ok(None) };
+        if cancellable && k.cancel && !k.told {
+            return Ok(Some(k.since));
+        }
+        let since = k.since;
+        self.st(|s| Ok(match on {
+            On::Enter | On::Back(None) | On::Yield => Some(since),
+            On::Back(Some(k)) | On::Set(k, _) => s.p3.first_of(k)?.map(|f| f.0),
+            On::Copy(i) => Some(s.p3.waits.get(i)?).filter(|w| w.event.is_some()).map(|w| w.at),
+            On::Call(i) | On::End(i) => {
+                let over = s.p3.call(i)?.state >= RETURNED;
+                Some(s.p3.waits.get(i)?.at).filter(|_| over)
+            }
+            On::At(d) => Some(d),
+        }))
     }
 
     /// Go on with task `t`, if what it waits for has come.
@@ -825,7 +860,13 @@ impl<'a> Client<'a> {
             self.step(p)?;
         }
         let mut due: Option<Instant> = None;
+        let mut waiting = Vec::with_capacity(self.tasks.waiting.len());
         for t in self.tasks.waiting.clone() {
+            let came = self.when(t)?;
+            waiting.push((came.is_none(), came, t));
+        }
+        waiting.sort_by_key(|w| (w.0, w.1)); // (those it has not come for last)
+        for (_, _, t) in waiting {
             if self.go(t)? {
                 return Ok(());
             }
@@ -874,10 +915,10 @@ impl<'a> Client<'a> {
         }
         let ret = c.ty.in_memory(c.async_).1.then(|| args[np - 1] as u32);
         let what = What::Call(Call { state: STARTING, due: None, task: None, cancelled: false, told: false, flat: Vec::new() });
-        let i = self.st(|s| Ok(s.p3.waits.add(Wait { prog: p, handle: 0, set: None, event: None, what })))?;
+        let i = self.st(|s| Ok(s.p3.waits.add(Wait { prog: p, handle: 0, set: None, event: None, at: Instant::now(), what })))?;
         let t = self.tasks.list.add(Task { prog: c.prog, run: c.func, callback: c.callback, callee: Some(c), caller: p,
                                            call: i, args: args.to_vec(), ret, storage: Vec::new(), returned: false,
-                                           cancel: false, told: false, wait: None });
+                                           cancel: false, told: false, wait: None, since: Instant::now() });
         self.st(|s| Ok(s.p3.call(i)?.task = Some(t)))?;
         self.enter(t)?;
         if !c.async_ {
@@ -1092,7 +1133,7 @@ impl<'a> Client<'a> {
     pub(crate) fn main(&mut self, p: usize, run: u32, callback: Option<u32>) -> Result<HostResult, Bad> {
         let t = self.tasks.list.add(Task { prog: p, run, callback, callee: None, caller: p, call: 0, args: Vec::new(),
                                            ret: None, storage: Vec::new(), returned: false, cancel: false,
-                                           told: false, wait: None });
+                                           told: false, wait: None, since: Instant::now() });
         if callback.is_some() {
             crate::signal::catch();
             self.tasks.main = Some(t);
@@ -1368,7 +1409,7 @@ impl<'a> Client<'a> {
                 let h = self.st(|s| {
                     let what = What::Call(Call { state: STARTED, due: Some(due), task: None, cancelled: false,
                                                  told: false, flat: Vec::new() });
-                    let i = s.p3.waits.add(Wait { prog: p, handle: 0, set: None, event: None, what });
+                    let i = s.p3.waits.add(Wait { prog: p, handle: 0, set: None, event: None, at: Instant::now(), what });
                     s.handle(p, i)
                 })?;
                 return Ok(HostResult::Ok(Results::from_slice(&[(STARTED | h << 4) as u64])));

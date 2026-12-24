@@ -187,7 +187,7 @@ CASES: dict[str, str] = {
     "nap": SET + _call("$nap (i32.const 10) (i32.const 0)", 64) + EVENT + GOT % 64 + LEAVE % ("$a", "$a"),
     # three at the same time: the shortest ends first
     "naps": SET + _call("$nap (i32.const 300) (i32.const 0)", 64) + _call("$nap (i32.const 10) (i32.const 0)", 68)
-    + _call("$nap (i32.const 150) (i32.const 0)", 72) + (EVENT + GOT % 64 + GOT % 68 + GOT % 72) * 3,
+    + _call("$nap (i32.const 150) (i32.const 0)", 72) + EVENT * 3 + GOT % 64 + GOT % 68 + GOT % 72,
     "block": SET + _call("$wblock (i32.const 10)", 64) + EVENT + GOT % 64 + LEAVE % ("$a", "$a"),
     # one call at a time inside lib: the second starts when the first is over
     "blocks": SET + _call("$wblock (i32.const 100)", 64) + _call("$wblock (i32.const 10)", 68, "$b")

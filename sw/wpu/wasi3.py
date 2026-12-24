@@ -25,6 +25,8 @@ their type (canon.py), unlike 0.2's, whose lowering is written out.
 
 from __future__ import annotations
 
+import dataclasses
+import math
 import time
 from dataclasses import dataclass
 from typing import Callable
@@ -46,6 +48,7 @@ STARTING, STARTED, RETURNED, CANCELLED_BEFORE_STARTED, CANCELLED_BEFORE_RETURNED
 class Waitable:
     def __init__(self):
         self.event: Callable[[], tuple[int, int, int]] | None = None
+        self.at = 0                           # when it happened
         self.set: WaitableSet | None = None
 
     def join(self, s: WaitableSet | None) -> None:
@@ -65,13 +68,22 @@ class WaitableSet:
         self.elems: list[Waitable] = []
         self.waiting = 0                      # tasks that wait for it
 
+    def first(self) -> Waitable | None:
+        """The one whose event happened first, however late anybody looks: what comes
+        first must not depend on how busy the core is."""
+        return min((w for w in self.elems if w.event is not None), key=lambda w: w.at, default=None)
+
+    def since(self) -> int | None:
+        w = self.first()
+        return None if w is None else w.at
+
     def take(self) -> tuple[int, int, int] | None:
-        for w in self.elems:
-            if w.event is not None:
-                self.elems.remove(w)          # (the next one first, next time)
-                self.elems.append(w)
-                return w.take()
-        return None
+        w = self.first()
+        if w is None:
+            return None
+        self.elems.remove(w)                  # (the next one first, next time)
+        self.elems.append(w)
+        return w.take()
 
 
 class Subtask(Waitable):
@@ -89,8 +101,9 @@ class Subtask(Waitable):
     def resolved(self) -> bool:
         return self.state >= RETURNED
 
-    def now(self, state: int) -> None:
+    def now(self, state: int, at: int | None = None) -> None:
         self.state = state
+        self.at = time.monotonic_ns() if at is None else at
         if self.handle:
             self.event = self._event
 
@@ -108,11 +121,21 @@ class Subtask(Waitable):
 class Wait:
     """What a task waits for: `ready` gives something but None once it has come, and
     `then` takes that. `due`: a time it may come at. `cancellable`: a request to cancel
-    the task ends the wait."""
+    the task ends the wait. `since`: when it came, if not at `due`, nor when the wait
+    began (`began`)."""
     ready: Callable[[], object]
     then: Callable[[object], object]
     due: int | None = None
     cancellable: bool = False
+    since: Callable[[], int | None] | None = None
+    began: int = dataclasses.field(default_factory=lambda: time.monotonic_ns())
+
+    def came(self) -> float:
+        """When what it waits for came: whoever waited for the first goes on first."""
+        if self.since is not None:
+            t = self.since()
+            return math.inf if t is None else t
+        return self.began if self.due is None else self.due
 
 
 class Task:
@@ -169,7 +192,8 @@ class Task:
             got = f()
         except Parked as p:
             w = p.wait
-            self.sleep(Wait(w.ready, lambda v: self.run(lambda: a.side.answer(w.then(v))), w.due, w.cancellable))
+            self.sleep(Wait(w.ready, lambda v: self.run(lambda: a.side.answer(w.then(v))), w.due, w.cancellable,
+                            w.since, w.began))
             return
         finally:
             a.task = was
@@ -207,7 +231,10 @@ class Task:
             if a.exclusive is not None:
                 return None
             return self.told() or (s.take() if s is not None else (E_NONE, 0, 0))
-        self.sleep(Wait(ready, back, cancellable=True))
+        self.sleep(Wait(ready, back, cancellable=True, since=None if s is None else s.since))
+
+    def came(self) -> float:
+        return 0 if self.cancel == 1 and self.wait.cancellable else self.wait.came()
 
     def told(self):
         """The event of a cancel it has not been told of."""
@@ -259,7 +286,7 @@ class Sched:
             if t.wait is not None and t.wait.cancellable and t.go():
                 return
         self.step()
-        if any(t.go() for t in list(self.waiting)):
+        if any(t.go() for t in sorted(self.waiting, key=Task.came)):
             return
         times = [r.due for p in self.parts for _, r, _ in p.pending] + \
             [t.wait.due for t in self.waiting if t.wait.due is not None]
@@ -329,7 +356,7 @@ class End(Waitable):
             else:
                 r, self.state = CANCELLED if self.state == CANCELLING else COMPLETED, IDLE
             return self.code, self.handle, r | n << 4
-        self.event = event
+        self.event, self.at = event, time.monotonic_ns()
 
     def copy(self, b: Buffer) -> None:
         self.state, o = COPYING, self.other
@@ -484,13 +511,13 @@ class Async:
         for p in [p for p in self.pending if p[1]()]:
             self.pending.remove(p)
             p[2]()
-            p[0].now(RETURNED)
+            p[0].now(RETURNED, p[1].due)
         for h in list(self.w.handles):
             if h is not None and h[0] == "end" and isinstance(h[1].other, (Source, Sink)):
                 h[1].other.step(h[1])
 
     def park(self, ready: Callable[[], object], then: Callable[[object], list[int]], due: int | None = None,
-             cancellable: bool = False) -> list[int]:
+             cancellable: bool = False, since: Callable[[], int | None] | None = None) -> list[int]:
         """A host call that waits: `then`'s results once `ready` gives something, now or
         after the program was left in the call."""
         t = self.task
@@ -501,7 +528,7 @@ class Async:
             return then(v)
         if t is None or not t.t.async_:
             raise AbiTrap("a wait in a function that is not async")
-        raise Parked(Wait(got, then, due, cancellable))
+        raise Parked(Wait(got, then, due, cancellable, since))
 
     # ------------------------------------------------------------------ calls
     def main(self, name: str, callback: str | None, async_: bool) -> int:
@@ -555,7 +582,7 @@ class Async:
         def done(_) -> list[int]:
             sub.deliver()
             return sub.flat
-        return self.park(lambda: sub.resolved or None, done)
+        return self.park(lambda: sub.resolved or None, done, since=lambda: sub.at if sub.resolved else None)
 
     # ------------------------------------------------------------------ imports
     def host(self, f: Callable, t: canon.Func, async_: bool) -> Callable[[list[int]], list[int]]:
@@ -623,7 +650,7 @@ class Async:
     def settled(self, e: Waitable, async_: bool) -> list[int]:
         if e.event is None and async_:
             return [BLOCKED]
-        return self.park(lambda: e.event, lambda _: [e.take()[2]])
+        return self.park(lambda: e.event, lambda _: [e.take()[2]], since=lambda: e.at if e.event else None)
 
     def _cancel(self, t, readable, async_, h) -> list[int]:
         e = self.end(h & M32, t, readable)
@@ -655,7 +682,7 @@ class Async:
         def got(e):
             s.waiting -= 1
             return self._event(e, ptr & M32)
-        return self.park(s.take, got, cancellable=cancellable)
+        return self.park(s.take, got, cancellable=cancellable, since=s.since)
 
     def _waitable_set_poll(self, cancellable, h, ptr) -> list[int]:
         s = self.w.get(h & M32, "set")
@@ -683,7 +710,8 @@ class Async:
             s.cancel()
         if not s.resolved and async_:
             return [BLOCKED]
-        return self.park(lambda: s.resolved or None, lambda _: [s.take()[2]])
+        return self.park(lambda: s.resolved or None, lambda _: [s.take()[2]],
+                         since=lambda: s.at if s.resolved else None)
 
     def _subtask_drop(self, h) -> list[int]:
         s = self.w.get(h & M32, "subtask")
