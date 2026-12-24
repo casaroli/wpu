@@ -361,3 +361,21 @@ programs. Many that wait for long (servers, say) keep others out, though the cor
   same rule as at a program's start.
 - **More slots than contexts:** more programs alive, each with a smaller share of time.
 - It matters for R4 as well, where a program could wait for a place on any core.
+
+## Several components in one context (24 Dec 2026)
+
+**Question:** do the components of one program need isolation from each other?
+Yes: the component model gives a component no way to share its memory, each program is
+compiled for a memory that is its own, and a component may hold somebody else's library.
+But it does not have to be a context each. Wasmtime keeps components apart inside one
+process, with a memory for each and checks in the compiled code.
+
+- **The WPU's way to do the same:** the converter merges the programs into one image with
+  several memories (multi-memory), and a call between them is an ordinary call plus the
+  copy. A composition would then take one of the 8 places in place of one per program.
+- **What it costs:** a second memory region in each context (hardware), and trust: the
+  converter, which is untrusted today (D-008), would keep the programs apart, unless the
+  core checks which code may use which memory.
+- For components that trust each other only. D-098 (a context each) stands, and R4's call
+  instruction makes the switch cheap without giving anything up.
+- Timing between the programs of one composition is not hidden: they share a slot.

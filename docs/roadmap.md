@@ -54,7 +54,7 @@ timeline
 | **R1** | Memory in DDR, profile v1, floats, WASI p1, native manager, `./prog.wasm`, swapping | **done** |
 | **R2** | Threads on one core: atomics, wait/notify, wasi-threads (VERSION 9, 10) | **done** |
 | — | Isolation between programs on a shared core: slots in the core, the save engine (D-089 to D-093, VERSION 11, 12) | **done** (board; simulation, proof and 88 mutants, 24 Dec) |
-| R3 | Component model, WASI 0.2/0.3, signals | **built** (board and simulation, 24 Dec; D-095 to D-102 proposed): WASI 0.2 programs ([r3.md](r3.md) §4), compositions of several programs (§5) and WASI 0.3 programs (§6) run, with async calls between programs (§7); signals end a program cleanly (§8) |
+| R3 | Component model, WASI 0.2/0.3, signals | **built** (board and simulation, 24 Dec; D-095 to D-102): WASI 0.2 programs ([r3.md](r3.md) §4), compositions of several programs (§5) and WASI 0.3 programs (§6) run, with async calls between programs (§7); signals end a program cleanly (§8) |
 | R4 | Several cores | planned |
 | R5 | Clock: 250–300 MHz | planned |
 | R6 | AWS EC2 F2 instances (D-094) | planned |
@@ -177,7 +177,7 @@ isolation from the hardware, not from a runtime.
 ### 5.3 R4: cores in parallel, designed together with calls and atomics (D-059, D-060)
 
 These three share logic between cores, so they are designed as one. What fits on which
-board, measured, and a proposed order of work: [r4.md](r4.md) (a draft).
+board, measured, and the order of work (D-103): [r4.md](r4.md).
 
 - **Cores:** N cores, each with its own code and stack pools in BRAM. Linear memory
   is in DDR, behind per-core caches for cacheable regions. Contexts are pinned to a
