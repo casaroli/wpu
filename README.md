@@ -138,6 +138,7 @@ setup: [docs/toolchain.md](docs/toolchain.md). The board: an Ultra96-v2 with PYN
 | [demo.md](docs/demo.md) | The demo: the WPU against Wasmtime and WAMR, step by step |
 | [r1.md](docs/r1.md) | R1 explained: the parts, how a program runs, isolation, verification |
 | [roadmap.md](docs/roadmap.md) | Where we are and where we are going (R3 to R6) |
+| [r4.md](docs/r4.md) | Several cores: what fits on which board, and the proposed order (a draft) |
 | [r2.md](docs/r2.md) | R2 (threads): the design, the builds and what was measured; isolation between programs on a shared core (§10) |
 | [ideas.md](docs/ideas.md) | Ideas and explorations: questions explored, not decisions or plans |
 | [decisions.md](docs/decisions.md) | Every design decision, with its reasons |

@@ -176,7 +176,8 @@ isolation from the hardware, not from a runtime.
 
 ### 5.3 R4: cores in parallel, designed together with calls and atomics (D-059, D-060)
 
-These three share logic between cores, so they are designed as one.
+These three share logic between cores, so they are designed as one. What fits on which
+board, measured, and a proposed order of work: [r4.md](r4.md) (a draft).
 
 - **Cores:** N cores, each with its own code and stack pools in BRAM. Linear memory
   is in DDR, behind per-core caches for cacheable regions. Contexts are pinned to a
