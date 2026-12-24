@@ -283,8 +283,9 @@ impl<const N: usize> Vals<N> {
     pub fn pop(&mut self) -> u64 {
         let Some(&x) = self.last() else { return 0 };
         self.n -= 1;
+        self.more.truncate(self.n);
         if self.n == N {
-            self.inl.copy_from_slice(&self.more[..N]);
+            self.inl.copy_from_slice(&self.more);
         }
         x
     }
@@ -2703,8 +2704,7 @@ mod tests {
         }
     }
 
-    /// A wait is idle after a whole turn of its program's, however long that takes;
-    /// after a tick where turns do not count.
+    /// Values taken off one by one, from the heap and in place.
     #[test]
     fn values_popped() {
         for n in 0..5u64 {
@@ -2717,6 +2717,8 @@ mod tests {
         }
     }
 
+    /// A wait is idle after a whole turn of its program's, however long that takes;
+    /// after a tick where turns do not count.
     #[test]
     fn still_counts_own_turns() {
         let mut h = Turns(Some(7));

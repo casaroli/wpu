@@ -232,7 +232,11 @@ board-mgrd: $(WPU_OUT)/wpu.bit $(MGR_BIN) $(MGRD_DEMO)
 # program alone, all at once with more programs than contexts (swapping), stdin
 # waits, Ctrl-Z and kills. The gate for software-only changes to wpu-mgrd/wpu-run;
 # the simulation (tests/rtl/test_mgr.py) stays the gate for RTL changes.
-board-daemon: board-mgrd $(BOARD_DIR)/wasi/bench/writes.wasm $(THREAD_PROGS) $(P2_PROGS) $(P3_PROGS)
+# (the manager's unit tests, on this host)
+mgr-test:
+	cd sw/wpu-mgr && $(CARGO) test -q
+.PHONY: mgr-test
+board-daemon: mgr-test board-mgrd $(BOARD_DIR)/wasi/bench/writes.wasm $(THREAD_PROGS) $(P2_PROGS) $(P3_PROGS)
 	.venv/bin/python tools/board/daemon_check.py --board $(BOARD)
 .PHONY: board-daemon
 
