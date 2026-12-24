@@ -186,6 +186,30 @@ removes most of the supervisor gap; under Linux, wpu-mgrd would shrink to policy
   with no host would need software floats compiled into the module.
 - Not pursued: an exact number needs a build option to leave the unit out.
 
+## A hybrid float unit: some hardware, tables, some software (24 Dec 2026)
+
+**Question:** between the float unit (about 4,700 LUTs, D-064) and software floats
+(D-108), is there a middle, with tables in block RAM?
+
+- **What software spends:** about 170 instructions for an f64 add or multiply, 205 for a
+  divide, 182 for a square root, 36 for a compare (the converter's routines, ordinary
+  numbers, call included). Little of an add or multiply is the arithmetic itself, which
+  the core's adder and multiplier do in a few instructions. The rest is taking the
+  numbers apart, special cases, aligning, rounding and putting together.
+- **Tables** give first guesses for divide and square root, the rare operations, and the
+  routines need none: the core has an integer divider. Tables do not shorten the rest.
+- **A few integer instructions for the software** would: take apart (sign, exponent,
+  significand with its hidden 1, kind), shift right keeping what falls out in the lowest
+  bit, round and put together. The core has the shifter, the leading-zero count, the
+  multiplier and the divider. A guess, not measured: 40 to 60 instructions an operation.
+- **Microcode in block RAM** is where memory helps: the routine's steps in a table, run
+  on the core's own shifter, multiplier and divider, no instruction fetch. Faster than
+  the instructions above, but it adds inputs to the paths that limit the clock (slack
+  +0.011 ns in VERSION 13).
+- **To decide on:** the LUTs of the float unit today, measured without it; then a
+  prototype of the instructions. Worth it if they cost much less than the unit and make
+  floats several times faster than software.
+
 ## The WPU as the main CPU of a microcontroller (15 Dec 2026)
 
 **Question:** instead of a WPU beside a CPU, what about the WPU as the
