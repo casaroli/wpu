@@ -1,6 +1,6 @@
 # WPU roadmap: where we are, where we are going
 
-Updated 24 Dec 2026, with R3 under way. The order of work is agreed in D-055 (DDR, then core
+Updated 24 Dec 2026, with R3 built. The order of work is agreed in D-055 (DDR, then core
 features, then parallel cores, then the clock) and cut into releases, each ending in
 something a user can run (D-061). Every decision is in [decisions.md](decisions.md).
 
@@ -54,7 +54,7 @@ timeline
 | **R1** | Memory in DDR, profile v1, floats, WASI p1, native manager, `./prog.wasm`, swapping | **done** |
 | **R2** | Threads on one core: atomics, wait/notify, wasi-threads (VERSION 9, 10) | **done** |
 | — | Isolation between programs on a shared core: slots in the core, the save engine (D-089 to D-093, VERSION 11, 12) | **done** (board; simulation, proof and 88 mutants, 24 Dec) |
-| R3 | Component model, WASI 0.2/0.3, signals | **under way**: WASI 0.2 programs ([r3.md](r3.md) §4), compositions of several programs (§5) and WASI 0.3 programs (§6) run, with async calls between programs (§7); signals end a program cleanly (§8) |
+| R3 | Component model, WASI 0.2/0.3, signals | **built** (board and simulation, 24 Dec; D-095 to D-102 proposed): WASI 0.2 programs ([r3.md](r3.md) §4), compositions of several programs (§5) and WASI 0.3 programs (§6) run, with async calls between programs (§7); signals end a program cleanly (§8) |
 | R4 | Several cores | planned |
 | R5 | Clock: 250–300 MHz | planned |
 | R6 | AWS EC2 F2 instances (D-094) | planned |
