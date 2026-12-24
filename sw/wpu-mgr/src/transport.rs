@@ -85,8 +85,9 @@ pub trait Transport: Send + Sync {
     fn barrier(&self) {}
     /// D-070: a buffer of its own for one program's linear memory, at the returned
     /// offset in the window. None: this transport has one shared buffer, which the
-    /// manager carves.
-    fn alloc_mem(&self, _bytes: u64) -> Option<Result<u64, String>> {
+    /// manager carves. `cached`: the process that maps it (`export_mem`) gets it cached
+    /// (`worker::dev_read`, `dev_write`), if the kernel can; only for a program without threads.
+    fn alloc_mem(&self, _bytes: u64, _cached: bool) -> Option<Result<u64, String>> {
         None
     }
     /// Give back a buffer from `alloc_mem`.
@@ -143,6 +144,8 @@ pub mod board {
         regs: *mut u32,
         regs_len: usize,
         drm_fd: i32,
+        /// the kernel's heap over the CMA area, or -1
+        heap_fd: i32,
         win_phys: u64,
         win_len: u64,
         per_program: bool,
@@ -188,6 +191,13 @@ pub mod board {
         pad: u32,
     }
     #[repr(C)]
+    struct HeapAlloc {
+        len: u64,
+        fd: u32,
+        fd_flags: u32,
+        heap_flags: u64,
+    }
+    #[repr(C)]
     struct PrimeHandle {
         handle: u32,
         flags: u32,
@@ -207,7 +217,10 @@ pub mod board {
     const ZOCL_INFO_BO: u64 = iowr(DRM_COMMAND_BASE + 5, size_of::<InfoBo>());
     const GEM_CLOSE: u64 = iow(0x09, size_of::<GemClose>());
     const PRIME_HANDLE_TO_FD: u64 = iowr(0x2d, size_of::<PrimeHandle>());
+    const PRIME_FD_TO_HANDLE: u64 = iowr(0x2e, size_of::<PrimeHandle>());
     const ZOCL_BO_FLAGS_CMA: u32 = 1 << 28;
+    // linux/dma-heap.h: _IOWR('H', 0, struct dma_heap_allocation_data)
+    const DMA_HEAP_ALLOC: u64 = (3 << 30) | ((size_of::<HeapAlloc>() as u64) << 16) | ((b'H' as u64) << 8);
 
     /// Smallest window to fall back to; CMA left for others (PYNQ, the display).
     const MIN_WINDOW: usize = 16 << 20;
@@ -268,7 +281,10 @@ pub mod board {
                 }
                 let p = CString::new("/dev/dri/renderD128").unwrap();
                 let drm_fd = libc::open(p.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC);
-                let mut b = Board { regs: regs as *mut u32, regs_len: len, drm_fd, win_phys: 0, win_len: 0,
+                let p = CString::new("/dev/dma_heap/reserved").unwrap();
+                let heap_fd = if std::env::var_os("WPU_UNCACHED").is_some() { -1 }
+                              else { libc::open(p.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+                let mut b = Board { regs: regs as *mut u32, regs_len: len, drm_fd, heap_fd, win_phys: 0, win_len: 0,
                                     per_program: false, code_off: None, bufs: Mutex::new(Vec::new()) };
                 if drm_fd < 0 {
                     return Err(err("open /dev/dri/renderD128 (zocl)"));
@@ -302,7 +318,7 @@ pub mod board {
         /// Allocate and map a zocl CMA buffer; returns its offset in the window. In the
         /// shared layout the first buffer is the window.
         fn alloc_bo(&mut self, n: usize) -> Result<u64, String> {
-            let buf = unsafe { self.new_bo(n)? };
+            let buf = unsafe { self.new_bo(n, false)? };
             let (phys, buf) = buf;
             if !self.per_program {
                 self.win_phys = phys;
@@ -313,14 +329,37 @@ pub mod board {
             Ok(off)
         }
 
-        unsafe fn new_bo(&self, n: usize) -> Result<(u64, Buf), String> {
+        /// A buffer of the kernel's CMA heap, as a zocl handle; 0 if it could not be had.
+        /// Its dma-buf maps cached; zocl's mapping of it is uncached, as of its own
+        /// buffers. The heap zeroes it, and the import cleans it out of the A53's caches.
+        unsafe fn heap_bo(&self, n: usize) -> u32 {
+            unsafe {
+                let mut a = HeapAlloc { len: n as u64, fd: 0, fd_flags: (libc::O_RDWR | libc::O_CLOEXEC) as u32,
+                                        heap_flags: 0 };
+                if self.heap_fd < 0 || libc::ioctl(self.heap_fd, DMA_HEAP_ALLOC as _, &mut a) != 0 {
+                    return 0;
+                }
+                let mut p = PrimeHandle { handle: 0, flags: 0, fd: a.fd as i32 };
+                let r = libc::ioctl(self.drm_fd, PRIME_FD_TO_HANDLE as _, &mut p);
+                libc::close(a.fd as i32); // (the handle keeps the buffer)
+                if r != 0 { 0 } else { p.handle }
+            }
+        }
+
+        unsafe fn new_bo(&self, n: usize, cached: bool) -> Result<(u64, Buf), String> {
             unsafe {
                 // a large contiguous allocation can fail while the kernel is still
                 // migrating pages out of the CMA area (just after another buffer was
                 // freed): try a few times
                 let mut c = CreateBo { size: n as u64, handle: 0, flags: ZOCL_BO_FLAGS_CMA };
                 let mut tries = 0;
-                while libc::ioctl(self.drm_fd, ZOCL_CREATE_BO as _, &mut c) != 0 {
+                loop {
+                    if cached {
+                        c.handle = self.heap_bo(n);
+                    }
+                    if c.handle != 0 || libc::ioctl(self.drm_fd, ZOCL_CREATE_BO as _, &mut c) == 0 {
+                        break;
+                    }
                     tries += 1;
                     if tries == 10 {
                         return Err(err("zocl: allocate a memory buffer"));
@@ -391,6 +430,9 @@ pub mod board {
                 if self.drm_fd >= 0 {
                     libc::close(self.drm_fd);
                 }
+                if self.heap_fd >= 0 {
+                    libc::close(self.heap_fd);
+                }
                 libc::munmap(self.regs as *mut _, self.regs_len);
             }
         }
@@ -438,13 +480,13 @@ pub mod board {
             let p = self.at(off, data.len());
             unsafe { ptr::copy_nonoverlapping(data.as_ptr(), p, data.len()) }
         }
-        fn alloc_mem(&self, bytes: u64) -> Option<Result<u64, String>> {
+        fn alloc_mem(&self, bytes: u64, cached: bool) -> Option<Result<u64, String>> {
             if !self.per_program {
                 return None;
             }
             // at least a page: a program without memory still gets a (tiny) buffer
             let n = (bytes.max(4096) as usize).next_multiple_of(4096);
-            Some(unsafe { self.new_bo(n) }.map(|(_, b)| {
+            Some(unsafe { self.new_bo(n, cached) }.map(|(_, b)| {
                 let off = b.off;
                 self.bufs.lock().unwrap().push(b);
                 off

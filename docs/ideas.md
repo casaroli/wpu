@@ -313,6 +313,9 @@ planned).
 
 ## Reading a program's memory (24 Dec 2026)
 
+**Built** (D-104, `r4.md` §6), another way than below: a buffer of the kernel's CMA heap has
+a cached mapping of its own and an uncached one through zocl. 33 times faster.
+
 Measured with compositions (`r3.md` §5): the manager reads a program's memory at 28 ns
 a byte (about 35 MB/s) and writes it at 0.9 ns. The buffer is mapped uncached, and the
 A53 waits for DDR on every load. It limits a program's output and every list passed

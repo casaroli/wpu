@@ -615,7 +615,7 @@ pub fn main(wpu: Arc<Wpu>, mut a: Vec<String>) -> Result<u8, String> {
         let t0 = std::time::Instant::now();
         let mut got = Vec::new();
         while got.len() < alive as usize && target > 0 {
-            match wpu.t.alloc_mem(target) {
+            match wpu.t.alloc_mem(target, false) {
                 Some(Ok(off)) => got.push(off),
                 _ => break,
             }

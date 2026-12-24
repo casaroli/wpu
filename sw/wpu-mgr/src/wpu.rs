@@ -1091,7 +1091,7 @@ impl Program {
             }
             // (a program without a memory needs no buffer: a region of none, in the window)
             let b = if i == P_MEM && self.sizes[i] > 0 {
-                match self.wpu.t.alloc_mem(self.sizes[i] as u64) {
+                match self.wpu.t.alloc_mem(self.sizes[i] as u64, spawn_import(&self.img).is_none()) {
                     Some(Ok(off)) => {
                         self.own_mem = true;
                         Ok(off as u32)
@@ -1428,7 +1428,7 @@ impl Program {
     fn image_at(&mut self) -> Option<u64> {
         if self.image.is_none() {
             let n = self.img_bytes();
-            self.image = match self.wpu.t.alloc_mem(n) {
+            self.image = match self.wpu.t.alloc_mem(n, false) {
                 Some(Ok(off)) => Some((off, true)),
                 Some(Err(_)) => None,
                 None => {

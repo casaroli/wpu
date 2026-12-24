@@ -135,8 +135,8 @@ impl<'a> Cur<'a> {
 }
 
 // ------------------------------------------------------------------ memory
-/// The tenant's memory through the worker's own mapping of its slice (device memory:
-/// aligned accesses only).
+/// The tenant's memory through the worker's own mapping of its slice, cached or not
+/// (`dev_read`, `dev_write`).
 pub struct SliceMem {
     base: *mut u8,
     size: u32,
@@ -203,13 +203,26 @@ impl GuestMem for SliceMem {
     }
 }
 
+/// Copy out of a program's memory. The mapping may be cached (a buffer of the kernel's
+/// CMA heap) or not (a program with threads, a worker's slice): the WPU and the daemon
+/// go past the A53's caches, so the lines are dropped first. A line of an uncached
+/// mapping is never in the cache, and dropping it costs little. 32 bytes a load: an
+/// uncached load costs the same whatever its size.
 unsafe fn dev_read(src: *const u8, dst: &mut [u8]) {
     unsafe {
         let n = dst.len();
+        drop_lines(src, n);
         let mut i = 0;
-        while i < n && (src as usize + i) % 8 != 0 {
+        while i < n && !(src as usize + i).is_multiple_of(16) {
             dst[i] = std::ptr::read_volatile(src.add(i));
             i += 1;
+        }
+        #[cfg(target_arch = "aarch64")]
+        while i + 32 <= n {
+            std::arch::asm!("ldp {a:q}, {b:q}, [{s}]", "stp {a:q}, {b:q}, [{d}]", s = in(reg) src.add(i),
+                            d = in(reg) dst.as_mut_ptr().add(i), a = out(vreg) _, b = out(vreg) _,
+                            options(nostack, preserves_flags));
+            i += 32;
         }
         while i + 8 <= n {
             let w = std::ptr::read_volatile(src.add(i) as *const u64);
@@ -223,11 +236,20 @@ unsafe fn dev_read(src: *const u8, dst: &mut [u8]) {
     }
 }
 
+/// Copy into a program's memory, and out of the A53's caches to where the WPU reads it.
+/// In a cached mapping a line written in part is read first, so an old copy of it is
+/// dropped before; and it is written back whole, which would undo what another thread
+/// stored beside it meanwhile: programs with threads get no cached mapping.
 unsafe fn dev_write(dst: *mut u8, src: &[u8]) {
     unsafe {
         let n = src.len();
+        if n == 0 {
+            return;
+        }
+        drop_lines(dst, 1);
+        drop_lines(dst.add(n - 1), 1);
         let mut i = 0;
-        while i < n && (dst as usize + i) % 8 != 0 {
+        while i < n && !(dst as usize + i).is_multiple_of(8) {
             std::ptr::write_volatile(dst.add(i), src[i]);
             i += 1;
         }
@@ -240,7 +262,24 @@ unsafe fn dev_write(dst: *mut u8, src: &[u8]) {
             std::ptr::write_volatile(dst.add(i), src[i]);
             i += 1;
         }
+        drop_lines(dst, n);
     }
+}
+
+/// Write the lines of [p, p + n) back if they are dirty, and drop them from the A53's
+/// caches (64-byte lines); complete when it returns.
+unsafe fn drop_lines(p: *const u8, n: usize) {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let mut a = p as usize & !63;
+        while a < p as usize + n {
+            std::arch::asm!("dc civac, {}", in(reg) a, options(nostack, preserves_flags));
+            a += 64;
+        }
+        std::arch::asm!("dsb sy", options(nostack, preserves_flags));
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    let _ = (p, n);
 }
 
 /// The tenant's memory through the broker (simulation, or DDR not current).

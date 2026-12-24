@@ -64,8 +64,8 @@ pub const DATA: usize = 64 << 10;
 pub const MAX_WRITES: usize = 8;
 pub const WRITES_BYTES: u32 = 256;
 /// The most guest memory the client copies between looks at its gate: 16 KiB take
-/// about 0.6 ms through its uncached mapping (27 MB/s), well inside the pad between
-/// two turns (sched::PAD, 5 ms)
+/// about 0.1 ms through an uncached mapping and a tenth of that through a cached one
+/// (D-104), well inside the pad between two turns (sched::PAD, 5 ms)
 pub const STEP: usize = 16 << 10;
 /// The most one of its system calls moves (a write into the page cache, getrandom
 /// fills a quarter of this): about a millisecond on the board's A53

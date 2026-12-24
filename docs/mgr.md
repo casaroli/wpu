@@ -269,6 +269,13 @@ with the paths the board no longer takes (memory through the mailbox).
   Without a pinned CMA the daemon carves one shared buffer as before and wpu-run
   asks for memory through the mailbox. The host port reaches a program's memory at
   PORT_BASE (the fallback when the write buffer does not drain).
+- **Cached for the client (D-104):** the buffer of a program without threads comes from the
+  kernel's CMA heap (`/dev/dma_heap/reserved`) and is imported into zocl. The dma-buf
+  maps cached, the daemon's own mapping stays uncached. `worker::dev_read` drops the
+  lines before it reads, `dev_write` puts them back after it writes. A program with
+  threads keeps a zocl buffer, uncached on both sides, since a cached write puts back a
+  whole line. `WPU_UNCACHED=1` in the daemon's environment turns it off
+  (`r4.md` §6, `tools/board/readpath.c`).
 - **Swapping (D-072):** up to `--alive` programs (default twice the contexts) are
   live; each gets `--pages` or an equal share of the memory. With buffers of their
   own the share is measured when the daemon starts: it allocates the live
