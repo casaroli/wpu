@@ -1013,6 +1013,70 @@ async def wasi_p2(dut):
 
 
 @cocotb.test()
+async def compositions(dut):
+    """Compositions (R3 step B, D-098), each program in a context of its own: over
+    random types and the ABI's edges both memories are those of the model (their hash,
+    which Wasmtime confirms in tests/sw/test_compose.py), resources with a destructor,
+    a trap in a call; every context is free afterwards."""
+    import shutil
+    import tempfile
+    from tests.common.simcore import run_jobs
+    from tests.sw import compose_cases as cc
+    from wpu import compose
+    from wpu.device import Wpu
+    from wpu.model import TrapError
+    from wpu.wasi2 import Wasi2
+    t, _ = await _setup(dut)
+    assert shutil.which("wasm-tools"), "compositions are built by wasm-tools"
+    src = (ROOT / "tests" / "sw" / "compose_resource.wat").read_text()
+
+    def wat(text):
+        return subprocess.run(["wasm-tools", "parse", "-"], input=text.encode(), check=True,
+                              capture_output=True).stdout
+
+    def body():
+        wpu = Wpu(t)
+        ran = calls = 0
+
+        def both(data):
+            nonlocal ran, calls
+            out = []
+            for make in (compose.model, lambda d, w, **k: compose.device(wpu, d, w, **k)):
+                r = make(data, Wasi2(), max_pages=1)
+                try:
+                    end = r.run()
+                except TrapError as e:
+                    end = e.code.name
+                out.append((end, r.calls, [[h and h[1] for h in p.w.handles] for p in r.parts]))
+            r.close()
+            assert not any(d.allocated for d in wpu.contexts), "a context is not free"
+            assert out[0] == out[1], out
+            ran, calls = ran + 1, calls + r.calls
+            return end
+        # resources: as they should be; WASI's, lent and given; a handle given away; a
+        # trap in the callee
+        with tempfile.TemporaryDirectory(dir=RUN) as d:
+            assert both(cc.stream(Path(d))) == 0
+        assert both(wat(src)) == 0
+        for old, new in (("(call $drop (local.get $b))", "(call $drop (local.get $a))"),
+                         ("(call $drop (local.get $h)) (local.get $r)", "unreachable")):
+            assert src.count(old) == 1
+            end = both(wat(src.replace(old, new)))
+            assert end == "UNREACHABLE", end
+            dut._log.info(f"compositions: trap {end}")
+        for seed in range(-len(cc.EDGES), 4):
+            ty = cc.EDGES[seed] if seed < 0 else cc.random_type(random.Random(seed))
+            with tempfile.TemporaryDirectory(dir=RUN) as d:
+                m = compose.model(cc.build(ty, seed, Path(d)), Wasi2(), max_pages=1)
+                assert m.run() == 1
+                want = int.from_bytes(m.parts[-1].mem.read(0, 4), "little")
+                assert both(cc.build(ty, seed, Path(d), want)) == 0, (seed, ty)
+            dut._log.info(f"compositions: type {seed}, {calls} calls")
+        dut._log.info(f"compositions: {ran} as on the model, {calls} calls between programs")
+    await run_jobs([body])
+
+
+@cocotb.test()
 async def threads(dut):
     """Threads (R2, D-076..D-078): wasi-threads programs on several contexts, served by
     the manager's loop (wpu.threads.DeviceThreads): spawn, wait and notify in the

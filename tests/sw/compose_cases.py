@@ -20,7 +20,7 @@ from wpu.image import F32, F64, I32, I64
 
 PRIM = ["bool", "s8", "u8", "s16", "u16", "s32", "u32", "s64", "u64", "f32", "f64", "char", "string"]
 CORE = {I32: "i32", I64: "i64", F32: "f32", F64: "f64"}
-AREA, HEAP, PAGES = 0x400, 0x1000, 2          # static values, the allocator's start
+AREA, HEAP, PAGES = 0x100, 0x800, 1          # static values, the allocator's start
 
 
 def _tup(n: int, *more):
@@ -239,18 +239,83 @@ def prog_wat(t, r: random.Random, want: int) -> str:
 RUN_WIT = "package wasi:cli@0.2.0;\ninterface run { run: func() -> result; }\n"
 
 
-def build(t, seed: int, d: Path, want: int = 0) -> bytes:
-    """The composed component, by wasm-tools in directory d."""
-    (d / "wit" / "deps").mkdir(parents=True, exist_ok=True)
-    (d / "wit" / "t.wit").write_text(wit(t))
-    (d / "wit" / "deps" / "cli.wit").write_text(RUN_WIT)
+def _compose(d: Path, wits: dict[str, str], progs: dict[str, str]) -> bytes:
+    """`progs` lib and prog (their WAT) for the worlds lib-w and prog-w, composed by
+    wasm-tools in directory d. wits: files under wit/."""
+    for f, text in wits.items():
+        (d / "wit" / f).parent.mkdir(parents=True, exist_ok=True)
+        (d / "wit" / f).write_text(text)
 
     def tool(*a):
         subprocess.run(["wasm-tools", *map(str, a)], check=True, cwd=d, capture_output=True, text=True)
-    r = random.Random(seed)
-    for name, wat in (("lib", lib_wat(t, r)), ("prog", prog_wat(t, r, want))):
+    for name, wat in progs.items():
         (d / f"{name}.wat").write_text(wat)
         tool("component", "embed", "wit", "-w", f"{name}-w", f"{name}.wat", "-o", f"{name}.core.wasm")
         tool("component", "new", f"{name}.core.wasm", "-o", f"{name}.wasm")
     tool("compose", "prog.wasm", "-d", "lib.wasm", "-o", "both.wasm")
     return (d / "both.wasm").read_bytes()
+
+
+def build(t, seed: int, d: Path, want: int = 0) -> bytes:
+    """The composed component."""
+    r = random.Random(seed)
+    return _compose(d, {"t.wit": wit(t), "deps/cli.wit": RUN_WIT},
+                    {"lib": lib_wat(t, r), "prog": prog_wat(t, r, want)})
+
+
+# ----------------------------------------------------------------- a WASI resource
+STREAM_WITS = {
+    "s.wit": """package demo:s;
+interface lib {
+  use wasi:io/streams@0.2.0.{output-stream};
+  lend: func(s: borrow<output-stream>);
+  give: func(s: output-stream);
+}
+world lib-w { import wasi:io/streams@0.2.0; export lib; }
+world prog-w { import wasi:cli/stdout@0.2.0; import lib; export wasi:cli/run@0.2.0; }
+""",
+    "deps/cli/cli.wit": RUN_WIT + """interface stdout {
+  use wasi:io/streams@0.2.0.{output-stream};
+  get-stdout: func() -> output-stream;
+}
+""",
+    "deps/io/io.wit": """package wasi:io@0.2.0;
+interface error { resource error; }
+interface streams {
+  use error.{error};
+  variant stream-error { last-operation-failed(error), closed }
+  resource output-stream {
+    blocking-write-and-flush: func(contents: list<u8>) -> result<_, stream-error>;
+  }
+}
+"""}
+_IO = """(import "wasi:io/streams@0.2.0" "[method]output-stream.blocking-write-and-flush"
+    (func $w (param i32 i32 i32 i32)))
+  (import "wasi:io/streams@0.2.0" "[resource-drop]output-stream" (func $drop (param i32)))"""
+STREAM_LIB = f"""(module {_IO}
+  (memory (export "memory") 1) (data (i32.const 16) "lent\\0agiven\\0a")
+  (func (export "demo:s/lib#lend") (param $h i32)
+    (call $w (local.get $h) (i32.const 16) (i32.const 5) (i32.const 0)) (call $drop (local.get $h)))
+  (func (export "demo:s/lib#give") (param $h i32)
+    (call $w (local.get $h) (i32.const 21) (i32.const 6) (i32.const 0)) (call $drop (local.get $h))))"""
+STREAM_PROG = """(module
+  (import "wasi:io/streams@0.2.0" "[method]output-stream.blocking-write-and-flush"
+    (func $w (param i32 i32 i32 i32)))
+  (import "wasi:cli/stdout@0.2.0" "get-stdout" (func $get (result i32)))
+  (import "demo:s/lib" "lend" (func $lend (param i32)))
+  (import "demo:s/lib" "give" (func $give (param i32)))
+  (memory (export "memory") 1) (data (i32.const 16) "own\\0a")
+  (func (export "wasi:cli/run@0.2.0#run") (result i32) (local $h i32)
+    (local.set $h (call $get))
+    (call $lend (local.get $h))
+    (call $w (local.get $h) (i32.const 16) (i32.const 4) (i32.const 0))
+    (call $lend (local.get $h))
+    (call $give (local.get $h))
+    (i32.const 0)))"""
+
+
+def stream(d: Path) -> bytes:
+    """The program gets stdout and lends it to the library, which writes a line and
+    drops the borrowed handle; writes a line itself; lends it again, then gives it away:
+    the library writes the last line and drops it."""
+    return _compose(d, STREAM_WITS, {"lib": STREAM_LIB, "prog": STREAM_PROG})

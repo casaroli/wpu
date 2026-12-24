@@ -635,7 +635,7 @@ class Part(canon.Side):
         self.prog, self.w = prog, w
         self.ctx = None
         self.busy = False                     # its context is in a call
-        self.lent: list[int] = []             # borrowed handles of the call it is in
+        self.lending: list[int] = []          # its own handles lent in the call it makes
 
     def bind(self, ctx, mem) -> None:
         self.ctx, self.mem = ctx, mem
@@ -653,22 +653,21 @@ class Part(canon.Side):
     def realloc(self, align: int, size: int) -> int:
         return self.w.alloc(align, size)
 
-    # handles: (kind, value) in the program's table; a borrowed one is lent for a call
+    # handles: (kind, value) in the program's table; a borrowed one is lent for a call:
+    # (("borrow", kind), value)
     @staticmethod
     def kind(r: Res):
         return r.name if r.owner is None else r
 
-    def _get(self, h: int, r: Res):
-        k = self.kind(r)
-        e = self.w.handles[h] if 0 < h < len(self.w.handles) else None
-        if e is not None and e[0] == ("borrow", k):
-            return e[1]
-        return self.w.get(h, k)
-
-    lift_borrow = _get
+    def lift_borrow(self, h: int, r: Res):
+        v = self.w.get(h, self.kind(r))
+        self.lending.append(h)
+        return v
 
     def lift_own(self, h: int, r: Res):
         v = self.w.get(h, self.kind(r))
+        if h in self.lending or h in self.w.lent:
+            raise canon.AbiTrap(f"handle {h} is lent, not to be given away")
         self.w.drop(h, self.kind(r))
         return v
 
@@ -679,7 +678,7 @@ class Part(canon.Side):
         if r.owner is not None and r.owner is self.prog.owner:
             return v                          # its own resource: what it stands for
         h = self.w.new(("borrow", self.kind(r)), v)
-        self.lent.append(h)
+        self.w.lent.append(h)
         return h
 
 
@@ -716,11 +715,10 @@ class Running:
             callee = self.parts[im.prog]
             if callee.busy:
                 raise canon.AbiTrap("a component entered while it is in a call")
-            lent, callee.lent = callee.lent, []
             res, got = canon.call(im.type, part, callee, lambda a: callee.call(im.name, a), args)
-            if callee.lent:
+            if callee.w.lent:
                 raise canon.AbiTrap("a borrowed handle kept past its call")
-            callee.lent = lent
+            part.lending = []
             if im.post is not None:
                 callee.call(im.post, got)
             return res
@@ -731,14 +729,13 @@ class Running:
 
         def rep(args):
             leave()
-            return [part._get(args[0] & canon.M32, im.res)]
+            return [w.get(args[0] & canon.M32, im.res)]
 
         def drop(args):
             leave()
             h = args[0] & canon.M32
-            if h in part.lent:
-                part.lent.remove(h)
-                w.drop(h, ("borrow", im.res))
+            if h in w.lent:
+                w.drop(h, im.res)
                 return []
             v = part.lift_own(h, im.res)
             if im.prog >= 0:
@@ -767,3 +764,35 @@ def model(data: bytes, wasi, max_pages: int = 256, **kw) -> Running:
         ctx = Context(convert(ln.progs[i].main), imports=fns, max_pages=max_pages, **kw)
         return ctx, ModelMemory(ctx)
     return Running(ln, wasi, make)
+
+
+def device(wpu, data: bytes, wasi, max_pages: int = 256, **kw) -> Running:
+    """A composition in hardware contexts, one to a program. `close` frees them."""
+    from .convert import convert
+    from .device import Program
+    from .wasi import DeviceMemory
+    ln = link(data)
+    made: list[Program] = []
+
+    class Ctx:
+        def __init__(self, p: Program):
+            self.p, self.call_nested = p, p.call_nested
+
+        def invoke(self, name: str, args: list[int]) -> list[int]:
+            return self.p.invoke(name, *args)
+
+    def close() -> None:
+        while made:
+            made.pop().close()
+
+    def make(i, fns):
+        p = Program(wpu, convert(ln.progs[i].main), imports=fns, max_pages=max_pages, **kw)
+        made.append(p)
+        return Ctx(p), DeviceMemory(p.dev)
+    try:
+        r = Running(ln, wasi, make)
+    except BaseException:
+        close()
+        raise
+    r.close = close
+    return r

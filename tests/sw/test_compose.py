@@ -57,7 +57,19 @@ def test_resource(tmp_path):
     assert wasmtime(tmp_path / "r.wasm").returncode == 0
     rc, r = run(data)
     assert rc == 0 and len(r.parts) == 3
-    assert all(h is None for p in r.parts for h in p.w.handles), "every handle dropped"
+    assert [h[1] for p in r.parts for h in p.w.handles if h] == [44], "every other handle dropped"
+
+
+@needs_tools
+def test_stream(tmp_path):
+    """A WASI resource (stdout) lent to another program, and given to it."""
+    data = cc.stream(tmp_path)
+    want = wasmtime(tmp_path / "both.wasm")
+    assert (want.returncode, want.stdout) == (0, "lent\nown\nlent\ngiven\n")
+    out: list = []
+    r = compose.model(data, Wasi2(stdout=out.append))
+    assert r.run() == 0 and b"".join(out).decode() == want.stdout
+    assert not any(h for p in r.parts for h in p.w.handles)
 
 
 @needs_tools
@@ -65,6 +77,8 @@ def test_resource(tmp_path):
     ("(call $drop (local.get $b))", "(call $drop (local.get $a))"),       # given away
     ("(call $drop (local.get $b))", "(call $drop (i32.const 77))"),       # never one
     ("(call $get (local.get $b)) (i32.const 22)", "(call $get (i32.const 0)) (i32.const 22)"),
+    ("(call $two (local.get $a) (call $make (i32.const 44)))",            # lent and given at once
+     "(call $two (local.get $a) (local.get $a))"),
 ])
 def test_bad_handles_trap(old, new, tmp_path):
     text = (HERE / "compose_resource.wat").read_text()
@@ -72,7 +86,7 @@ def test_bad_handles_trap(old, new, tmp_path):
     data = wat(text.replace(old, new))
     (tmp_path / "r.wasm").write_bytes(data)
     p = wasmtime(tmp_path / "r.wasm")
-    assert p.returncode == 1 and "handle" in p.stderr, p.stderr
+    assert p.returncode == 1 and ("handle" in p.stderr or "resource" in p.stderr), p.stderr
     with pytest.raises(TrapError):
         run(data)
 

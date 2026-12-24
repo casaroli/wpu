@@ -149,9 +149,23 @@ class Wasi2Part(Wasi2):
         self.realloc_name = whole.realloc_name
         self.mem = self.call = None
         self.handles, self.free, self.in_realloc = [None], [], False
+        self.lent: list[int] = []             # borrowed handles of the call it is in
 
     def __getattr__(self, name: str):          # (only what this object has not)
         return getattr(self.whole, name)
+
+    # a WASI resource another program lent: used like one's own; dropping the handle
+    # leaves the resource (compose.Part keeps the count)
+    def get(self, h: int, kind):
+        e = self.handles[h] if 0 < h < len(self.handles) else None
+        return e[1] if e is not None and e[0] == ("borrow", kind) else super().get(h, kind)
+
+    def drop(self, h: int, kind):
+        if h in self.lent:
+            self.get(h, kind)
+            self.lent.remove(h)
+            kind = self.handles[h][0]
+        return super().drop(h, kind)
 
     @property
     def stdin_pos(self):
