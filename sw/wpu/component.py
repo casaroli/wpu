@@ -20,6 +20,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from .convert import ConvertError, Reader, parse
+from .image import I32
 
 PREAMBLE = b"\0asm\x0d\x00\x01\x00"
 
@@ -117,9 +118,11 @@ def _sections(data: bytes) -> list[tuple[int, Reader]]:
     return out
 
 
-def _trampolines(shim: bytes) -> dict[str, tuple[int, int]]:
-    """The shim's exported functions: name -> (table slot, parameter count). Each must
-    be local.get 0..n-1, i32.const slot, call_indirect of its own type on table 0."""
+def _trampolines(shim: bytes) -> dict[str, int | str]:
+    """The shim's exported functions: name -> table slot, or "get" or "set" for one that
+    reads or writes the shim's one i32 global (WASI 0.3: the program's TLS base). A
+    trampoline must be local.get 0..n-1, i32.const slot, call_indirect of its own type
+    on table 0."""
     m = parse(shim)
     out = {}
     for e in m.exports:
@@ -133,6 +136,14 @@ def _trampolines(shim: bytes) -> dict[str, tuple[int, int]]:
         code = Reader(shim, b.locals_offset, b.end)
         if b.locals:
             raise NotAProgram("a shim trampoline has locals")
+        cell = {b"\x23\x00\x0b": ("get", ((), (I32,))), b"\x20\x00\x24\x00\x0b": ("set", ((I32,), ()))}.get(
+            shim[b.locals_offset:b.end])
+        if cell is not None:
+            g = m.globals
+            if (tuple(ft.params), tuple(ft.results)) != cell[1] or len(g) != 1 or not g[0].mutable or g[0].init != 0:
+                raise NotAProgram("a shim function on something other than its i32 global")
+            out[e.name] = cell[0]
+            continue
         for i in range(len(ft.params)):
             if code.byte() != 0x20 or code.u32() != i:
                 raise NotAProgram("a shim trampoline does not pass its parameters on")
@@ -144,21 +155,70 @@ def _trampolines(shim: bytes) -> dict[str, tuple[int, int]]:
         ti = code.u32()
         if m.types[ti] != ft or code.u32() != 0 or code.byte() != 0x0B or not code.eof():
             raise NotAProgram("a shim trampoline is not a plain indirect call")
-        out[e.name] = (slot, len(ft.params))
+        out[e.name] = slot
     return out
 
 
-def _fixup_slots(fixup: bytes) -> dict[int, tuple[str, str]]:
-    """The fixup's table fill: slot -> the import (module, name) put there. It may only
-    import functions and one table, and fill that table with imported functions at
-    constant offsets: no code, memory, globals, data or start."""
+@dataclass
+class Wrapper:
+    """A function of the fixup's own (WASI 0.3): it calls the program's task hook
+    before and after `run` or `cabi_realloc`. params and results are core types; code:
+    the body in pieces, a call as the import (module, name) it calls."""
+    params: tuple[int, ...]
+    results: tuple[int, ...]
+    code: list[bytes | tuple[str, str]]
+
+
+@dataclass
+class Fixup:
+    slots: dict[int, tuple[str, str] | Wrapper]   # what it puts in the shim's table
+    exports: dict[str, Wrapper]
+
+
+def _wrapper(data: bytes, r: Reader, t, imports: list[tuple[str, str]]) -> Wrapper:
+    """A wrapper's body: only local.get/set/tee, i32.const, drop and calls of imports."""
+    code: list = []
+    at = r.pos
+    for _ in range(r.u32()):                  # the locals, as they are
+        r.u32()
+        r.byte()
+    while True:
+        here, op = r.pos, r.byte()
+        if op == 0x10:
+            f = r.u32()
+            if f >= len(imports):
+                raise NotAProgram("a fixup function calls another")
+            code += [data[at:here], imports[f]]
+            at = r.pos
+        elif op in (0x20, 0x21, 0x22):
+            r.u32()
+        elif op == 0x41:
+            r.s32()
+        elif op == 0x0B:
+            if not r.eof():
+                raise NotAProgram("a fixup function goes on after its end")
+            code.append(data[at:r.pos])
+            return Wrapper(*t, code)
+        elif op != 0x1A:
+            raise NotAProgram(f"a fixup function does more than call (opcode {op:#x})")
+
+
+def _fixup(fixup: bytes) -> Fixup:
+    """What the fixup does: it fills one table, which it imports, at constant offsets
+    with functions it imports or wrappers around them (`Wrapper`), and exports
+    wrappers. It may have no memory, globals, data or start."""
     imports: list[tuple[str, str]] = []       # function imports, in order
-    tables = 0
-    out = {}
+    types: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
+    tables, own, fns, puts, exps = 0, [], [], [], []
     for sid, s in _sections(fixup):
-        if sid == 0 or sid == 1:              # custom, types
+        if sid == 0:                          # custom
             continue
-        if sid == 2:
+        if sid == 1:
+            for _ in range(s.u32()):
+                if s.byte() != 0x60:
+                    raise NotAProgram("the fixup has a type that is not a function's")
+                types.append(tuple(tuple(s.byte() for _ in range(s.u32())) for _ in range(2)))
+        elif sid == 2:
             for _ in range(s.u32()):
                 mod, nm, k = s.name(), s.name(), s.byte()
                 if k == 0x00:
@@ -173,6 +233,14 @@ def _fixup_slots(fixup: bytes) -> dict[int, tuple[str, str]]:
                     tables += 1
                 else:
                     raise NotAProgram("the fixup imports something other than functions and a table")
+        elif sid == 3:
+            own = [s.u32() for _ in range(s.u32())]
+        elif sid == 7:
+            for _ in range(s.u32()):
+                n, k, i = s.name(), s.byte(), s.u32()
+                if k != 0x00:
+                    raise NotAProgram("the fixup exports something other than functions")
+                exps.append((n, i))
         elif sid == 9:
             for _ in range(s.u32()):
                 if s.u32() != 0:
@@ -182,16 +250,59 @@ def _fixup_slots(fixup: bytes) -> dict[int, tuple[str, str]]:
                 off = s.s32()
                 if s.byte() != 0x0B:
                     raise NotAProgram("the fixup's table offset is not a constant")
-                for j in range(s.u32()):
-                    fi = s.u32()
-                    if fi >= len(imports):
-                        raise NotAProgram("the fixup puts its own function in the table")
-                    out[off + j] = imports[fi]
+                puts += [(off + j, s.u32()) for j in range(s.u32())]
+        elif sid == 10:
+            n = s.u32()
+            if n != len(own) or any(t >= len(types) for t in own):
+                raise NotAProgram("the fixup's functions and their types do not match")
+            for t in own:
+                z = s.u32()
+                fns.append(_wrapper(fixup, Reader(fixup, s.pos, s.pos + z), types[t], imports))
+                s.pos += z
         else:
             raise NotAProgram(f"the fixup module has section {sid}: it does more than fill a table")
     if tables != 1:
         raise NotAProgram("the fixup does not fill exactly one table")
-    return out
+
+    def func(i: int):
+        if i < len(imports):
+            return imports[i]
+        if i - len(imports) >= len(fns):
+            raise NotAProgram("the fixup names a function it does not have")
+        return fns[i - len(imports)]
+    exports = {n: func(i) for n, i in exps}
+    if any(not isinstance(f, Wrapper) for f in exports.values()):
+        raise NotAProgram("the fixup exports an import")
+    return Fixup({slot: func(i) for slot, i in puts}, exports)
+
+
+def _leb(n: int) -> bytes:
+    out = bytearray()
+    while True:
+        n, b = n >> 7, n & 0x7F
+        out.append(b | 0x80 if n else b)
+        if not n:
+            return bytes(out)
+
+
+def add_functions(main: bytes, fns: list[tuple[str, tuple, tuple, bytes]]) -> bytes:
+    """A core module with functions added at the end (no index changes), each exported:
+    (name, params, results, body: its locals and code)."""
+    ntypes, first = len(parse(main).types), parse(main).n_funcs
+    new = {1: [b"\x60" + _leb(len(p)) + bytes(p) + _leb(len(r)) + bytes(r) for _, p, r, _ in fns],
+           3: [_leb(ntypes + i) for i in range(len(fns))],
+           7: [_leb(len(n.encode())) + n.encode() + b"\0" + _leb(first + i) for i, (n, *_) in enumerate(fns)],
+           10: [_leb(len(b)) + b for *_, b in fns]}
+    out = bytearray(main[:8])
+    for sid, s in _sections(main):
+        body = main[s.pos:s.end]
+        if sid in new:
+            n, add = s.u32(), new.pop(sid)
+            body = _leb(n + len(add)) + main[s.pos:s.end] + b"".join(add)
+        out += bytes([sid]) + _leb(len(body)) + body
+    if new:
+        raise NotAProgram("a program without functions or exports")
+    return bytes(out)
 
 
 def unpack(data: bytes) -> Program:
@@ -201,6 +312,8 @@ def unpack(data: bytes) -> Program:
     if len(ln.progs) != 1:
         raise NotAProgram(f"{len(ln.progs)} program modules: a composition (compose.py runs it)")
     p = ln.progs[0]
+    if ln.async_:
+        raise NotAProgram("a WASI 0.3 program (compose.py runs it)")
     imports = []
     for mod, nm, im in ((m, n, i) for (m, n, _), i in zip(parse(p.main).imports, p.imports)):
         # the managers grant an import by its own name: it must be what it stands for

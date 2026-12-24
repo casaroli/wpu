@@ -834,7 +834,9 @@ class FuncConverter:
                 t = m.func_type(f)
                 self.pop_vals(t.params, off)
                 if self.live():
-                    if f < m.n_imported_funcs:
+                    if f in self.c.natives:
+                        e.emit(self.c.natives[f][0], off, b=self.c.natives[f][1])
+                    elif f < m.n_imported_funcs:
                         e.emit("HOSTCALL", off, b=f, a=len(t.params), k=len(t.results))
                     else:
                         pc = e.emit("CALL", off, b=0)
@@ -1077,7 +1079,10 @@ class FuncConverter:
             n = len(t.params)
             k = len(t.results)
             if op == 0x12 and f < m.n_imported_funcs:
-                e.emit("HOSTCALL", off, b=f, a=n, k=k)
+                if f in self.c.natives:
+                    e.emit(self.c.natives[f][0], off, b=self.c.natives[f][1])
+                else:
+                    e.emit("HOSTCALL", off, b=f, a=n, k=k)
                 e.emit("RETURN", off, k=k)
             elif op == 0x12 and n <= 15:
                 self.c.call_fixups.append((e.emit("RETURN_CALL", off, k=n, b=0), f))
@@ -1368,11 +1373,12 @@ class FuncConverter:
 
 class Converter:
     def __init__(self, data: bytes, debug: bool = False, permissive: bool = False,
-                 host_float: bool = False):
+                 host_float: bool = False, natives: dict[int, tuple[str, int]] | None = None):
         self.data = data
         self.host_float = host_float
         self.permissive = permissive
         self.m = parse(data, permissive)
+        self.natives = self.native_globals(natives or {})
         self.e = Emitter()
         self.debug = debug
         self.type_ids: dict[tuple, int] = {}
@@ -1381,6 +1387,26 @@ class Converter:
         self.ref_fixups: list[tuple[int, int]] = []      # I64_CONST pc of ref.func, f
         self.uses_float = False
         self.uses_bulk = False
+
+    def native_globals(self, natives: dict[int, tuple[str, int]]) -> dict[int, tuple[str, int]]:
+        """Imports that need no host (R3 step C): `context.get` and `context.set` of a
+        slot of the task's storage become reads and writes of a global added for the
+        slot. import index -> (GLOBAL_GET | GLOBAL_SET, the global)."""
+        m, out, slots = self.m, {}, {}
+        for i, (kind, slot) in sorted(natives.items()):
+            t = m.func_type(i)
+            ps, rs = tuple(t.params), tuple(t.results)
+            vt = (rs if kind == "context.get" else ps or (None,))[0]
+            if (ps, rs) != (((), (vt,)) if kind == "context.get" else ((vt,), ())) or vt not in (I32, I64):
+                raise InvalidModule(f"{kind}'s type")
+            if slot not in slots:
+                slots[slot] = len(m.globals), vt
+                m.globals.append(Global(vt, True, 0))
+            g, was = slots[slot]
+            if was != vt:
+                raise Unsupported(f"context slot {slot} with two types")
+            out[i] = ("GLOBAL_GET" if kind == "context.get" else "GLOBAL_SET"), g
+        return out
 
     def canon_type(self, t: FuncType) -> int:
         key = (t.params, t.results)
@@ -1405,7 +1431,10 @@ class Converter:
                 imp.stub_pc = e.emit("ENTER", None, a=len(t.params), b=0, k=len(t.results))
                 for j in range(len(t.params)):
                     e.emit("LOCAL_GET", None, b=j)
-                e.emit("HOSTCALL", None, b=i, a=len(t.params), k=len(t.results))
+                if i in self.natives:
+                    e.emit(self.natives[i][0], None, b=self.natives[i][1])
+                else:
+                    e.emit("HOSTCALL", None, b=i, a=len(t.params), k=len(t.results))
                 e.emit("RETURN", None, k=len(t.results))
             img.imports.append(imp)
 

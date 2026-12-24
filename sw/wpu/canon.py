@@ -4,7 +4,9 @@ on its stack, lifted from one program and lowered into another.
 A type is a string for a primitive ("u8", "string", ...), or a tuple: ("list", t),
 ("record" | "variant", ((name, t), ...)), ("tuple", (t, ...)), ("flags" | "enum",
 (name, ...)), ("option", t), ("result", ok, err), ("own" | "borrow", resource); a
-variant case, ok and err may be None (no payload). `Func`: parameters and one result.
+variant case, ok and err may be None (no payload). ("stream" | "future", t) is the
+readable end of one, whose elements are of type t (None: no data). `Func`: parameters
+and one result.
 
 A lifted value is an int (integers, bool, char, flags, enum, handles, and a float's
 bits), bytes (string, and a list of u8), a list (list, record, tuple), or (case,
@@ -23,23 +25,28 @@ from .image import F32, F64, I32, I64
 from .wasi2 import AbiTrap
 
 MAX_FLAT_PARAMS = 16
+MAX_FLAT_ASYNC_PARAMS = 4                     # of an import lowered `async`
 MAX_FLAT_RESULTS = 1
 M32, M64 = 0xFFFF_FFFF, 0xFFFF_FFFF_FFFF_FFFF
 INTS = {"bool": 1, "s8": 1, "u8": 1, "s16": 2, "u16": 2, "s32": 4, "u32": 4, "s64": 8, "u64": 8,
         "f32": 4, "f64": 8, "char": 4}
 SIGNED = {"s8": 8, "s16": 16}
+ENDS = ("stream", "future")
+HANDLES = ("own", "borrow", *ENDS)
 
 
 @dataclass(frozen=True)
 class Func:
     params: tuple
     result: object = None
+    async_: bool = False
 
 
 class Side:
     """One program: `mem` (wasi.Memory: size, read, write), `realloc(align, size)` and
     its handles: `lift_own`, `lift_borrow` (handle, resource) -> the resource's value,
-    `lower_own`, `lower_borrow` (value, resource) -> a handle."""
+    `lower_own`, `lower_borrow` (value, resource) -> a handle; the same for the end of a
+    stream or future: `lift_end` (handle, type) -> the end, `lower_end` (end, type)."""
     mem = None
 
     def realloc(self, align: int, size: int) -> int:
@@ -48,7 +55,7 @@ class Side:
     def _none(self, *_):
         raise AbiTrap("no resources here")
 
-    lift_own = lift_borrow = lower_own = lower_borrow = _none
+    lift_own = lift_borrow = lower_own = lower_borrow = lift_end = lower_end = _none
 
 
 # ------------------------------------------------------------------ layout
@@ -89,7 +96,7 @@ def align(t) -> int:
     if isinstance(t, str):
         return 4 if t == "string" else INTS[t]
     k = t[0]
-    if k in ("list", "own", "borrow"):
+    if k in ("list", *HANDLES):
         return 4
     if k in ("record", "tuple"):
         return max([align(x) for x in _fields(t)], default=1)
@@ -107,7 +114,7 @@ def size(t) -> int:
     k = t[0]
     if k == "list":
         return 8
-    if k in ("own", "borrow"):
+    if k in HANDLES:
         return 4
     if k in ("record", "tuple"):
         n = 0
@@ -132,7 +139,7 @@ def flat(t) -> list[int]:
     k = t[0]
     if k == "list":
         return [I32, I32]
-    if k in ("own", "borrow", "flags"):
+    if k in HANDLES or k == "flags":
         return [I32]
     if k in ("record", "tuple"):
         return [f for x in _fields(t) for f in flat(x)]
@@ -151,7 +158,7 @@ def _any(t, ks) -> bool:
         return t in ks
     if t[0] in ks:
         return True
-    if t[0] in ("own", "borrow", "flags", "enum"):
+    if t[0] in HANDLES or t[0] in ("flags", "enum"):
         return False
     return any(_any(x, ks) for x in ([t[1]] if t[0] == "list" else
                                      _fields(t) if t[0] in ("record", "tuple") else _cases(t)))
@@ -178,11 +185,18 @@ def needs_memory(t: Func) -> bool:
 
 
 def core_sig(t: Func, lowering: bool) -> tuple[tuple[int, ...], tuple[int, ...]]:
-    """The core type of a lifted (its export) or lowered (its import) function."""
+    """The core type of a lifted (its export) or lowered (its import) function; an
+    import lowered `async`: `async_sig`."""
     ps = (I32,) if spills_params(t) else tuple(_flat_params(t))
     if not spills_result(t):
         return ps, tuple(flat(t.result))
     return (ps + (I32,), ()) if lowering else (ps, (I32,))
+
+
+def async_sig(t: Func) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """The core type of an import lowered `async`: it returns the call's state."""
+    ps = tuple(_flat_params(t))
+    return (ps if len(ps) <= MAX_FLAT_ASYNC_PARAMS else (I32,)) + (I32,) * bool(flat(t.result)), (I32,)
 
 
 # ------------------------------------------------------------------ memory
@@ -258,6 +272,8 @@ def load(s: Side, t, p: int):
     if k in ("own", "borrow"):
         h = int.from_bytes(s.mem.read(p, 4), "little")
         return (s.lift_own if k == "own" else s.lift_borrow)(h, t[1])
+    if k in ENDS:
+        return s.lift_end(int.from_bytes(s.mem.read(p, 4), "little"), t)
     if k == "flags":
         return int.from_bytes(s.mem.read(p, _flags(t)), "little") & (1 << len(t[1])) - 1
     if k in ("record", "tuple"):
@@ -283,6 +299,8 @@ def store(s: Side, t, v, p: int) -> None:
     k = t[0]
     if k in ("own", "borrow"):
         s.mem.write(p, (s.lower_own if k == "own" else s.lower_borrow)(v, t[1]).to_bytes(4, "little"))
+    elif k in ENDS:
+        s.mem.write(p, s.lower_end(v, t).to_bytes(4, "little"))
     elif k == "flags":
         s.mem.write(p, v.to_bytes(_flags(t), "little"))
     elif k in ("record", "tuple"):
@@ -309,6 +327,8 @@ def _lift_flat(s: Side, t, vs):
     k = t[0]
     if k in ("own", "borrow"):
         return (s.lift_own if k == "own" else s.lift_borrow)(next(vs) & M32, t[1])
+    if k in ENDS:
+        return s.lift_end(next(vs) & M32, t)
     if k == "flags":
         return next(vs) & (1 << len(t[1])) - 1
     if k in ("record", "tuple"):
@@ -329,6 +349,8 @@ def _lower_flat(s: Side, t, v) -> list[int]:
     k = t[0]
     if k in ("own", "borrow"):
         return [(s.lower_own if k == "own" else s.lower_borrow)(v, t[1])]
+    if k in ENDS:
+        return [s.lower_end(v, t)]
     if k == "flags":
         return [v]
     if k in ("record", "tuple"):

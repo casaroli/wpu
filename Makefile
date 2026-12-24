@@ -159,6 +159,18 @@ P2_PROGS := $(foreach p,textstats primes files,$(BOARD_DIR)/wasi/p2/$(p).wasm)
 $(BOARD_DIR)/wasi/p2/%.wasm: tests/wasi/%.c
 	@mkdir -p $(@D)
 	$(WASI_SDK)/bin/clang --target=wasm32-wasip2 -O2 -o $@ $< -lm
+# The same for WASI 0.3 (R3 step C)
+P3_PROGS := $(foreach p,textstats primes files stdio,$(BOARD_DIR)/wasi/p3/$(p).wasm)
+$(BOARD_DIR)/wasi/p3/%.wasm: tests/wasi/%.c
+	@mkdir -p $(@D)
+	$(WASI_SDK)/bin/clang --target=wasm32-wasip3 -O2 -o $@ $< -lm
+$(BOARD_DIR)/wasi/p3/primes.wasm: tests/wasi/primes/Cargo.toml tests/wasi/primes/src/main.rs
+	@mkdir -p $(@D)
+	cd tests/wasi/primes && CARGO_TARGET_DIR=$(CURDIR)/build/wasi-cargo cargo build -q --release --target wasm32-wasip3
+	cp build/wasi-cargo/wasm32-wasip3/release/primes.wasm $@
+$(BOARD_DIR)/wasi/p3/stdio.wasm: tests/wasi/stdio/main.rs
+	@mkdir -p $(@D)
+	rustc -O --target wasm32-wasip3 -o $@ $<
 $(BOARD_DIR)/wasi/p2/primes.wasm: tests/wasi/primes/Cargo.toml tests/wasi/primes/src/main.rs
 	@mkdir -p $(@D)
 	$(CARGO) build -q --release --target wasm32-wasip2 --manifest-path $< \

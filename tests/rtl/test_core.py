@@ -1013,6 +1013,38 @@ async def wasi_p2(dut):
 
 
 @cocotb.test()
+async def wasi_p3(dut):
+    """WASI 0.3 programs (R3 step C) on the core: the async ABI's cases (p3_cases.py) end
+    and print as on the model, which Wasmtime confirms (tests/sw/test_wasi3.py). The
+    task's storage is a global of the core; every context is free afterwards."""
+    from tests.common.simcore import run_jobs
+    from tests.sw import p3_cases
+    from wpu import compose
+    from wpu.device import Wpu
+    from wpu.model import TrapError
+    from wpu.wasi2 import AbiTrap, Wasi2
+    t, _ = await _setup(dut)
+
+    def body():
+        wpu = Wpu(t)
+        for name in p3_cases.NAMES:
+            data, out = p3_cases.build(name), []
+            for make in (compose.model, lambda d, w, **k: compose.device(wpu, d, w, **k)):
+                said: list = []
+                r = make(data, Wasi2(stdout=said.append), max_pages=1)
+                try:
+                    end = r.run()
+                except (TrapError, AbiTrap):
+                    end = "trap"
+                out.append((end, b"".join(said)))
+            r.close()
+            assert not any(d.allocated for d in wpu.contexts), "a context is not free"
+            assert out[0] == out[1], (name, out)
+            dut._log.info(f"wasi_p3 {name}: {end}, {len(out[1][1])} bytes, as on the model")
+    await run_jobs([body])
+
+
+@cocotb.test()
 async def compositions(dut):
     """Compositions (R3 step B, D-098), each program in a context of its own: over
     random types and the ABI's edges both memories are those of the model (their hash,
