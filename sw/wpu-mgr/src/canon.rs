@@ -8,14 +8,19 @@
 //! misaligned, a discriminant or a char out of range and a string that is not UTF-8
 //! are faults: the call traps.
 
+use std::sync::Arc;
+
 use crate::guest::{Fault, GuestMem, check};
 use crate::regs::image::{F32, F64, I32, I64};
 use crate::wasi2::{Lower, Res, State};
 
 pub const MAX_FLAT_PARAMS: usize = 16;
+/// Of an import lowered `async`
+const MAX_FLAT_ASYNC_PARAMS: usize = 4;
 /// Types nest at most this deep (the converter's own limit is Python's stack)
 const MAX_DEPTH: usize = 64;
 
+#[derive(PartialEq)]
 pub struct Ty {
     kind: Kind,
     size: u32,
@@ -24,6 +29,7 @@ pub struct Ty {
     pub flat: Vec<u8>,
 }
 
+#[derive(PartialEq)]
 enum Kind {
     Bool,
     /// an integer; signed and narrower than its i32: sign-extended on the stack
@@ -41,6 +47,15 @@ enum Kind {
     /// a resource, by its number in the composition
     Own(u32),
     Borrow(u32),
+    /// the readable end of a stream or future
+    End(EndTy),
+}
+
+/// A stream's or (not `stream`) a future's type; `elem` None: it carries no data.
+#[derive(PartialEq, Clone)]
+pub struct EndTy {
+    pub stream: bool,
+    pub elem: Option<Arc<Ty>>,
 }
 
 /// A lifted value.
@@ -53,6 +68,8 @@ pub enum Val {
     Case(u32, Option<Box<Val>>),
     /// a handle's resource
     Res(Res),
+    /// the end of a stream or future, by its number (wasi3.rs)
+    End(usize),
 }
 
 pub struct Func {
@@ -180,8 +197,29 @@ impl Ty {
             },
             17 => Ty::prim(Kind::Own(res(c)?), 4, &[I32]),
             18 => Ty::prim(Kind::Borrow(res(c)?), 4, &[I32]),
+            k @ (19 | 20) => {
+                let elem = if c.u8()? != 0 { Some(Arc::new(Ty::parse(c, nres, depth + 1)?)) } else { None };
+                Ty::prim(Kind::End(EndTy { stream: k == 19, elem }), 4, &[I32])
+            }
             k => return Err(format!("type {k}")),
         })
+    }
+
+    /// The stream or future this is the type of.
+    pub fn end(&self) -> Option<&EndTy> {
+        if let Kind::End(e) = &self.kind { Some(e) } else { None }
+    }
+
+    /// Numbers (with bool and char): what one component may pass to itself in a stream.
+    pub fn number(&self) -> bool {
+        matches!(self.kind, Kind::Bool | Kind::Int { .. } | Kind::F32 | Kind::F64 | Kind::Char)
+    }
+
+    pub fn size(&self) -> u32 {
+        self.size
+    }
+    pub fn align(&self) -> u32 {
+        self.align
     }
 
     /// Elements any bits of which are a value: copied as they are.
@@ -209,6 +247,20 @@ impl Func {
         let n = if self.spills_params() { 1 } else { self.params.flat.len() };
         let r = self.result.as_ref().map_or(0, |t| t.flat.len());
         if r <= 1 { (n, r) } else if lowered { (n + 1, 0) } else { (n, 1) }
+    }
+    /// An import lowered `async` or not: whether its parameters come in memory, and
+    /// whether its result goes there.
+    pub fn in_memory(&self, async_: bool) -> (bool, bool) {
+        if !async_ {
+            return (self.spills_params(), self.spills_result());
+        }
+        (self.params.flat.len() > MAX_FLAT_ASYNC_PARAMS, self.result.as_ref().is_some_and(|t| !t.flat.is_empty()))
+    }
+    /// The core parameters and results of an import lowered `async`: it returns the
+    /// call's state.
+    pub fn core_async(&self) -> (usize, usize) {
+        let (ps, r) = self.in_memory(true);
+        (if ps { 1 } else { self.params.flat.len() } + r as usize, 1)
     }
 }
 
@@ -249,6 +301,11 @@ impl Lift<'_> {
                 return if std::str::from_utf8(&b).is_ok() { Ok(Val::Bytes(b, n)) } else { Err(Fault) };
             }
         };
+        self.elems(e, p, n)
+    }
+
+    /// `n` values of type `e`, one after the other from `p`.
+    pub fn elems(&mut self, e: &Ty, p: u32, n: u32) -> Result<Val, Fault> {
         let bytes = n as usize * e.size as usize;
         if p % e.align != 0 {
             return Err(Fault);
@@ -279,6 +336,7 @@ impl Lift<'_> {
             }
             Kind::Own(r) => Val::Res(self.st.lift_own(self.tab, le(b) as u32, *r)?),
             Kind::Borrow(r) => Val::Res(self.st.lift_borrow(self.tab, le(b) as u32, *r)?),
+            Kind::End(e) => Val::End(self.st.lift_end(self.tab, le(b) as u32, e)?),
             k => Val::N(prim(k, le(b))?),
         })
     }
@@ -314,6 +372,7 @@ impl Lift<'_> {
             },
             Kind::Own(r) => Val::Res(self.st.lift_own(self.tab, lo(0), *r)?),
             Kind::Borrow(r) => Val::Res(self.st.lift_borrow(self.tab, lo(0), *r)?),
+            Kind::End(e) => Val::End(self.st.lift_end(self.tab, lo(0), e)?),
             Kind::Bool => Val::N((lo(0) != 0) as u64),
             k => Val::N(prim(k, if t.size == 8 { v[0] } else { v[0] & ((1 << (8 * t.size)) - 1) })?),
         })
@@ -383,8 +442,8 @@ impl Down<'_> {
                     self.store(c, *v, of, off + *at as usize)?;
                 }
             }
-            (_, Val::Res(r)) => {
-                let h = self.handle(t, r)?;
+            (_, v @ (Val::Res(_) | Val::End(_))) => {
+                let h = self.handle(t, v)?;
                 self.l.data(of)[off..off + 4].copy_from_slice(&h.to_le_bytes());
             }
             (_, Val::N(x)) => self.l.data(of)[off..off + n].copy_from_slice(&x.to_le_bytes()[..n]),
@@ -393,11 +452,12 @@ impl Down<'_> {
         Ok(())
     }
 
-    fn handle(&mut self, t: &Ty, v: Res) -> Result<u32, Fault> {
-        match t.kind {
-            Kind::Own(_) => self.st.lower_own(self.to.tab, v),
-            Kind::Borrow(r) => {
-                let own = self.st.defs.get(r as usize).is_some_and(|d| d.owner == Some(self.to.owner));
+    fn handle(&mut self, t: &Ty, v: Val) -> Result<u32, Fault> {
+        match (&t.kind, v) {
+            (Kind::Own(_), Val::Res(v)) => self.st.lower_own(self.to.tab, v),
+            (Kind::End(e), Val::End(i)) => self.st.lower_end(self.to.tab, i, e),
+            (Kind::Borrow(r), Val::Res(v)) => {
+                let own = self.st.defs.get(*r as usize).is_some_and(|d| d.owner == Some(self.to.owner));
                 self.st.lower_borrow(self.to.tab, v, own)
             }
             _ => Err(Fault),
@@ -440,8 +500,8 @@ impl Down<'_> {
                 }
                 f.vals.resize(end, 0);
             }
-            (_, Val::Res(r)) => {
-                let h = self.handle(t, r)?;
+            (_, v @ (Val::Res(_) | Val::End(_))) => {
+                let h = self.handle(t, v)?;
                 f.vals.push(h as u64);
             }
             (Kind::Int { signed: true }, Val::N(x)) if t.size < 4 => {
@@ -483,6 +543,21 @@ pub fn lower_result(t: &Ty, v: Val, ret: Option<u32>, st: &mut State, to: Into)
         None => d.push(t, v, &mut a)?,
     }
     Ok((a, d.l))
+}
+
+/// Values of type `e` (`Lift::elems` gave them, or the host) for the buffer at `p`.
+pub fn lower_elems(e: &Ty, v: Val, p: u32, st: &mut State, to: Into) -> Result<Lower, Fault> {
+    let vs = match v {
+        Val::Bytes(b, _) => return Ok(Lower::new(p, e.align, b)),
+        Val::Seq(vs) => vs,
+        _ => return Err(Fault),
+    };
+    let z = e.size as usize;
+    let mut d = Down { st, to, l: Lower::new(p, e.align, vec![0; z * vs.len()]) };
+    for (i, v) in vs.into_iter().enumerate() {
+        d.store(e, v, None, i * z)?;
+    }
+    Ok(d.l)
 }
 
 impl Ty {

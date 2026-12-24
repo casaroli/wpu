@@ -19,11 +19,12 @@ The gate for software-only changes to the daemon and wpu-run; the simulation
    - rings: four lockbench ping-pong programs of 4 threads at once (20 threads on 8
      contexts), each in a bounded time: a daemon that parks threads which wait
      microseconds at a time makes them crawl (D-086: 58 s each, against under 1 s);
-   - the file system: files.c for WASI preview 1 and 0.2, two of each at once;
+   - the file system: files.c for WASI preview 1, 0.2 and 0.3, two of each at once;
    - WASI 0.2 programs whose cabi_realloc grows the memory, traps, calls an import or
      gives bad addresses;
    - compositions (D-098): programs of one component that call each other
-     (tests/sw/compose_cases.py), one at a time, then COMP_LANES at a time.
+     (tests/sw/compose_cases.py), one at a time, and COMP_LANES at a time; with them
+     the rules of WASI 0.3's async ABI (tests/sw/p3_cases.py).
 3. Every output and status equal to the model's (threaded programs: the status
    each program computes from its own checks; pthreads: its exact output; files.c:
    what it prints under Wasmtime); the
@@ -37,11 +38,14 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import shlex
 import subprocess
 import sys
 import time
+from concurrent.futures import ProcessPoolExecutor
+from multiprocessing import get_context
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -85,18 +89,25 @@ def cases() -> list[tuple[str, str, list[str], bytes]]:
         ("p2-textstats-60k", "p2-textstats", [], corpus()),
         ("p2-textstats-none", "p2-textstats", [], b""),     # exits with 3
         ("p2-primes", "p2-primes", ["20000"], b""),
+        # WASI 0.3 (R3 step C): streams, futures and waits
+        ("p3-textstats-small", "p3-textstats", [], SMALL),
+        ("p3-textstats-60k", "p3-textstats", [], corpus()),
+        ("p3-textstats-none", "p3-textstats", [], b""),
+        ("p3-primes", "p3-primes", ["20000"], b""),
+        ("p3-stdio", "p3-stdio", ["a", "b c"], corpus()),
     ]
 
 
-# files.c in a directory of its own (WASI preview 1 and 0.2), against Wasmtime
-FILES = ("files", "p2-files")
+# files.c in a directory of its own (WASI preview 1, 0.2 and 0.3), against Wasmtime
+FILES = ("files", "p2-files", "p3-files")
 
 
 def wasmtime_files(prog: str) -> bytes:
     d = OUT / "files" / prog
     subprocess.run(["rm", "-rf", str(d)], check=True)
     d.mkdir(parents=True)
-    r = subprocess.run(["wasmtime", "run", "--dir", ".", str(wasm_of(prog)), "."], cwd=d, capture_output=True,
+    # (the flag: 0.3's wasi-libc uses the thread built-ins, also with one thread)
+    r = subprocess.run(["wasmtime", "run", "-Wcomponent-model-threading", "--dir", ".", str(wasm_of(prog)), "."], cwd=d, capture_output=True,
                        check=True)
     assert r.stdout and not any(d.iterdir())
     return r.stdout
@@ -131,9 +142,9 @@ def thread_cases() -> list[tuple[str, str, list[str], int, str, bytes | None, li
 
 def wasm_of(prog: str) -> Path:
     """A program's module: build/board/wasi/PROG.wasm or its bench/ subdirectory;
-    p2-PROG: the one built for wasm32-wasip2."""
-    if prog.startswith("p2-"):
-        return PROGS / "p2" / f"{prog[3:]}.wasm"
+    p2-PROG, p3-PROG: the one built for wasm32-wasip2 or p3."""
+    if prog.startswith(("p2-", "p3-")):
+        return PROGS / prog[:2] / f"{prog[3:]}.wasm"
     p = PROGS / f"{prog}.wasm"
     return p if p.exists() else PROGS / "bench" / f"{prog}.wasm"
 
@@ -143,20 +154,25 @@ def expect(prog: str, args: list[str], stdin: bytes) -> dict:
     wasm = wasm_of(prog).read_bytes()
     key = hashlib.sha256(json.dumps([hashlib.sha256(wasm).hexdigest(), args, ENV,
                                      hashlib.sha256(stdin).hexdigest()]).encode()).hexdigest()
-    f = OUT / "expect" / f"{prog}-{key[:16]}.json"
+    f = OUT / "expect" / f"{prog}-{key[:16]}-2.json"
     if f.exists():
         return json.loads(f.read_text())
     from wpu.model import TrapError
     from wpu.wasi import run_model
     from wpu.wasi2 import Wasi2                 # serves preview 1 as well
     out: list[bytes] = []
-    w = Wasi2(args=[f"{prog}.wasm", *args], env=ENV, stdin=stdin, stdout=out.append, stderr=out.append,
+    err: list[bytes] = []
+    w = Wasi2(args=[f"{prog}.wasm", *args], env=ENV, stdin=stdin, stdout=out.append, stderr=err.append,
              clock=lambda: 1_800_000_000 * 10**9, random=lambda n: bytes((37 * i + 11) & 255 for i in range(n)))
     try:
-        r = {"code": run_model(wasm, w, max_pages=64)}
+        if prog.startswith("p3-"):
+            from wpu import compose
+            r = {"code": compose.model(wasm, w, max_pages=64).run()}
+        else:
+            r = {"code": run_model(wasm, w, max_pages=64)}
     except TrapError as e:
         r = {"trap": e.code.name}
-    r["out"] = b"".join(out).hex()
+    r["out"], r["err"] = b"".join(out).hex(), b"".join(err).hex()
     f.parent.mkdir(parents=True, exist_ok=True)
     f.write_text(json.dumps(r))
     return r
@@ -241,15 +257,19 @@ def board_script(cs, copies: int, nctx_hint: int, tcs, comps) -> str:
         for name in CASES:
             lines.append(f"( {run} /usr/local/bin/wpu-run ./{name}.wpu {' '.join(ARGS)} < /dev/null "
                          f"> res/re{k}-{name}.txt 2> res/re{k}-{name}.err; echo $? > res/re{k}-{name}.rc ) &")
-    lines += ["wait", "# 10. compositions (D-098): each alone (also converts it), then lanes of all of them",
+    lines += ["wait", "# 10. compositions (D-098): each once, four at a time (converts it), each alone, lanes of all",
               f"comp() {{ {run} ./comp-$2.wasm < /dev/null > res/c$1-$2.txt 2> res/c$1-$2.err; "
               "echo $? > res/c$1-$2.rc; }",
+              *(f"( for c in {' '.join(list(comps)[k::4])}; do comp 9 $c; done ) &" for k in range(4)), "wait",
               f"comps='{' '.join(comps)}'", "for c in $comps; do comp 0 $c; done",
               f"for k in $(seq {COMP_LANES}); do ( for c in $comps; do comp $k $c; done ) & done"]
     lines += ["wait",
               'sudo journalctl -u wpu-mgrd --since "$since" --no-pager -o cat > res/daemon.log',
               "systemctl is-active wpu-mgrd > res/active.txt"]
-    return "\n".join(lines) + "\n"
+    out = []
+    for x in lines:                               # when each phase began: res/phases.txt
+        out += [x] + [f"echo \"{x.split('.')[0][2:]} $SECONDS\" >> res/phases.txt"] * (x[:3].strip("# ").isdigit())
+    return "\n".join(out) + "\necho \"end $SECONDS\" >> res/phases.txt\n"
 
 
 def main() -> int:
@@ -260,8 +280,9 @@ def main() -> int:
     cs = cases()
     tcs = thread_cases()
     t0 = time.time()
-    want = {name: expect(prog, args, stdin) for name, prog, args, stdin in cs}
-    print(f"model: {len(cs)} cases ready ({time.time() - t0:.0f} s)")
+    # (the model works while the board does)
+    pool = ProcessPoolExecutor(max(1, (os.cpu_count() or 2) // 2), mp_context=get_context("spawn"))
+    model = {name: pool.submit(expect, prog, args, stdin) for name, prog, args, stdin in cs}
 
     stage = OUT / "stage"
     subprocess.run(["rm", "-rf", str(stage)], check=True)
@@ -284,7 +305,8 @@ def main() -> int:
     for p in write_p2(OUT / "p2").values():
         (stage / p.name).write_bytes(p.read_bytes())
     import compose_cases
-    comps = compose_cases.all_cases(range(-len(compose_cases.EDGES), COMP_SEEDS))
+    import p3_cases
+    comps = compose_cases.all_cases(range(-len(compose_cases.EDGES), COMP_SEEDS)) | p3_cases.all_cases()
     for name, (data, *_) in comps.items():
         (stage / f"comp-{name}.wasm").write_bytes(data)
         (stage / f"comp-{name}.wasm").chmod(0o755)
@@ -299,6 +321,9 @@ def main() -> int:
     t1 = time.time()
     subprocess.run(["ssh", a.board, f"bash {REMOTE}/run.sh"], check=True, timeout=2400)
     print(f"board: ran in {time.time() - t1:.0f} s")
+    want = {name: f.result() for name, f in model.items()}
+    pool.shutdown()
+    print(f"model: {len(cs)} cases, all ready after {time.time() - t0:.0f} s")
     res = OUT / "res"
     subprocess.run(["rm", "-rf", str(res)], check=True)
     subprocess.run(["scp", "-q", "-r", f"{a.board}:{REMOTE}/res", str(OUT)], check=True)
@@ -330,6 +355,8 @@ def main() -> int:
                 bad.append(f"{tag} {name}: status {rc}, want the trap {w['trap']}; {err.strip()[-200:]}")
         elif rc != w["code"]:
             bad.append(f"{tag} {name}: status {rc}, want {w['code']}; {err.strip()[-200:]}")
+        elif err.encode() != bytes.fromhex(w["err"]):
+            bad.append(f"{tag} {name}: stderr {err[-200:]!r}, want {bytes.fromhex(w['err'])[-200:]!r}")
         if out.read_bytes() != bytes.fromhex(w["out"]):
             bad.append(f"{tag} {name}: output differs from the model's ({out})")
     # Ctrl-Z: all but the killed one equal the model; the killed one printed nothing whole
@@ -370,7 +397,7 @@ def main() -> int:
                 bad.append(f"re{k} {name}: status {rc}, want {w}; {f.read_bytes()[-80:]!r} {err.strip()[-200:]}")
 
     for name, (_, w, o, _) in comps.items():
-        for k in range(COMP_LANES + 1):
+        for k in (*range(COMP_LANES + 1), 9):
             n += 1
             f = res / f"c{k}-{name}.txt"
             rc, err = int(f.with_suffix(".rc").read_text()), f.with_suffix(".err").read_text(errors="replace")
@@ -421,6 +448,8 @@ def main() -> int:
     if (res / "active.txt").read_text().strip() != "active":
         bad.append("wpu-mgrd is not active at the end")
 
+    at = [x.split() for x in (res / "phases.txt").read_text().splitlines()]
+    print("seconds of each phase:", " ".join(f"{a[0]}:{int(b[1]) - int(a[1])}" for a, b in zip(at, at[1:])))
     print(f"{n} runs checked; {swaps} swaps; {turns} turns ended; {kept} waits kept; {port} threaded host calls "
           f"through the port; {(res / 'time.txt').read_text().strip()}; rings "
           + " ".join(f"{x:.2f}" for x in rings) + " s")

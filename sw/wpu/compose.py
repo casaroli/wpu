@@ -521,6 +521,11 @@ BUILTINS = {0x05: "task.cancel", 0x06: "subtask.cancel", 0x09: "task.return", 0x
             0x2A: "thread.suspend-then-resume", 0x2B: "thread.yield-then-resume"}
 
 
+OPCODES = {name: k for k, name in BUILTINS.items()}
+# those of a type (`Import.elem`)
+TYPED = {"task.return"} | {x for x in BUILTINS.values() if x.partition(".")[0] in canon.ENDS}
+
+
 def builtin_sig(name: str, t) -> tuple[tuple[int, ...], tuple[int, ...]]:
     """A built-in's core type."""
     if name == "task.return":
@@ -799,7 +804,7 @@ def link(data: bytes) -> Linked:
 
 
 # ------------------------------------------------------------------ the file
-MAGIC, FORMAT = b"WPUC", 1
+MAGIC, FORMAT = b"WPUC", 2
 NONE = 0xFFFF_FFFF
 MAX_PROGS = 16                                # sw/wpu-mgr/src/compose.rs
 PRIM_CODES = ("bool", "s8", "u8", "s16", "u16", "s32", "u32", "s64", "u64", "f32", "f64", "char", "string")
@@ -860,6 +865,10 @@ def to_bytes(ln: Linked) -> bytes:
         elif k in ("own", "borrow"):
             out.append(17 if k == "own" else 18)
             u32(rid(t[1]))
+        elif k in canon.ENDS:
+            out.extend((19 if k == "stream" else 20, t[1] is not None))
+            if t[1] is not None:
+                ty(t[1])
         else:
             out.append(15)
             cs = canon._cases(t)
@@ -869,36 +878,54 @@ def to_bytes(ln: Linked) -> bytes:
                 if x is not None:
                     ty(x)
 
+    def fn_type(t: canon.Func) -> None:
+        u32(len(t.params))
+        for _, x in t.params:
+            ty(x)
+        out.append(t.result is not None)
+        if t.result is not None:
+            ty(t.result)
+
     def func(i: int, name: str | None) -> int:
         return NONE if name is None else imgs[i].export(name).index
 
     dtors: dict[int, tuple[int, str]] = {}
     for i, p in enumerate(ln.progs):
-        imgs[i].component = Component(ln.run if i == ln.start else "", p.realloc)
+        # (a task, lifted async, is in the header)
+        imgs[i].component = Component(ln.run if i == ln.start and ln.callback is None else "", p.realloc)
         b = imgs[i].to_bytes()
         u32(owner(p.owner), len(b))
         out.extend(b)
         u32(len(p.imports))
         for im in p.imports:
-            out.append(("wasi", "call", "resource.new", "resource.rep", "resource.drop").index(im.kind))
-            if im.kind == "wasi":
+            host = im.kind == "wasi" and "@0.3." in im.iface
+            out.append(7 if host else ("wasi", "call", "resource.new", "resource.rep", "resource.drop",
+                                       "builtin", "context").index(im.kind))
+            if host:
+                text(im.iface)
+                text(im.name)
+                out.append(im.async_)
+                fn_type(im.type)
+            elif im.kind == "builtin":
+                out.extend((OPCODES[im.name], im.async_, im.name in TYPED))
+                if im.name in TYPED:
+                    ty(im.elem)
+            elif im.kind == "context":
+                pass
+            elif im.kind == "wasi":
                 text(im.iface)
                 text(im.name)
             elif im.kind == "call":
                 u32(im.prog, func(im.prog, im.name), func(im.prog, im.post))
-                u32(len(im.type.params))
-                for _, x in im.type.params:
-                    ty(x)
-                out.append(im.type.result is not None)
-                if im.type.result is not None:
-                    ty(im.type.result)
+                fn_type(im.type)
             else:
                 r = rid(im.res)
                 u32(r)
                 if im.prog >= 0:
                     dtors[r] = im.prog, im.name
     body, out = out, bytearray(MAGIC)
-    u32(FORMAT, len(imgs), ln.start, len(res))
+    u32(FORMAT, len(imgs), ln.start, NONE if ln.callback is None else func(ln.start, ln.run),
+        func(ln.start, ln.callback), len(res))
     for i, r in enumerate(res):
         u32(NONE if r.owner is None else owner(r.owner))
         text(r.name)
@@ -913,7 +940,7 @@ def file_bytes(data: bytes) -> bytes:
     from .convert import convert
     if component.is_component(data):
         ln = link(data)
-        if len(ln.progs) > 1:
+        if len(ln.progs) > 1 or ln.async_:
             return to_bytes(ln)
     return convert(data).to_bytes()
 

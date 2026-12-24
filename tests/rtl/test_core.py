@@ -1013,6 +1013,38 @@ async def wasi_p2(dut):
 
 
 @cocotb.test()
+async def more_imports(dut):
+    """A module with more imports than the core has capability bits (D-099): those from
+    the 62nd on share one, beside bulk memory's; results as on the model, and a call
+    of one that is not granted is denied."""
+    import wasmtime
+    from tests.common.simcore import run_jobs
+    from tests.sw import more_imports as mi
+    from wpu.convert import convert
+    from wpu.device import Program, Wpu
+    from wpu.model import Context, TrapError
+    t, _ = await _setup(dut)
+    img = convert(wasmtime.wat2wasm(mi.wat()))
+
+    def body():
+        wpu = Wpu(t)
+        for granted in (set(range(mi.N)), set(range(mi.N)) - {63}, set(range(61))):
+            fs = {i: mi.host(i) for i in granted}
+            ctx, p = Context(img, imports=fs, max_pages=1), Program(wpu, img, imports=fs, max_pages=1)
+            for name, args in (("one", [1 << 40]), ("run", [])):
+                out = []
+                for call in (lambda: ctx.invoke(name, args), lambda: p.invoke(name, *args)):
+                    try:
+                        out.append(list(call()))
+                    except TrapError as e:
+                        out.append(e.code.name)
+                assert out[0] == out[1], (name, out)
+                dut._log.info(f"more_imports: {len(granted)} granted, {name}: {out[0]}")
+            p.close()
+    await run_jobs([body])
+
+
+@cocotb.test()
 async def wasi_p3(dut):
     """WASI 0.3 programs (R3 step C) on the core: the async ABI's cases (p3_cases.py) end
     and print as on the model, which Wasmtime confirms (tests/sw/test_wasi3.py). The

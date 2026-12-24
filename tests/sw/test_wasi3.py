@@ -76,14 +76,14 @@ def test_native_context(progs):
 
 @pytest.mark.parametrize("name", p3_cases.NAMES)
 def test_rules(tmp_path, name):
-    data = p3_cases.build(name)
-    got = _model(data)
+    data, stdin = p3_cases.build(name), TEXT if name in ("passed-on", "stdin-dropped") else b""
+    got = _model(data, stdin=stdin)
     if name in p3_cases.TRAPS_HERE:
         assert got[0] == "trap"
         return
     f = tmp_path / "c.wasm"
     f.write_bytes(data)
-    want = _wasmtime(f)
+    want = _wasmtime(f, stdin=stdin)
     assert got[0] == want[0]
     if name in p3_cases.RUNS_ON:
         assert got[1] != b"" and want[1] == b""

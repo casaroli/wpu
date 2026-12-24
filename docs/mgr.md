@@ -25,6 +25,7 @@ sudo ./wpu-mgr run [--env K=V] [--stdin F|-] [--pages N] [--fuel N] [--stats] pr
 | `src/wasi.rs` | WASI preview 1, a port of `sw/wpu/wasi.py`, over any `GuestMem` |
 | `src/wasi2.rs` | WASI 0.2 (R3, D-096): the canonical ABI's lowering, handles, streams, `poll`, the file system |
 | `src/canon.rs` | the canonical ABI for calls between programs (R3, D-098): types, lifting, lowering |
+| `src/wasi3.rs` | WASI 0.3 (D-099): streams, futures, waitable sets and tasks, and the host functions on component values |
 | `src/compose.rs` | compositions (D-098): the converter's file, `wpu-run`'s side of a call between programs, the daemon's side |
 | `src/fs.rs` | the file system's operations, confined to the preopened directories, and preview 1's functions on them |
 | `src/broker.rs`, `src/mbox.rs` | the broker's side of a tenant's worker; the shared mailbox, and in it a program's gate (D-091) |
@@ -120,6 +121,11 @@ memory slice, its uid) on stdin.
   daemon runs the export in that program's context and posts RAN with the results, or
   CALL first if the program itself makes a host call: calls nest. ALLOC names the
   program too (`r3.md` §5).
+- **WASI 0.3** (D-099): a program is a composition of one or more. Waits, streams and
+  futures are the worker's own business, in the host call that needs them. For a task
+  lifted async the daemon posts CALL with the index TASK and no program running; the
+  worker answers RUN for `run` and for each callback, and at last the task's status
+  (`r3.md` §6).
 - **Memory:** the worker maps its tenant's region (64 KiB-aligned in the buffer) from
   `/dev/mem` and closes it. The mapping is device memory, so it copies with aligned
   accesses. The broker tells it per call whether DDR is current (the drain check

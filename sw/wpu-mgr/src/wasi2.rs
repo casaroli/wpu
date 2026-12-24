@@ -27,7 +27,7 @@ use crate::fs;
 use crate::guest::{Fault, GuestMem};
 use crate::mbox;
 use crate::regs::trap;
-use crate::wasi::{Wasi, os_random};
+use crate::wasi::{Sink, Wasi, os_random};
 use crate::wpu::{HostResult, Results};
 
 /// The functions of a WASI 0.2 import: "interface#name".
@@ -105,9 +105,9 @@ const WAIT_MAX: Duration = Duration::from_secs(1);
 const LAST_OPERATION_FAILED: u32 = 0;
 const CLOSED: u32 = 1;
 /// flags of a descriptor
-const DF_READ: u32 = 1;
+pub(crate) const DF_READ: u32 = 1;
 const DF_WRITE: u32 = 2;
-const DF_MUTATE: u32 = 32;
+pub(crate) const DF_MUTATE: u32 = 32;
 
 /// An answer to a host call.
 pub enum Served {
@@ -226,6 +226,11 @@ impl Lower {
         r
     }
 
+    /// Nothing to write.
+    pub fn is_empty(&self) -> bool {
+        self.blocks.is_empty() && self.out.data.is_empty()
+    }
+
     /// The addresses of the blocks `requests` asked for.
     pub fn given(&mut self, at: &[u64]) {
         let left = self.blocks.len() - self.at.len();
@@ -266,7 +271,7 @@ fn rec(n: usize, fields: &[(usize, &[u8])]) -> Vec<u8> {
 
 // ------------------------------------------------------------------- resources
 /// An open file or directory, closed with its last handle.
-pub struct File(i32);
+pub struct File(pub i32);
 
 impl Drop for File {
     fn drop(&mut self) {
@@ -295,9 +300,9 @@ pub enum Pollable {
 }
 
 pub struct Desc {
-    f: Arc<File>,
-    dir: bool,
-    flags: u32,
+    pub f: Arc<File>,
+    pub dir: bool,
+    pub flags: u32,
 }
 
 pub enum Res {
@@ -318,6 +323,11 @@ pub enum Res {
     GuestLent(u32, u32),
     /// a WASI resource lent for the call: the handle (program, handle) that has it
     Lent(usize, u32),
+    // WASI 0.3 (wasi3.rs), by their numbers there:
+    /// an end of a stream or future, or a call that goes on
+    Wait(usize),
+    /// a waitable set
+    Set(usize),
 }
 
 /// A resource type of a composition.
@@ -355,6 +365,8 @@ pub struct State {
     pub tty: [bool; 3],
     /// in-process host: the call that waits for the program's memory
     pub pending: Option<Lower>,
+    /// WASI 0.3's streams, futures, waitable sets and calls
+    pub p3: crate::wasi3::P3,
 }
 
 macro_rules! getter {
@@ -386,7 +398,7 @@ impl State {
         self.new_in(self.cur, r)
     }
 
-    fn new_in(&mut self, i: usize, r: Res) -> Result<u32, Fault> {
+    pub(crate) fn new_in(&mut self, i: usize, r: Res) -> Result<u32, Fault> {
         let t = self.table(i);
         if t.res.is_empty() {
             t.res.push(None); // 0 is never a handle
@@ -411,12 +423,12 @@ impl State {
         self.table(i).res.get_mut(h as usize)
     }
 
-    fn entry(&self, i: usize, h: u32) -> Option<&Res> {
+    pub(crate) fn entry(&self, i: usize, h: u32) -> Option<&Res> {
         self.tabs.get(i)?.res.get(h as usize)?.as_ref()
     }
 
     /// Take handle `h` out of table `i`.
-    fn take(&mut self, i: usize, h: u32) -> Option<Res> {
+    pub(crate) fn take(&mut self, i: usize, h: u32) -> Option<Res> {
         let t = self.table(i);
         let r = t.res.get_mut(h as usize)?.take()?;
         t.free.push(h);
@@ -443,6 +455,7 @@ impl State {
         let name = match x {
             Res::Guest(k, _) | Res::GuestLent(k, _) => return *k == r,
             Res::Lent(i, h) => return self.entry(*i, *h).is_some_and(|x| !matches!(x, Res::Lent(..)) && self.is(x, r)),
+            Res::Wait(_) | Res::Set(_) => return false,
             Res::Input(_) => "input-stream",
             Res::Output(_) => "output-stream",
             Res::Pollable(_) => "pollable",
@@ -496,6 +509,11 @@ impl State {
         Ok(h)
     }
 
+    /// Program `i`'s call of a WASI function returned: what it lent is its own again.
+    pub fn host_over(&mut self, i: usize) {
+        self.table(i).lending.clear();
+    }
+
     /// The call `from` made into `to` returned: every handle lent to `to` must have
     /// been dropped; `from`'s are its own again.
     pub fn call_over(&mut self, from: usize, to: usize) -> Result<(), Fault> {
@@ -546,14 +564,14 @@ impl State {
 }
 
 /// How a read or write on a stream ended without a value.
-enum Stop {
+pub(crate) enum Stop {
     Closed,
     Failed(u64),
     Wait(Until),
 }
 
 /// Preview 1's errno as the file system's error-code.
-fn code(errno: u64) -> u8 {
+pub(crate) fn code(errno: u64) -> u8 {
     match errno {
         2 | 76 => 0,        // access (and not capable)
         6 => 1,             // would-block
@@ -596,7 +614,7 @@ fn code(errno: u64) -> u8 {
 }
 
 /// Preview 1's file type as a descriptor-type.
-fn kind(t: u8) -> u8 {
+pub(crate) fn kind(t: u8) -> u8 {
     match t {
         1 | 2 | 3 => t, // block device, character device, directory
         4 => 6,         // regular file
@@ -606,7 +624,7 @@ fn kind(t: u8) -> u8 {
     }
 }
 
-fn mode_kind(mode: u32) -> u8 {
+pub(crate) fn mode_kind(mode: u32) -> u8 {
     if mode & libc::S_IFMT == libc::S_IFIFO { 4 } else { kind(fs::ft_of_mode(mode)) }
 }
 
@@ -625,12 +643,12 @@ fn unit(m: &mut dyn GuestMem, ret: u32, r: Result<(), u64>) -> R {
     result(m, ret, 1, r.map(|_| Vec::new()))
 }
 
-fn dup(fd: i32) -> Result<Arc<File>, u64> {
+pub(crate) fn dup(fd: i32) -> Result<Arc<File>, u64> {
     let d = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
     if d < 0 { Err(fs::last_err()) } else { Ok(Arc::new(File(d))) }
 }
 
-fn sys(r: i32) -> Result<(), u64> {
+pub(crate) fn sys(r: i32) -> Result<(), u64> {
     if r != 0 { Err(fs::last_err()) } else { Ok(()) }
 }
 
@@ -668,8 +686,43 @@ fn pwrite(fd: i32, data: &[u8], off: Option<u64>) -> Result<(), u64> {
     Ok(())
 }
 
+/// `data` to where output `o` goes; an errno.
+pub(crate) fn write_to(o: &mut Output, stdout: &mut Sink, stderr: &mut Sink, data: &[u8]) -> Result<(), u64> {
+    match o {
+        Output::Stdout => stdout(data),
+        Output::Stderr => stderr(data),
+        Output::File(f, off) => {
+            pwrite(f.0, data, *off)?;
+            if let Some(o) = off {
+                *o += data.len() as u64;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// open-at's path-flags, open-flags and descriptor-flags as open(2)'s.
+pub(crate) fn open_flags(pf: u32, oflags: u32, fl: u32) -> i32 {
+    let mut o = match (fl & DF_READ != 0, fl & DF_WRITE != 0) {
+        (true, true) => libc::O_RDWR,
+        (false, true) => libc::O_WRONLY,
+        _ => libc::O_RDONLY,
+    };
+    for (bits, bit, flag) in [(oflags, 1, libc::O_CREAT), (oflags, 2, libc::O_DIRECTORY),
+                              (oflags, 4, libc::O_EXCL), (oflags, 8, libc::O_TRUNC),
+                              (fl, 4, libc::O_SYNC), (fl, 8, libc::O_DSYNC)] {
+        if bits & bit != 0 {
+            o |= flag;
+        }
+    }
+    if pf & 1 == 0 {
+        o |= libc::O_NOFOLLOW;
+    }
+    o
+}
+
 /// metadata-hash: the same for the same file, whatever its name.
-fn hash(st: &libc::stat) -> Vec<u8> {
+pub(crate) fn hash(st: &libc::stat) -> Vec<u8> {
     let mut id = (st.st_dev as u64).to_le_bytes().to_vec();
     id.extend_from_slice(&(st.st_ino as u64).to_le_bytes());
     crate::sha256::digest(&id)[..16].to_vec()
@@ -844,7 +897,7 @@ impl Wasi {
         }
     }
 
-    fn random_bytes(&mut self, n: usize) -> Vec<u8> {
+    pub(crate) fn random_bytes(&mut self, n: usize) -> Vec<u8> {
         if let Some(f) = &mut self.random {
             return f(n);
         }
@@ -880,64 +933,61 @@ impl Wasi {
 
     /// Up to `n` bytes from input stream `h`. Empty: none now, unless `block`.
     fn take(&mut self, h: u32, n: u64, block: bool) -> Result<Result<Vec<u8>, Stop>, Fault> {
+        let mut i = std::mem::replace(self.p2.input(h)?, Input::Stdin);
+        let r = self.read_from(&mut i, n);
+        *self.p2.input(h)? = i;
+        Ok(match r {
+            Err(Stop::Wait(_)) if !block => Ok(Vec::new()),
+            r => r,
+        })
+    }
+
+    /// Up to `n` bytes of `i`, one at least (if n is not 0).
+    pub(crate) fn read_from(&mut self, i: &mut Input, n: u64) -> Result<Vec<u8>, Stop> {
         let n = n.min(READ_MAX);
-        let (stdin_fd, eof) = (self.stdin_fd, self.p2.eof);
-        match self.p2.input(h)? {
-            Input::File(f, off) => Ok(match pread(f.0, n, *off) {
-                Ok(b) if b.is_empty() && n > 0 => Err(Stop::Closed),
-                Ok(b) => {
-                    *off += b.len() as u64;
-                    Ok(b)
-                }
-                Err(e) => Err(Stop::Failed(e)),
-            }),
-            Input::Stdin if n == 0 => Ok(Ok(Vec::new())),
-            Input::Stdin if eof => Ok(Err(Stop::Closed)),
-            Input::Stdin => {
-                let b = match stdin_fd {
-                    Some(fd) => {
-                        if !input_ready(fd, 0) {
-                            return Ok(if block { Err(Stop::Wait(Until { input: Some(fd), at: None })) }
-                                      else { Ok(Vec::new()) });
-                        }
-                        let mut b = vec![0u8; n as usize];
-                        let r = unsafe { libc::read(fd, b.as_mut_ptr() as _, b.len()) };
-                        if r < 0 {
-                            return Ok(match std::io::Error::last_os_error().kind() {
-                                std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock =>
-                                    Err(Stop::Wait(Until { input: Some(fd), at: None })),
-                                _ => Err(Stop::Failed(fs::last_err())),
-                            });
-                        }
-                        b.truncate(r as usize);
-                        b
-                    }
-                    None => self.stdin_take(n as usize),
-                };
-                if b.is_empty() {
-                    self.p2.eof = true;
-                    return Ok(Err(Stop::Closed));
-                }
-                Ok(Ok(b))
+        if let Input::File(f, off) = i {
+            let b = pread(f.0, n, *off).map_err(Stop::Failed)?;
+            if b.is_empty() && n > 0 {
+                return Err(Stop::Closed);
             }
+            *off += b.len() as u64;
+            return Ok(b);
         }
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        if self.p2.eof {
+            return Err(Stop::Closed);
+        }
+        let b = match self.stdin_fd {
+            Some(fd) => {
+                let later = Stop::Wait(Until { input: Some(fd), at: None });
+                if !input_ready(fd, 0) {
+                    return Err(later);
+                }
+                let mut b = vec![0u8; n as usize];
+                let r = unsafe { libc::read(fd, b.as_mut_ptr() as _, b.len()) };
+                if r < 0 {
+                    return Err(match std::io::Error::last_os_error().kind() {
+                        std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock => later,
+                        _ => Stop::Failed(fs::last_err()),
+                    });
+                }
+                b.truncate(r as usize);
+                b
+            }
+            None => self.stdin_take(n as usize),
+        };
+        if b.is_empty() {
+            self.p2.eof = true;
+            return Err(Stop::Closed);
+        }
+        Ok(b)
     }
 
     /// `data` to output stream `h`.
     fn give(&mut self, h: u32, data: &[u8]) -> Result<Result<(), Stop>, Fault> {
-        match self.p2.output(h)? {
-            Output::Stdout => (self.stdout)(data),
-            Output::Stderr => (self.stderr)(data),
-            Output::File(f, off) => {
-                if let Err(e) = pwrite(f.0, data, *off) {
-                    return Ok(Err(Stop::Failed(e)));
-                }
-                if let Some(o) = off {
-                    *o += data.len() as u64;
-                }
-            }
-        }
-        Ok(Ok(()))
+        Ok(write_to(self.p2.output(h)?, &mut self.stdout, &mut self.stderr, data).map_err(Stop::Failed))
     }
 
     fn streams(&mut self, name: &str, a: &[u64; 16], m: &mut dyn GuestMem) -> R {
@@ -1268,21 +1318,7 @@ impl Wasi {
             "[method]descriptor.open-at" => {
                 let p = path(m, a[2], a[3])?;
                 let (oflags, fl) = (a32(4), a32(5));
-                let mut o = match (fl & DF_READ != 0, fl & DF_WRITE != 0) {
-                    (true, true) => libc::O_RDWR,
-                    (false, true) => libc::O_WRONLY,
-                    _ => libc::O_RDONLY,
-                };
-                for (bits, bit, flag) in [(oflags, 1, libc::O_CREAT), (oflags, 2, libc::O_DIRECTORY),
-                                          (oflags, 4, libc::O_EXCL), (oflags, 8, libc::O_TRUNC),
-                                          (fl, 4, libc::O_SYNC), (fl, 8, libc::O_DSYNC)] {
-                    if bits & bit != 0 {
-                        o |= flag;
-                    }
-                }
-                if a[1] & 1 == 0 {
-                    o |= libc::O_NOFOLLOW;
-                }
+                let o = open_flags(a32(1), oflags, fl);
                 let r = st.dir(h)?.and_then(|d| fs::open_at(d.0, &p?, o))
                     .map(|(fd, dir)| Res::Desc(Desc { f: Arc::new(File(fd)), dir, flags: fl & 63 }));
                 self.own(m, a32(6), r)

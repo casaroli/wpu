@@ -36,6 +36,9 @@ FLOAT_IMPORT = 63              # its host-call index (the last capability bit)
 # converter calls this internal import, which the manager computes from the image.
 BULK_MODULE, BULK_NAME = "wpu:internal", "bulk"
 BULK_IMPORT = 62
+# The core has 64 capability bits: imports from the 62nd on are called through this
+# host-call index, the import's own as the last argument; the manager checks that.
+MORE_IMPORT = 61
 # The op, after the operands (then the segment or table index): the Wasm opcode, 0xFC n
 # for the bulk ones. table.get/set/size/grow/fill, table.init, table.copy, elem.drop:
 # table 0 only; the ones that produce a value return one result (a 64-bit slot).

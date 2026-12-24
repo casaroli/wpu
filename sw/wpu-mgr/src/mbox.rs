@@ -35,6 +35,9 @@ pub const MEMOP: u32 = 2;
 pub const MEMDONE: u32 = 3;
 pub const DONE: u32 = 4;
 pub const QUIT: u32 = 5;
+/// `idx` of a CALL no program made: run the composition's task (wasi3.rs), answer
+/// with its status
+pub const TASK: u32 = u32::MAX;
 /// `results[..nres]`: the blocks to allocate, align << 32 | size each
 pub const ALLOC: u32 = 6;
 /// `results`: their addresses; `mem_size` and `direct` as for CALL (the memory may

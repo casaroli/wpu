@@ -20,7 +20,8 @@ from typing import Callable
 
 from . import isa
 from . import bulk, flt
-from .image import BULK_IMPORT, BULK_NAME, FLOAT_IMPORT, FLOAT_NAME, NULL_PC, Image, Import, uses_internal, vmask
+from .image import (BULK_IMPORT, BULK_NAME, FLOAT_IMPORT, FLOAT_MODULE, FLOAT_NAME, I64, MORE_IMPORT, NULL_PC, Image, Import,
+                    uses_internal, vmask)
 from .isa import Trap
 
 M32 = 0xFFFF_FFFF
@@ -161,17 +162,13 @@ class Context:
         img = self.image
         self.code = img.code
         self._decoded: dict[int, isa.Insn | Trap] = {}
-        if uses_internal(img, FLOAT_NAME):
-            self.imports = {**self.imports, FLOAT_IMPORT: flt.host}   # the manager's own
-            if self.import_cap is not None:
-                self.import_cap |= 1 << FLOAT_IMPORT
-        if uses_internal(img, BULK_NAME):                              # memory.init (D-068)
-            self.imports = {**self.imports, BULK_IMPORT: bulk.Bulk(
-                img.segs, _MemView(self), img.esegs, _TableView(self))}
-            if self.import_cap is not None:
-                self.import_cap |= 1 << BULK_IMPORT
         if self.import_cap is None:
-            self.import_cap = sum(1 << i for i in self.imports if i < 64)
+            self.import_cap = sum(1 << i for i in self.imports)
+        self.internal = {}                                             # the manager's own
+        if uses_internal(img, FLOAT_NAME):
+            self.internal[FLOAT_IMPORT] = flt.host
+        if uses_internal(img, BULK_NAME):                              # memory.init (D-068)
+            self.internal[BULK_IMPORT] = bulk.Bulk(img.segs, _MemView(self), img.esegs, _TableView(self))
         self.stack = [0] * self.stack_slots
         self._hc_extra = 0
         self.sp = self.fp = self.nloc = 0
@@ -185,7 +182,7 @@ class Context:
             img.table_max if img.table_max is not None else TABLE_LIMIT,
             self.max_table if self.max_table is not None else TABLE_LIMIT))
         self._import_results = {im.wasm_index: img.types[im.type_id].results
-                                for im in img.imports}
+                                for im in img.imports if im.module != FLOAT_MODULE}
         if img.memory is not None:
             mn, mx = img.memory
             self.mem_max_pages = min(mx if mx is not None else 65536, self.max_pages)
@@ -665,15 +662,22 @@ class Context:
             self._tail(i.k, i.b)
             return False
         elif n == "HOSTCALL":
-            if i.b >= 64 or not (self.import_cap >> i.b) & 1 or i.b not in self.imports:
+            b, granted = i.b, lambda b: b in self.imports and self.import_cap >> b & 1
+            more = b == MORE_IMPORT and any(b <= k and granted(k) for k in self.imports)
+            if not (b in self.internal or b < MORE_IMPORT and granted(b) or more):
                 self._trap(Trap.IMPORT_DENIED)
             self._need(i.a)
             args = self.stack[self.sp - i.a:self.sp]
             self.sp -= i.a
-            rtypes = self._import_results.get(i.b, ())
+            if more:                             # import n, the last argument
+                b = args.pop() & M32
+                if b < MORE_IMPORT or not granted(b):
+                    self._trap(Trap.IMPORT_DENIED)
+            f = self.internal[b] if not more and b in self.internal else self.imports[b]
+            rtypes = self._import_results.get(b, ()) if f is not self.internal.get(FLOAT_IMPORT) else (I64,)
             self._hc_extra = max(i.a, i.k)       # a nested call's arguments go above (D-095)
             try:
-                out = self.imports[i.b](list(args))
+                out = f(list(args))
             except flt.FloatTrap as e:
                 self._trap(FLOAT_TRAPS[e.kind])
             except bulk.BulkTrap as e:
@@ -683,10 +687,10 @@ class Context:
             else:
                 results = [v & vmask(t) for v, t in zip(out, rtypes)]
             if len(results) != i.k:
-                raise RuntimeError(f"host function {i.b} returned {len(results)} values, "
+                raise RuntimeError(f"host function {b} returned {len(results)} values, "
                                    f"expected {i.k}")
             if i.b != BULK_IMPORT:           # deterministic: replay executes it again
-                self.host_log.append(HostEvent(self.retired, "call", i.b, list(args), results))
+                self.host_log.append(HostEvent(self.retired, "call", b, list(args), results))
             for v in results:
                 self._push(v)
         elif n == "ENTER":

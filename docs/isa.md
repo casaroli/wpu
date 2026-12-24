@@ -123,7 +123,9 @@ The `if` instruction becomes `BR_UNLESS`; `else` becomes a `BR` to the end.
 - **`HOSTCALL`**: B = import index, A = params, K = results. Traps
   `IMPORT_DENIED` unless bit B of the context's 64-bit capability bitmap is set,
   before anything reaches the host. The host receives the A arguments and
-  pushes K results; the call is logged for replay (D-019).
+  pushes K results; the call is logged for replay (D-019). Indexes 61 to 63 are the
+  manager's own: 63 floats and 62 bulk memory (converter.md), 61 an import from the
+  62nd on, its index as the last argument (D-100).
 - **Import stubs:** an import reachable through the table, an export or the
   start function gets a stub `ENTER; LOCAL_GET 0..n−1; HOSTCALL; RETURN`.
 

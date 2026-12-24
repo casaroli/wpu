@@ -200,6 +200,9 @@ pub mod image {
     pub const NULL_TYPE: u16 = 0xffff;
     pub const FLOAT_MODULE: &str = "wpu:internal";
     pub const FLOAT_IMPORT: u32 = 63;
+    /// imports from this one on: called through this host-call index, the import's own
+    /// as the last argument (the core has 64 capability bits)
+    pub const MORE_IMPORT: u32 = 61;
     pub const FLOAT_NAME: &str = "float";
     pub const BULK_NAME: &str = "bulk";
     pub const BULK_IMPORT: u32 = 62;

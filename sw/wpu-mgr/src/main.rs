@@ -39,6 +39,7 @@ mod threads;
 mod transport;
 mod wasi;
 mod wasi2;
+mod wasi3;
 mod worker;
 mod wpu;
 

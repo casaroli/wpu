@@ -495,6 +495,7 @@ async def compositions(dut):
     import time
     sys.path.insert(0, str(ROOT))
     from tests.sw import compose_cases as cc
+    from tests.sw import p3_cases
     from wpu import compose
     t = await _setup(dut)
     d = RUN / "comp"
@@ -503,7 +504,8 @@ async def compositions(dut):
     sock = d / "wpu.sock"
     env = {"PATH": os.environ["PATH"], "WPU_SOCKET": str(sock), "WPU_NO_SANDBOX": "1"}
     progs = {}
-    for name, (data, *want) in cc.all_cases(range(-len(cc.EDGES), 6)).items():
+    p3 = p3_cases.all_cases()
+    for name, (data, *want) in (cc.all_cases(range(-len(cc.EDGES), 6)) | p3).items():
         progs[name] = want
         (d / f"{name}.wpu").write_bytes(compose.file_bytes(data))
 
@@ -564,8 +566,10 @@ async def compositions(dut):
 
     def body():
         side = ["resource", "stream", "resource"]
-        daemon(["--isolate", "off"], list(progs), side)
+        daemon(["--isolate", "off"], [x for x in progs if x not in p3], side)
         daemon(["--isolate", "slots", "--slot-len", "40000"], ["type-1", "trap"], side)
+        # WASI 0.3's rules (R3 step C)
+        daemon(["--isolate", "off"], list(p3), ["p3-timers", "resource", "p3-task-wait"])
         for b in bad:
             dut._log.error(repr(b))
         assert not bad

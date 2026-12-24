@@ -166,7 +166,8 @@ $(BOARD_DIR)/wasi/p3/%.wasm: tests/wasi/%.c
 	$(WASI_SDK)/bin/clang --target=wasm32-wasip3 -O2 -o $@ $< -lm
 $(BOARD_DIR)/wasi/p3/primes.wasm: tests/wasi/primes/Cargo.toml tests/wasi/primes/src/main.rs
 	@mkdir -p $(@D)
-	cd tests/wasi/primes && CARGO_TARGET_DIR=$(CURDIR)/build/wasi-cargo cargo build -q --release --target wasm32-wasip3
+	$(CARGO) build -q --release --target wasm32-wasip3 --manifest-path $< \
+	      --target-dir build/wasi-cargo
 	cp build/wasi-cargo/wasm32-wasip3/release/primes.wasm $@
 $(BOARD_DIR)/wasi/p3/stdio.wasm: tests/wasi/stdio/main.rs
 	@mkdir -p $(@D)
@@ -177,7 +178,7 @@ $(BOARD_DIR)/wasi/p2/primes.wasm: tests/wasi/primes/Cargo.toml tests/wasi/primes
 	      --target-dir build/wasi-cargo
 	cp build/wasi-cargo/wasm32-wasip2/release/primes.wasm $@
 
-wasi-progs: $(WASI_PROGS) $(THREAD_PROGS) $(P2_PROGS)
+wasi-progs: $(WASI_PROGS) $(THREAD_PROGS) $(P2_PROGS) $(P3_PROGS)
 .PHONY: wasi-progs
 
 # R1: the native manager (sw/wpu-mgr, D-065) and the programs it loads (converted here)
@@ -231,7 +232,7 @@ board-mgrd: $(WPU_OUT)/wpu.bit $(MGR_BIN) $(MGRD_DEMO)
 # program alone, all at once with more programs than contexts (swapping), stdin
 # waits, Ctrl-Z and kills. The gate for software-only changes to wpu-mgrd/wpu-run;
 # the simulation (tests/rtl/test_mgr.py) stays the gate for RTL changes.
-board-daemon: board-mgrd $(BOARD_DIR)/wasi/bench/writes.wasm $(THREAD_PROGS) $(P2_PROGS)
+board-daemon: board-mgrd $(BOARD_DIR)/wasi/bench/writes.wasm $(THREAD_PROGS) $(P2_PROGS) $(P3_PROGS)
 	.venv/bin/python tools/board/daemon_check.py --board $(BOARD)
 .PHONY: board-daemon
 

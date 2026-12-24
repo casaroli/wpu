@@ -19,7 +19,7 @@ from . import flt
 from .image import (BULK_DATA_DROP, BULK_ELEM_DROP, BULK_IMPORT, BULK_MEMORY_INIT,
                     BULK_NAME, BULK_TABLE_COPY, BULK_TABLE_FILL, BULK_TABLE_GET,
                     BULK_TABLE_GROW, BULK_TABLE_INIT, BULK_TABLE_SET, BULK_TABLE_SIZE,
-                    F32, F64, FLOAT_IMPORT, Component, FLOAT_MODULE, FLOAT_NAME, FUNCREF, I32, I64,
+                    F32, F64, FLOAT_IMPORT, MORE_IMPORT, Component, FLOAT_MODULE, FLOAT_NAME, FUNCREF, I32, I64,
                     NULL_PC, NULL_REF, NULL_TYPE, DataSegment, ElemSegment, Export, Func, FuncType, Global, Image,
                     Import)
 
@@ -834,10 +834,8 @@ class FuncConverter:
                 t = m.func_type(f)
                 self.pop_vals(t.params, off)
                 if self.live():
-                    if f in self.c.natives:
-                        e.emit(self.c.natives[f][0], off, b=self.c.natives[f][1])
-                    elif f < m.n_imported_funcs:
-                        e.emit("HOSTCALL", off, b=f, a=len(t.params), k=len(t.results))
+                    if f < m.n_imported_funcs:
+                        self.c.call_import(f, t, off)
                     else:
                         pc = e.emit("CALL", off, b=0)
                         self.c.call_fixups.append((pc, f))
@@ -1079,10 +1077,7 @@ class FuncConverter:
             n = len(t.params)
             k = len(t.results)
             if op == 0x12 and f < m.n_imported_funcs:
-                if f in self.c.natives:
-                    e.emit(self.c.natives[f][0], off, b=self.c.natives[f][1])
-                else:
-                    e.emit("HOSTCALL", off, b=f, a=n, k=k)
+                self.c.call_import(f, t, off)
                 e.emit("RETURN", off, k=k)
             elif op == 0x12 and n <= 15:
                 self.c.call_fixups.append((e.emit("RETURN_CALL", off, k=n, b=0), f))
@@ -1408,6 +1403,17 @@ class Converter:
             out[i] = ("GLOBAL_GET" if kind == "context.get" else "GLOBAL_SET"), g
         return out
 
+    def call_import(self, i: int, t: FuncType, off: int | None) -> None:
+        """A call of import i, its arguments on the stack."""
+        n, k = len(t.params), len(t.results)
+        if i in self.natives:
+            self.e.emit(self.natives[i][0], off, b=self.natives[i][1])
+        elif i < MORE_IMPORT:
+            self.e.emit("HOSTCALL", off, b=i, a=n, k=k)
+        else:                                 # beyond the core's capability bits
+            self.e.emit("I32_CONST", off, b=i)
+            self.e.emit("HOSTCALL", off, b=MORE_IMPORT, a=n + 1, k=k)
+
     def canon_type(self, t: FuncType) -> int:
         key = (t.params, t.results)
         if key not in self.type_ids:
@@ -1431,10 +1437,7 @@ class Converter:
                 imp.stub_pc = e.emit("ENTER", None, a=len(t.params), b=0, k=len(t.results))
                 for j in range(len(t.params)):
                     e.emit("LOCAL_GET", None, b=j)
-                if i in self.natives:
-                    e.emit(self.natives[i][0], None, b=self.natives[i][1])
-                else:
-                    e.emit("HOSTCALL", None, b=i, a=len(t.params), k=len(t.results))
+                self.call_import(i, t, None)
                 e.emit("RETURN", None, k=len(t.results))
             img.imports.append(imp)
 
@@ -1461,16 +1464,10 @@ class Converter:
                                       len(t.results), 0))
 
         if self.uses_float:
-            if m.n_imported_funcs > FLOAT_IMPORT:
-                raise Unsupported(f"a module with floats may import at most {FLOAT_IMPORT} "
-                                  "functions")
             img.imports.append(Import(FLOAT_IMPORT, self.canon_type(FuncType((), (I64,))),
                                       FLOAT_MODULE, FLOAT_NAME))
 
         if self.uses_bulk:
-            if m.n_imported_funcs > BULK_IMPORT:
-                raise Unsupported("a module with memory.init or table operations may import "
-                                  f"at most {BULK_IMPORT} functions")
             img.imports.append(Import(BULK_IMPORT, self.canon_type(FuncType((), ())),
                                       FLOAT_MODULE, BULK_NAME))
             img.segs = list(m.segs)

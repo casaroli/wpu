@@ -51,7 +51,7 @@ the integer code in files that also contain floats. Never used for real images.
 | function `end` / `return` | `RETURN` with result count |
 | unreachable code after `br`/`return`/`unreachable` | **dropped** (dead code) |
 | `call f` (defined function) | `CALL` with the **direct entry address** of f's `ENTER` (no table lookup) |
-| `call f` (import) | `HOSTCALL import_index` (checked by hardware against the context's capability bitmap). Imports reachable through the table, exports or `start` also get a stub `ENTER; LOCAL_GET…; HOSTCALL; RETURN` |
+| `call f` (import) | `HOSTCALL import_index` (checked by hardware against the context's capability bitmap); imports from the 62nd on: `HOSTCALL 61`, the index as the last argument, checked by the manager (D-100). Imports reachable through the table, exports or `start` also get a stub `ENTER; LOCAL_GET…; HOSTCALL; RETURN` |
 | `call_indirect` | `CALL_INDIRECT type_id, table`. Hardware checks the table bounds and the entry's type ID |
 | `return_call f` / `return_call_indirect` | `RETURN_CALL` / `RETURN_CALL_INDIRECT` with K = the argument count (D-068). An import, or more than 15 arguments, becomes the call followed by `RETURN` (same results, the frame stays) |
 | `ref.null func` / `ref.is_null` / `ref.func f` | a funcref is a 64-bit table entry (`entry pc | type ID << 32`; null = `0xFFFF_FFFF_FFFF`): `I64_CONST`, `I64_CONST null; I64_EQ`, and an `I64_CONST` patched with f's entry once the code is laid out. `ref.func` needs f declared (element segment, export or global) |

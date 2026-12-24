@@ -279,6 +279,15 @@ impl<const N: usize> Vals<N> {
         s.copy_from_slice(v);
         s
     }
+    /// Take the last value off; 0 if there is none.
+    pub fn pop(&mut self) -> u64 {
+        let Some(&x) = self.last() else { return 0 };
+        self.n -= 1;
+        if self.n == N {
+            self.inl.copy_from_slice(&self.more[..N]);
+        }
+        x
+    }
 }
 
 impl<const N: usize> std::ops::Deref for Vals<N> {
@@ -724,6 +733,8 @@ pub struct Program {
     mem_max_pages: u32,
     generation: u32,
     granted: u64,
+    /// the imports granted that share the bit MORE_IMPORT
+    more: Vec<u32>,
     /// data segments dropped by data.drop (memory.init, D-068)
     dropped: Vec<bool>,
     /// element segments dropped by elem.drop (table.init)
@@ -919,7 +930,7 @@ impl Program {
         let rbase = REG | CTX_REGS | ctx << 8;
         let mut p = Program { wpu: wpu.clone(), img, ctx, rbase, bases: [0; 6], sizes, code_key: None, own_mem: false,
                               parked: None, spare: None, image: None, since: Instant::now(), swaps: 0,
-                              mem_max_pages: max_pages, generation: 0, granted: 0, dropped: Vec::new(), edropped: Vec::new(), rtypes: HashMap::new(), ptypes: HashMap::new(),
+                              mem_max_pages: max_pages, generation: 0, granted: 0, more: Vec::new(), dropped: Vec::new(), edropped: Vec::new(), rtypes: HashMap::new(), ptypes: HashMap::new(),
                               host_calls: 0, host_ns: 0, port_fallbacks: 0,
                               prof: std::env::var_os("WPU_PROFILE").map(|_| Box::new([(0, 0); PROF_N])),
                               t_go: None, t_stop: None, t_res: None, cyc_go: 0,
@@ -998,10 +1009,9 @@ impl Program {
         p.set(r::STACK_LIM, lim.stack_slots);
         p.set(r::CSTACK_LIM, lim.call_depth);
         for &idx in grants {
-            if idx < 64 {
-                p.granted |= 1 << idx;
-            }
+            p.granted |= 1 << idx.min(regs::image::MORE_IMPORT);
         }
+        p.more = grants.iter().copied().filter(|&i| i >= regs::image::MORE_IMPORT).collect();
         if uses_internal(&p.img, regs::image::BULK_NAME) {
             p.granted |= 1 << regs::image::BULK_IMPORT;      // the manager's own (D-068)
             p.dropped = vec![false; p.img.segs.len()];
@@ -1012,10 +1022,12 @@ impl Program {
         p.set(r::DEBUG, 0);
         p.set(r::RET_LO, 0);
         p.set(r::RET_HI, 0);
-        p.rtypes = p.img.imports.iter()
+        let imports = || p.img.imports.iter().filter(|im| im.module != regs::image::FLOAT_MODULE);
+        let rtypes = imports()
             .map(|im| (im.wasm_index, p.img.types[im.type_id as usize].results.clone())).collect();
-        p.ptypes = p.img.imports.iter()
+        let ptypes = imports()
             .map(|im| (im.wasm_index, p.img.types[im.type_id as usize].params.clone())).collect();
+        (p.rtypes, p.ptypes) = (rtypes, ptypes);
         p.spawn_idx = spawn_import(&p.img);
         Ok(p)
     }
@@ -1571,9 +1583,9 @@ impl Program {
     }
     /// A host call's n arguments at `slots`: when every parameter is 32-bit (most
     /// WASI calls), one read each instead of two.
-    fn read_args(&self, idx: u32, slots: u32, n: usize) -> Vals<16> {
+    fn read_args(&self, idx: Option<u32>, slots: u32, n: usize) -> Vals<16> {
         let mut a = Vals::zeros(n);
-        match self.ptypes.get(&idx) {
+        match idx.and_then(|i| self.ptypes.get(&i)) {
             Some(pt) if pt.len() == n && pt.iter().all(|&t| vmask(t) == 0xFFFF_FFFF) => {
                 let (mut st, mut heap) = ([0u32; 16], Vec::new());
                 let w = words(&mut st, &mut heap, n);
@@ -2211,7 +2223,7 @@ impl Program {
             self.host_ns += t0.elapsed().as_nanos() as u64;
             return Ok(None);
         }
-        let idx = hc >> 2 & 63;
+        let mut idx = hc >> 2 & 63;
         let nres = (hc >> 8 & 15) as usize;
         let nargs = match hc >> 12 & 15 {
             15 => self.reg(r::HC_NARGS) as usize,
@@ -2225,7 +2237,16 @@ impl Program {
             // cabi_realloc may not leave its component (the canonical ABI)
             return Ok(Some(self.end_in_trap(trap::UNREACHABLE)));
         }
-        let args = self.read_args(idx, slots, nargs);
+        let bulk = idx == regs::image::BULK_IMPORT;
+        // (the manager's own indexes are not their imports')
+        let mut args = self.read_args((idx < regs::image::MORE_IMPORT).then_some(idx), slots, nargs);
+        if idx == regs::image::MORE_IMPORT {
+            // import n, the last argument (an i32: its slot's low half)
+            idx = args.pop() as u32;
+            if !self.more.contains(&idx) {
+                return Ok(Some(self.end_in_trap(trap::IMPORT_DENIED)));
+            }
+        }
         if let Some(t) = self.t_stop.take() {
             self.prof_add(1, t);
         }
@@ -2236,7 +2257,7 @@ impl Program {
             self.host_ns += t0.elapsed().as_nanos() as u64;
             return Ok(None);
         }
-        if idx == regs::image::BULK_IMPORT {
+        if bulk {
             let r = self.bulk(&args);
             self.host_ns += t0.elapsed().as_nanos() as u64;
             return match r {
@@ -2684,6 +2705,18 @@ mod tests {
 
     /// A wait is idle after a whole turn of its program's, however long that takes;
     /// after a tick where turns do not count.
+    #[test]
+    fn values_popped() {
+        for n in 0..5u64 {
+            let mut v: Vals<2> = Vals::from_slice(&(0..n).collect::<Vec<_>>());
+            for i in (0..n).rev() {
+                assert_eq!(v.pop(), i);
+                assert_eq!(*v, (0..i).collect::<Vec<_>>());
+            }
+            assert_eq!(v.pop(), 0);
+        }
+    }
+
     #[test]
     fn still_counts_own_turns() {
         let mut h = Turns(Some(7));

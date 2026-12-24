@@ -811,7 +811,7 @@ fn run_comp(wpu: &Arc<Wpu>, sched: &Arc<Sched>, id: u64, c: Composition, ctx: u3
     let lim = Limits { max_pages: (pages / n as u32).clamp(1, 65536), dom: sched.dom(id).unwrap_or(0),
                        ..Limits::default() };
     let grants: Vec<Vec<u32>> = (0..n).map(|i| c.grants(i)).collect();
-    let start = c.start;
+    let (start, task) = (c.start, c.task.is_some());
     let imgs: Vec<Arc<Image>> = c.progs.into_iter().map(|p| Arc::new(p.img)).collect();
     let (t0, mut held, mut said) = (std::time::Instant::now(), Some(ctx), false);
     // each program loaded in `held`, then swapped out: a composition holds one context
@@ -867,7 +867,7 @@ fn run_comp(wpu: &Arc<Wpu>, sched: &Arc<Sched>, id: u64, c: Composition, ctx: u3
     if let Some(c) = held {
         sched.give_back(id, c);
     }
-    let r = run_comp_in(wpu, sched, id, progs, start, lim, s, who);
+    let r = run_comp_in(wpu, sched, id, progs, (start, task), lim, s, who);
     if own {
         sched.with_mem.fetch_sub(1, Ordering::AcqRel);
     }
@@ -875,7 +875,7 @@ fn run_comp(wpu: &Arc<Wpu>, sched: &Arc<Sched>, id: u64, c: Composition, ctx: u3
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_comp_in(wpu: &Arc<Wpu>, sched: &Arc<Sched>, id: u64, progs: Vec<Program>, start: usize, lim: Limits,
+fn run_comp_in(wpu: &Arc<Wpu>, sched: &Arc<Sched>, id: u64, progs: Vec<Program>, (start, task): (usize, bool), lim: Limits,
                s: &mut UnixStream, who: &str) -> Result<(), String> {
     let (mb, mbfd) = Shared::create_n("wpu-mailbox", 1)?;
     let mbfd = unsafe { std::os::fd::OwnedFd::from_raw_fd(mbfd) };
@@ -901,7 +901,7 @@ fn run_comp_in(wpu: &Arc<Wpu>, sched: &Arc<Sched>, id: u64, progs: Vec<Program>,
                                grants: Vec::new(), lim, mb, nslots: 1, sock: s.as_raw_fd(), mapped,
                                pid: peer_pid(s.as_raw_fd()), who: who.to_string(), handles: Mutex::new(Vec::new()) });
     let mut host = CompHost::new(prog.host(0), progs);
-    let o = host.run(start);
+    let o = host.run(start, task);
     host.give_rest();
     let e = end_of(&o);
     g.finish(e.clone());

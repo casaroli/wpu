@@ -8,6 +8,7 @@ import subprocess
 from pathlib import Path
 
 import compose_cases as cc
+import p3_cases
 import pytest
 
 from wpu import compose
@@ -107,7 +108,8 @@ def test_refused(text, why):
 @needs_tools
 def test_manager_files(tmp_path):
     """The native manager's test files (compose.rs) are what the converter makes now."""
-    made = {"resource": wat((HERE / "compose_resource.wat").read_text()), "variant": cc.build(cc.EDGES[11], 1, tmp_path)}
+    made = {"resource": wat((HERE / "compose_resource.wat").read_text()), "variant": cc.build(cc.EDGES[11], 1, tmp_path),
+            "task": p3_cases.build("task-exit")}
     for name, data in made.items():
         f = HERE.parents[1] / "sw" / "wpu-mgr" / "testdata" / f"{name}.wpu"
         assert compose.file_bytes(data) == f.read_bytes(), f"write {f} again"

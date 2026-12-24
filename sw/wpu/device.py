@@ -32,7 +32,8 @@ import time
 from dataclasses import dataclass, field
 
 from . import bulk, flt
-from .image import BULK_IMPORT, BULK_NAME, FLOAT_IMPORT, FLOAT_NAME, Image, Import, uses_internal, vmask
+from .image import (BULK_IMPORT, BULK_NAME, FLOAT_IMPORT, FLOAT_MODULE, FLOAT_NAME, I64, MORE_IMPORT, Image, Import,
+                    uses_internal, vmask)
 from .isa import Trap
 from .model import FLOAT_TRAPS, PAGE, Context, Halted, Preempted, TrapError
 
@@ -514,6 +515,7 @@ class Device:
         self.gen = 0
         self.debug = True
         self.imports: dict = {}
+        self.internal: dict = {}                 # the manager's own, by host-call index
         self.result_types: dict = {}
         self.log: list[HostEvent] = []      # every host-call response, in order
         self.replay_log: dict[int, HostEvent] | None = None   # answers when re-executing
@@ -735,23 +737,22 @@ class Device:
         self.mem_max_pages = min(ctx.mem_max_pages, self.caps["MEM_MAX"] // PAGE)
         self.set("STACK_LIM", ctx.stack_slots)
         self.set("CSTACK_LIM", ctx.call_depth)
+        self.internal = {}
         if uses_internal(img, FLOAT_NAME):
-            imports = {**imports, FLOAT_IMPORT: flt.host}       # floats: the manager's own
-            import_cap |= 1 << FLOAT_IMPORT
+            self.internal[FLOAT_IMPORT] = flt.host
         if uses_internal(img, BULK_NAME):               # memory.init, tables (D-068)
             from .wasi import DeviceMemory
             self.table_limit = min(ctx.table_limit, self.caps["TABLE_MAX"])
-            imports = {**imports, BULK_IMPORT: bulk.Bulk(img.segs, DeviceMemory(self),
-                                                         img.esegs, DeviceTable(self))}
-            import_cap |= 1 << BULK_IMPORT
-        cap = import_cap & sum(1 << k for k in imports if k < 64)
-        self.set64("CAP", cap)
+            self.internal[BULK_IMPORT] = bulk.Bulk(img.segs, DeviceMemory(self), img.esegs, DeviceTable(self))
+        self.granted = {k for k in imports if import_cap >> k & 1}
+        # (the imports from MORE_IMPORT on share its bit)
+        self.set64("CAP", sum(1 << k for k in {min(k, MORE_IMPORT) for k in self.granted} | set(self.internal)))
         self.set("DEBUG", int(debug))
         self.debug = debug
         self.set64("RET", ctx.retired)
         self.imports = imports
         self.result_types = {im.wasm_index: img.types[im.type_id].results
-                             for im in img.imports}
+                             for im in img.imports if im.module != FLOAT_MODULE}
         self.log = []
         self.replay_log = None
 
@@ -866,10 +867,10 @@ class Device:
         if nargs == 15:
             nargs = self.reg("HC_NARGS")
         args = tuple(self.rd64_block(self.STACK + 8 * sp, nargs))
-        if idx == BULK_IMPORT and idx in self.imports:
+        if idx == BULK_IMPORT:
             # deterministic, from the image: executed again on replay, never logged
             try:
-                out = self.imports[idx](list(args))
+                out = self.internal[idx](list(args))
             except bulk.BulkTrap as e:
                 self.host_trap(Trap[e.kind])
                 return False
@@ -877,17 +878,24 @@ class Device:
                 raise HostAbort(f"bulk op returned {len(out)} values, expected {nres}")
             self.wr64_block(self.STACK + 8 * sp, out)
             return True
+        f, rtypes = self.internal.get(idx), (I64,)
+        if idx == MORE_IMPORT:                   # import n, the last argument
+            idx, args = args[-1] & M32, args[:-1]
+            if idx < MORE_IMPORT or idx not in self.granted:
+                self.host_trap(Trap.IMPORT_DENIED)
+                return False
         if logged is not None:                   # re-execution: answer from the log
             if (logged.kind, logged.index, logged.args) != (0, idx, args):
                 raise Mismatch(f"re-execution made host call {idx}{args} at {ret}, "
                                f"the log has {logged.index}{logged.args}")
             self.wr64_block(self.STACK + 8 * sp, logged.results)
             return True
-        if idx not in self.imports:
-            raise Mismatch(f"device made host call {idx}, which the manager did not grant")
-        rtypes = self.result_types.get(idx, ())
+        if f is None:
+            if idx not in self.granted:
+                raise Mismatch(f"device made host call {idx}, which the manager did not grant")
+            f, rtypes = self.imports[idx], self.result_types.get(idx, ())
         try:
-            out = self.imports[idx](list(args))
+            out = f(list(args))
         except flt.FloatTrap as e:
             self.host_trap(FLOAT_TRAPS[e.kind])
             return False
@@ -942,7 +950,7 @@ class Device:
             raise RuntimeError("snapshot needs a stopped context (READY/DONE/TRAPPED/HALTED)")
         regs = {k: self.reg(k) for k in self.SNAP_REGS}
         mem = self.t.read_block(self.MEM, regs["MEM"] // 4)
-        b = self.imports.get(BULK_IMPORT)
+        b = self.internal.get(BULK_IMPORT)
         return Snapshot(regs, self.rd64_block(self.STACK, regs["SP"]),
                         self.rd64_block(self.CSTACK, regs["CSP"]),
                         self.rd64_block(self.GLOBALS, self.reg("N_GLOBALS")), mem,
@@ -961,7 +969,7 @@ class Device:
         self.wr64_block(self.GLOBALS, s.globals)
         self.wr64_block(self.TABLE, s.table)
         if s.bulk is not None:
-            self.imports[BULK_IMPORT].set_state(s.bulk)
+            self.internal[BULK_IMPORT].set_state(s.bulk)
         self.t.write_block(self.MEM, s.mem)
         if s.state == S_HALTED:
             self.set("STATE", S_HALTED)

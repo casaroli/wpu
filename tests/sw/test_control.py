@@ -261,3 +261,28 @@ def test_memory_init_of_an_active_segment():
     assert bytes(ctx.mem[4:7]) == b"xyz"
     with pytest.raises(TrapError):
         ctx.invoke("f", [1])
+
+
+def test_more_imports():
+    """More imports than the core has capability bits: those from the 62nd on share
+    one, and the manager checks which (D-099). Wasmtime agrees with the sums."""
+    import more_imports as mi
+    from wpu.model import Context, TrapError
+    wasm = wasmtime.wat2wasm(mi.wat())
+    ctx = Context(convert(wasm), imports={i: mi.host(i) for i in range(mi.N)})
+    got = ctx.invoke("run", [])
+    store = wasmtime.Store()
+    mod = wasmtime.Module(store.engine, wasm)
+    fs = [wasmtime.Func(store, im.type, lambda *a, i=i: wrap(mi.host(i)(a)[0])) for i, im in enumerate(mod.imports)]
+    inst = wasmtime.Instance(store, mod, fs)
+    assert got[0] == inst.exports(store)["run"](store) & 0xFFFF_FFFF_FFFF_FFFF
+    # one not granted: denied, whether the others beyond the bits are or not
+    for granted in (set(range(mi.N)) - {63}, set(range(61))):
+        ctx = Context(convert(wasm), imports={i: mi.host(i) for i in granted})
+        with pytest.raises(TrapError) as e:
+            ctx.invoke("one", [1])
+        assert e.value.code.name == "IMPORT_DENIED"
+
+
+def wrap(x: int) -> int:
+    return x - (1 << 64) if x >> 63 else x

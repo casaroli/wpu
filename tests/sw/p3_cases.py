@@ -165,7 +165,7 @@ CASES: dict[str, str] = {
       (local.set $t (i32.shr_u (local.get $t) (i32.const 4)))
       (local.set $s (call $new)) (call $join (local.get $t) (local.get $s))\n""" + EVENT + "(call $tdrop (local.get $t))\n",
     "timers": """(local.set $s (call $new))
-      (local.set $a (i32.shr_u (call $later (i64.const 60000000)) (i32.const 4))) (call $join (local.get $a) (local.get $s))
+      (local.set $a (i32.shr_u (call $later (i64.const 500000000)) (i32.const 4))) (call $join (local.get $a) (local.get $s))
       (local.set $b (i32.shr_u (call $later (i64.const 10000000)) (i32.const 4))) (call $join (local.get $b) (local.get $s))
       (drop (call $wait (local.get $s) (i32.const 16))) (call $log (i32.eq (i32.load (i32.const 16)) (local.get $b)))
       (drop (call $wait (local.get $s) (i32.const 16))) (call $log (i32.eq (i32.load (i32.const 16)) (local.get $a)))
@@ -174,6 +174,18 @@ CASES: dict[str, str] = {
       (call $log (call $tcancel (local.get $t))) (call $tdrop (local.get $t))\n""",
     "timer-dropped": "(call $tdrop (i32.shr_u (call $later (i64.const 9000000000)) (i32.const 4)))\n",   # traps
     "sleep": """(call $sleep (i64.const 2000000)) (call $log (i32.const 7))\n""",
+    # stdin's stream given to stdout as it is: how each went
+    "passed-on": """(call $stdin (i32.const 64)) (local.set $t (call $stdout (i32.load (i32.const 64))))
+      (call $log (call $block (local.get $t) (call $fread (local.get $t) (i32.const 32)))) (call $log (i32.load8_u (i32.const 32)))
+      (local.set $a (i32.load (i32.const 68)))
+      (call $log (call $block (local.get $a) (call $fread (local.get $a) (i32.const 32)))) (call $log (i32.load8_u (i32.const 32)))
+      (call $fdr (local.get $t)) (call $fdr (local.get $a))\n""",
+    # ... and dropped after a read of a little of it
+    "stdin-dropped": """(call $stdin (i32.const 64)) (local.set $a (i32.load (i32.const 64)))
+      (call $log (call $block (local.get $a) (call $sread (local.get $a) (i32.const 2048) (i32.const 3))))
+      (call $sdr (local.get $a)) (local.set $a (i32.load (i32.const 68)))
+      (call $log (call $block (local.get $a) (call $fread (local.get $a) (i32.const 32)))) (call $log (i32.load8_u (i32.const 32)))
+      (call $fdr (local.get $a))\n""" + DATA,
     # the task's storage
     "context": "(call $log (call $cget)) (call $cset (i32.const 77)) (call $log (call $cget))\n",
 }
@@ -209,6 +221,25 @@ NAMES = [*CASES, *TASKS]
 # its end (Wasmtime's command line stops at the return, and loses what it still prints).
 TRAPS_HERE = ("set-never",)
 RUNS_ON = ("task-early",)
+
+
+def all_cases() -> dict[str, tuple[bytes, int | str, bytes, int]]:
+    """Every case as compose_cases.all_cases gives them: p3-NAME: the component, how it
+    ends on the model (a status or a trap's name), what it prints, 0."""
+    from wpu import compose
+    from wpu.model import TrapError
+    from wpu.wasi2 import AbiTrap, Wasi2
+    out = {}
+    for name in NAMES:
+        data, said = build(name), []
+        try:
+            end = compose.model(data, Wasi2(stdout=said.append)).run()
+        except TrapError as e:
+            end = e.code.name
+        except AbiTrap:
+            end = "UNREACHABLE"
+        out[f"p3-{name}"] = data, end, b"".join(said), 0
+    return out
 
 
 def build(name: str) -> bytes:
