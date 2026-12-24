@@ -1044,15 +1044,14 @@ async def more_imports(dut):
     await run_jobs([body])
 
 
-@cocotb.test()
-async def wasi_p3(dut):
+async def _wasi_p3(dut, which: str):
     """WASI 0.3 programs (R3 step C) on the core: the async ABI's cases (p3_cases.py), and
     those with async calls between programs (p3_compose.py), end and print as on the model, which Wasmtime confirms (tests/sw/test_wasi3.py). The
     task's storage is a global of the core; every context is free afterwards."""
     from tests.common.simcore import run_jobs
     sys.path.insert(0, str(ROOT / "tests" / "sw"))
     import p3_cases
-    import p3_compose
+    cases = __import__(which)
     from wpu import compose
     from wpu.device import Wpu
     from wpu.model import TrapError
@@ -1061,13 +1060,14 @@ async def wasi_p3(dut):
 
     def body():
         wpu = Wpu(t)
-        for name, cases in [(n, m) for m in (p3_cases, p3_compose) for n in m.NAMES]:
+        for name in cases.NAMES:
             data, out = cases.build(name), []
             for make in (compose.model, lambda d, w, **k: compose.device(wpu, d, w, **k)):
                 said: list = []
                 r = make(data, Wasi2(stdout=said.append), max_pages=1)
                 try:
-                    end = r.run()
+                    with p3_cases.own_clock():
+                        end = r.run()
                 except (TrapError, AbiTrap):
                     end = "trap"
                 out.append((end, b"".join(said)))
@@ -1076,6 +1076,16 @@ async def wasi_p3(dut):
             assert out[0] == out[1], (name, out)
             dut._log.info(f"wasi_p3 {name}: {end}, {len(out[1][1])} bytes, as on the model")
     await run_jobs([body])
+
+
+@cocotb.test()
+async def wasi_p3(dut):
+    await _wasi_p3(dut, "p3_cases")
+
+
+@cocotb.test()
+async def wasi_p3_calls(dut):
+    await _wasi_p3(dut, "p3_compose")
 
 
 @cocotb.test()

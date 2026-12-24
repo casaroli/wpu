@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import os
 import re
+import select
 import socket
 import struct
 import subprocess
@@ -39,6 +40,7 @@ sys.path[:0] = [str(ROOT / "sw"), str(ROOT / "tests"), str(Path(__file__).parent
 import cocotb  # noqa: E402
 from cocotb.handle import Immediate  # noqa: E402
 from cocotb.task import bridge, resume  # noqa: E402
+from cocotb.triggers import ClockCycles  # noqa: E402
 
 from test_shell import BOARD, BUILD_ID, _setup  # noqa: E402
 
@@ -85,6 +87,9 @@ class Server:
         for k, i in enumerate(range(a, b)):
             self.mem[i].value = Immediate(int.from_bytes(raw[16 * k:16 * k + 16], "little"))
 
+    async def _idle(self) -> None:
+        await ClockCycles(self.dut.clk, 1000)
+
     def serve(self) -> None:
         self.sock.settimeout(30)                 # the manager failed before connecting
         try:
@@ -106,6 +111,12 @@ class Server:
 
         try:
             while True:
+                # The board's clock runs also while nobody asks for anything, and the
+                # daemon counts on it: with every program waiting for its slot, only the
+                # time that passes opens the next one. (Requests are answered one by one,
+                # so nothing of the next is in `f` here.)
+                while not select.select([conn], [], [], 0.002)[0]:
+                    resume(self._idle)()
                 op = f.read(1)
                 if not op:
                     break
@@ -506,7 +517,7 @@ async def compositions(dut):
     sock = d / "wpu.sock"
     env = {"PATH": os.environ["PATH"], "WPU_SOCKET": str(sock), "WPU_NO_SANDBOX": "1"}
     progs = {}
-    p3 = p3_cases.all_cases() | p3_compose.all_cases()
+    p3 = p3_cases.all_cases() | p3_compose.all_cases(slow=100)     # (the clients' clock is the host's)
     for name, (data, *want) in (cc.all_cases(range(-len(cc.EDGES), 6)) | p3).items():
         progs[name] = want
         (d / f"{name}.wpu").write_bytes(compose.file_bytes(data))

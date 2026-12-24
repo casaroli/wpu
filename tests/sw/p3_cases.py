@@ -4,6 +4,7 @@ logs what the built-ins give it and prints the log, or traps. Wasmtime is the ju
 
 from __future__ import annotations
 
+import contextlib
 import subprocess
 import tempfile
 from pathlib import Path
@@ -239,6 +240,32 @@ TRAPS_HERE = ("set-never",)
 RUNS_ON = ("task-early",)
 
 
+class Clock:
+    """For `wasi3.time`: it stands still while programs run and jumps when they sleep, so
+    which timer comes first does not depend on how fast the machine, or a simulation, is."""
+
+    def __init__(self):
+        self.ns = 10 ** 9
+
+    def monotonic_ns(self) -> int:
+        return self.ns
+
+    def sleep(self, s: float) -> None:
+        self.ns += round(s * 1e9)
+
+
+@contextlib.contextmanager
+def own_clock():
+    """The Python managers' WASI on a `Clock`."""
+    from wpu import wasi2, wasi3
+    was = wasi2.time, wasi3.time
+    try:
+        wasi2.time = wasi3.time = Clock()
+        yield
+    finally:
+        wasi2.time, wasi3.time = was
+
+
 def all_cases(names=None, make=None, tag: str = "p3") -> dict[str, tuple[bytes, int | str, bytes, int]]:
     """Every case as compose_cases.all_cases gives them: TAG-NAME: the component, how it
     ends on the model (a status or a trap's name), what it prints, 0."""
@@ -249,7 +276,8 @@ def all_cases(names=None, make=None, tag: str = "p3") -> dict[str, tuple[bytes, 
     for name in names or NAMES:
         data, said = (make or build)(name), []
         try:
-            end = compose.model(data, Wasi2(stdout=said.append)).run()
+            with own_clock():
+                end = compose.model(data, Wasi2(stdout=said.append)).run()
         except TrapError as e:
             end = e.code.name
         except AbiTrap:

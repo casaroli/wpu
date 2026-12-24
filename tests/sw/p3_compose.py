@@ -396,7 +396,10 @@ HEAP = """(global $heap (mut i32) (i32.const 8192))
 NAMES = [*CASES, *DEEP]
 
 
-def build(name: str) -> bytes:
+def build(name: str, slow: int = 1) -> bytes:
+    """slow: how much longer the naps are, for a real clock and a simulated core."""
+    def wat(s: str) -> str:
+        return s.replace("(i64.const 1000000)", f"(i64.const {1000000 * slow})")
     deep = name in DEEP
     prog = p3_cases.HEAD % (DEEP_IMPORTS if deep else IMPORTS) + p3_cases.SYNC % (DEEP if deep else CASES)[name]
     none = '(func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32) unreachable)'
@@ -405,10 +408,10 @@ def build(name: str) -> bytes:
     prog = prog.replace(none, HEAP.replace(
         "SET", "(if (call $mine) (then unreachable)) (call $keep_mine (i32.const 9))" if deep else ""))
     with tempfile.TemporaryDirectory() as x:
-        return _compose(Path(x), DEEP_WITS if deep else WITS, {"low": LOW, "mid": MID, "prog": prog} if deep
-                        else {"lib": LIB, "prog": prog})
+        return _compose(Path(x), DEEP_WITS if deep else WITS, {"low": wat(LOW), "mid": wat(MID), "prog": prog}
+                        if deep else {"lib": wat(LIB), "prog": wat(prog)})
 
 
-def all_cases() -> dict[str, tuple[bytes, int | str, bytes, int]]:
+def all_cases(slow: int = 1) -> dict[str, tuple[bytes, int | str, bytes, int]]:
     """As p3_cases.all_cases: p3c-NAME."""
-    return p3_cases.all_cases(NAMES, build, "p3c")
+    return p3_cases.all_cases(NAMES, lambda name: build(name, slow), "p3c")
