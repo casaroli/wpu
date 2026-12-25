@@ -319,6 +319,21 @@ Cycles per step of the loops above, on the simulated core:
 ceil, floor, trunc and nearest take 3 cycles more than before, conversions 1 or 2.
 Divide and square root now stop at the bits their format needs.
 
+**The whole design** for the Ultra96 at 100 MHz, 8 contexts, placed and routed:
+
+| | VERSION 13 (`08707096`) | VERSION 14 (`44b29bb`) |
+|---|---|---|
+| LUTs | 38,038 (54%) | 34,481 (49%) |
+| Logic blocks (CLB) | 84% | 80% |
+| Registers, block RAM, DSPs | 18,324, 115.5, 19 | about 17,800, 115.5, 19 |
+| Slack | +0.011 ns | +0.308 ns |
+
+The first build with the new unit alone (`e66d800`: 33,882 LUTs, 72% of the logic blocks)
+missed by 0.296 ns. The path was not in the unit: stack, address, the instruction's bounds
+check, the fence's bounds check, whether the data cache holds the core, every write
+enable. Whether the cache is busy does not depend on the fence, so `44b29bb` takes the
+fence out of that decision (not out of the access). No cycle changes.
+
 ## R1: the native manager on the board (2026-12-13, BUILD 0eb06366)
 
 `make board-mgr`: `wpu-mgr bench` (same programs as `hostcall_cost.py`):
