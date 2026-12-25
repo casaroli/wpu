@@ -338,7 +338,7 @@ fence out of that decision (not out of the access). No cycle changes.
 
 Cycles of one `memory.copy` or `memory.fill`, with the data already in the cache, before
 (VERSION 14, a loop that the converter writes) and with the instructions of D-106
-(VERSION 15). Not measured on the board yet.
+(VERSION 15). The board gives the same factors (next section).
 
 | Operation | VERSION 14 | VERSION 15 | Faster |
 |---|---|---|---|
@@ -358,6 +358,48 @@ the copies, the fills and the lists lent between programs (D-110):
 | Logic blocks (CLB) | 7,022 (80%) | 7,235 (82%) |
 | Block RAM, DSP | 115.5, 19 | 115.5, 19 |
 | Slack | +0.308 ns | +0.062 ns |
+
+## Calls and copies on the board (2026-12-25, VERSION 14 against 15)
+
+The same programs on both builds on the same day, best of 6, `wpu-mgrd --isolate off` (with
+the slots a new program waits up to 100 ms for its first one, which hides these times).
+Start-up and the loop are subtracted. `make board-daemon` passes on VERSION 15: 1,246 runs.
+
+One `memory.copy` or `memory.fill`:
+
+| | VERSION 14 | VERSION 15 | Faster |
+|---|---|---|---|
+| copy 8 bytes | 0.94 µs | 0.16 µs | 6x |
+| copy 64 bytes | 3.3 µs | 0.46 µs | 7x |
+| copy 4 KiB | 170 µs | 26 µs | 6.6x |
+| copy 64 KiB (larger than the cache) | 2.7 ms | 0.41 ms | 6.6x |
+| fill 64 bytes | 2.4 µs | 0.29 µs | 8x |
+| fill 4 KiB | 119 µs | 15 µs | 8x |
+| fill 64 KiB | 1.9 ms | 0.24 ms | 8x |
+
+One call between two programs of a composition (`tools/bench/compose_calls.py`). "By the
+daemon" is what remains when the core cannot make the call (`WPU_GATES=0`):
+
+| | VERSION 14 | VERSION 15, by the core | VERSION 15, by the daemon |
+|---|---|---|---|
+| a number in, a number out | 0.24 µs (by the core) | 0.24 µs | 19 µs |
+| a list of 16 bytes in | 41 µs | 0.7 µs | 39 µs |
+| 256 bytes in | 53 µs | 2 µs | 42 µs |
+| 4 KiB in | 54 µs | 25 µs | 96 µs |
+| 16 KiB in | 81 µs | 100 µs | 280 µs |
+| 64 KiB in | 0.23 ms | 0.40 ms | 1.0 ms |
+| 16 bytes in and out | 61 µs | as VERSION 14: the client | 60 µs |
+| 64 KiB in and out | 0.45 ms | as VERSION 14: the client | 0.46 ms |
+
+- **A call with numbers is about 80 times faster** than through the daemon, and one with a
+  short string about 60 times.
+- **From somewhere below 16 KiB a list was faster on VERSION 14.** There the A53 copied it through its cache; now
+  the core does, a line at a time, waiting for each line from the DDR and each write to it.
+  In return the A53 has nothing to do.
+- **The daemon's own copy of a lent list is slow:** it goes through the uncached mapping. It is
+  needed only when one of the two programs stops in the middle of a call.
+
+Plain programs are as fast as before: `isum` 583 ms, `fsum` 27 ms on both.
 
 ## R1: the native manager on the board (2026-12-13, BUILD 0eb06366)
 
