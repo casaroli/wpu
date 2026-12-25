@@ -283,6 +283,42 @@ host for each operation would take about 1,300.
 Code size: 10 to 17 KB more for the C and Rust test programs that use floats (their
 `printf` alone needs most routines), nothing for the others.
 
+## A smaller float unit (2026-12-25)
+
+**What the first one cost** (`tools/bench/cores_fit.py`, one core, synthesis): 5,908 LUTs
+in the board's core (35,451 with it, 29,543 without) and 5,575 in a core with 2 contexts
+(27,230 and 21,655). Nearly every operation had its own 64-bit shifter, leading-zero count
+and comparator.
+
+**The new one** shares one of each between all operations ([core.md](core.md) §1.2). Each
+unit alone, placed and routed for 100 MHz:
+
+| | First unit | New unit |
+|---|---|---|
+| LUTs | 5,459 | 1,690 |
+| Registers | 1,219 | 710 |
+| DSPs | 9 | 9 |
+| Longest path | 6.8 ns | 5.7 ns |
+
+Cycles per step of the loops above, on the simulated core:
+
+| | First unit | New unit | Software |
+|---|---|---|---|
+| f64 add | 46 | 46 | 327 |
+| f64 multiply | 48 | 48 | 372 |
+| f64 divide | 109 | 100 | 537 |
+| f64 square root | 108 | 98 | 653 |
+| f64 compare | 39 | 38 | 105 |
+| i32 to f64 | 32 | 34 | 77 |
+| f64 to i32 | 58 | 58 | 177 |
+| f32 add | 33 | 33 | 306 |
+| f32 multiply | 35 | 35 | 266 |
+| f32 divide | 96 | 58 | 338 |
+| f64 to f32 | 32 | 33 | 197 |
+
+ceil, floor, trunc and nearest take 3 cycles more than before, conversions 1 or 2.
+Divide and square root now stop at the bits their format needs.
+
 ## R1: the native manager on the board (2026-12-13, BUILD 0eb06366)
 
 `make board-mgr`: `wpu-mgr bench` (same programs as `hostcall_cost.py`):

@@ -3,7 +3,10 @@ and the manager use: every operation on special values (zeros, infinities, NaNs,
 subnormals, limits, ties, integer edges) and on random bit patterns. Results must
 match bit for bit, traps included.
 
-    .venv/bin/pytest -q tests/rtl/test_fpu.py        (FPU_N=<random vectors per op>)
+`test_fpu_native` compares it with this machine's floats, millions of cases a minute.
+
+    .venv/bin/pytest -q tests/rtl/test_fpu.py        (FPU_N=<random vectors per op>,
+                                                      FPU_M=<million rounds of all ops>)
 """
 
 from __future__ import annotations
@@ -11,6 +14,7 @@ from __future__ import annotations
 import os
 import random
 import struct
+import subprocess
 import sys
 from pathlib import Path
 
@@ -150,3 +154,19 @@ def test_fpu_verilator():
                  build_dir=BUILD, always=True)
     runner.test(hdl_toplevel="wpu_fpu", test_module="test_fpu", test_dir=Path(__file__).parent,
                 build_dir=BUILD)
+
+
+def test_fpu_native():
+    """Every operation but abs, neg and copysign against the host's floats, on the edge
+    cases of sw/softfloat/check.c (one round: about 50 operations)."""
+    d = ROOT / "build" / "sim" / "fpu-native"
+    d.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["cc", "-O2", "-msse4.1", "-ffp-contract=off", "-w", "-DRTL", "-c", "-o", d / "check.o",
+                    ROOT / "sw/softfloat/check.c"], check=True)
+    subprocess.run(["verilator", "--cc", "--exe", "--build", "-O3", "-Wno-fatal", "--top-module", "wpu_fpu",
+                    "-CFLAGS", "-O2", "--Mdir", d / "obj", ROOT / "rtl/core/wpu_fpu.sv",
+                    ROOT / "tests/rtl/fpu_native.cpp", d / "check.o"], check=True, capture_output=True)
+    r = subprocess.run([d / "obj" / "Vwpu_fpu", os.environ.get("FPU_M", "0.1"), os.environ.get("FPU_SEED", "1")],
+                       capture_output=True, text=True)
+    print(r.stdout)
+    assert r.returncode == 0 and " 0 wrong" in r.stdout, r.stdout

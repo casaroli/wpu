@@ -154,21 +154,29 @@ makes one with software floats instead (D-108, `converter.md` §3).
 - **NaNs:** every arithmetic result that is a NaN is the canonical NaN; abs, neg
   and copysign keep the bits. This is the same rule as `sw/wpu/flt.py`, the model's
   reference.
+- **One of each:** all operations share one 64-bit shifter, one leading-zero count, one
+  adder and one comparator. Only one operation runs at a time, so they never compete
+  for them, and the unit is a third of the size of the first one, which had these per
+  operation ([benchmarks.md](benchmarks.md), "a smaller float unit").
 - **Steps**, each one registered:
-  1. unpack (normalises subnormals);
-  2. the operation:
-     - add: align, add, normalise;
+  1. compare the magnitudes, then unpack;
+  2. dispatch: special values, comparisons, min/max and abs/neg/copysign finish here;
+  3. the operation:
+     - add: align the smaller operand, add;
      - multiply: 53×53 on DSPs, a 4-cycle pipeline like the integer multiplier;
-     - divide and square root: one bit per cycle, 64 cycles;
-  3. round, in two states.
-  Comparisons, min/max, abs/neg/copysign, ceil/floor/trunc/nearest and
-  float-to-integer finish in the operation step.
-- **Latency:** about 8–10 cycles for add, about 10 for multiply, about 70 for
-  divide and square root, about 5 for the rest. A float operation through the
-  manager costs about 15,000 cycles.
+     - divide and square root: subtract, one bit per cycle, 54 bits for f64 and 25 for f32;
+     - to an integer, ceil/floor/trunc/nearest: shift the fraction out, negate or round;
+  4. count the leading zeros, shift, round and pack. Subnormal results are shifted less
+     far; subnormal operands of a multiply, divide or square root are normalised by the
+     same shifter first.
+- **Latency:** 8–10 cycles for add and multiply, about 62 for an f64 divide or square
+  root and 33 for f32, 4 for what finishes at dispatch, 7–8 for conversions and rounding
+  to an integral value. A float operation through the manager costs about 15,000 cycles.
 - **Tests:** `tests/rtl/test_fpu.py` compares the unit with `flt.py`, bit for bit
-  and traps included: 1.13 M vectors (special values, random bit patterns, close
-  operands). The formal proof uses a stub with free outputs (`formal/wpu_fpu_stub.sv`):
+  and traps included (special values, random bit patterns, close operands), and with
+  the floats of the machine it runs on, at millions of cases a minute
+  (`tests/rtl/fpu_native.cpp`, `FPU_M`; 270 M cases on 25 Dec 2026, none wrong; 21
+  deliberate faults in the unit all caught). The formal proof uses a stub with free outputs (`formal/wpu_fpu_stub.sv`):
   isolation must hold whatever the unit answers.
 
 ## 2. Execution (M5 fast path and pipeline)

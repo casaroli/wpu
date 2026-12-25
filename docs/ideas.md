@@ -185,7 +185,7 @@ removes most of the supervisor gap; under Linux, wpu-mgrd would shrink to policy
   (D-063, about 15,000 cycles each). Programs without floats lose nothing. A device
   with no host would need software floats compiled into the module.
 - Since VERSION 14 the unit is a build option (D-107) and the converter has software
-  floats (D-108).
+  floats (D-108). Measured then: 29,543 LUTs for the board's core without the unit.
 
 ## A hybrid float unit: some hardware, tables, some software (24 Dec 2026)
 
@@ -207,9 +207,16 @@ removes most of the supervisor gap; under Linux, wpu-mgrd would shrink to policy
   on the core's own shifter, multiplier and divider, no instruction fetch. Faster than
   the instructions above, but it adds inputs to the paths that limit the clock (slack
   +0.011 ns in VERSION 13).
-- **To decide on:** the LUTs of the float unit today, measured without it; then a
-  prototype of the instructions. Worth it if they cost much less than the unit and make
-  floats several times faster than software.
+- **What the instructions would give** (25 Dec, prototyped in the model as imported
+  functions, results all exact): an f64 add in 53 instructions instead of 169, multiply 68
+  (19 with a high-half multiply), divide 115; f32 add 53, multiply 25, divide 33. So
+  about three times faster than software, and by estimate still several times slower than
+  the unit.
+- **Outcome:** neither. The unit cost 5,900 LUTs because nearly every operation had its
+  own shifter, zero count and comparator. With one of each, the whole unit takes 1,690
+  LUTs alone and is as fast as before ([benchmarks.md](benchmarks.md), "a smaller float
+  unit"). The instructions would need the same shifter, zero count and rounding, so they
+  could save only a part of that.
 
 ## The WPU as the main CPU of a microcontroller (15 Dec 2026)
 

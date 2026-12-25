@@ -5,11 +5,17 @@
 //
 // One operation at a time: `start` with the operation, then `done` for one cycle
 // with `y` (f32 and i32 results zero-extended) and `trap` (1: NaN to integer,
-// 2: integer overflow). Each step is one state and registered, for timing at 100 MHz:
-//   unpack -> operation -> [add: align, add, normalise | mul: 4-cycle DSP pipeline |
-//   div, sqrt: one bit per cycle] -> round (2 states) -> done
-// Comparisons, min/max, abs/neg/copysign, ceil/floor/trunc/nearest and float to
-// integer finish in the operation state.
+// 2: integer overflow). All operations share one shifter, one leading-zero count, one
+// adder and one comparator, a step a cycle:
+//   compare magnitudes -> unpack -> dispatch ->
+//     add:       align the smaller, add
+//     mul:       4 cycles of DSPs (a subnormal operand is normalised first)
+//     div, sqrt: one bit a cycle, by subtraction
+//     to an integral float or an integer: shift the fraction out, round or negate
+//     from an integer: take the magnitude
+//   -> count zeros -> shift (normalise, or denormalise) -> round and pack
+//
+// The working value is m * 2^(e - 62), with `st` for non-zero bits lost below m.
 //
 // Operations: cv = 0 (class FLT): op = {f64, index}, index 0 abs 1 neg 2 ceil 3 floor
 // 4 trunc 5 nearest 6 sqrt 7 add 8 sub 9 mul 10 div 11 min 12 max 13 copysign 14 eq
@@ -29,495 +35,377 @@ module wpu_fpu (
     output logic [63:0] y,
     output logic [1:0]  trap
 );
-    // ---------------------------------------------------------------- formats
-    // (helpers take whole words and use the bits of their format)
-    /* verilator lint_off UNUSEDSIGNAL */
-    localparam logic [1:0] C_ZERO = 2'd0, C_FIN = 2'd1, C_INF = 2'd2, C_NAN = 2'd3;
-    localparam logic [63:0] NAN64 = 64'h7FF8_0000_0000_0000, NAN32 = 64'h7FC0_0000;
-
-    typedef struct packed {
-        logic               s;
-        logic [1:0]         c;
-        logic signed [13:0] e;      // exponent of the leading 1
-        logic [52:0]        m;      // significand, leading 1 at bit 52 (finite)
-    } unp_t;
-
-    function automatic logic [6:0] lzc64(input logic [63:0] x);
-        logic [6:0] n;
-        logic       seen;
-        n = 7'd64; seen = 0;
-        for (int i = 63; i >= 0; i--)
-            if (!seen && x[i]) begin n = 7'(63 - i); seen = 1; end
-        return n;
-    endfunction
-
-    function automatic unp_t unpack(input logic [63:0] x, input logic w);
-        unp_t        u;
-        logic [10:0] ex;
-        logic [51:0] f;
-        logic        all1, zero;
-        logic [6:0]  lz;
-        logic [52:0] t;
-        logic signed [13:0] bias, emin;
-        if (w) begin
-            u.s = x[63]; ex = x[62:52]; f = x[51:0];
-            all1 = &x[62:52]; zero = x[62:52] == 0; bias = 14'sd1023; emin = -14'sd1022;
-        end else begin
-            u.s = x[31]; ex = {3'd0, x[30:23]}; f = {x[22:0], 29'd0};
-            all1 = &x[30:23]; zero = x[30:23] == 0; bias = 14'sd127; emin = -14'sd126;
-        end
-        u.e = '0; u.m = '0;
-        if (all1) u.c = (f != 0) ? C_NAN : C_INF;
-        else if (zero && f == 0) u.c = C_ZERO;
-        else if (zero) begin                      // subnormal: normalise
-            u.c = C_FIN;
-            t = {1'b0, f};
-            lz = lzc64({t, 11'd0});
-            u.m = t << lz;
-            u.e = emin - 14'(lz);
-        end else begin
-            u.c = C_FIN;
-            u.m = {1'b1, f};
-            u.e = $signed({3'd0, ex}) - bias;
-        end
-        return u;
-    endfunction
-
-    function automatic logic [63:0] nan_of(input logic w);
-        return w ? NAN64 : NAN32;
-    endfunction
-    function automatic logic [63:0] inf_of(input logic w, input logic s);
-        return w ? {s, 11'h7FF, 52'd0} : {32'd0, s, 8'hFF, 23'd0};
-    endfunction
-    function automatic logic [63:0] zero_of(input logic w, input logic s);
-        return w ? {s, 63'd0} : {32'd0, s, 31'd0};
-    endfunction
-    function automatic logic [63:0] one_of(input logic w, input logic s);
-        return w ? {s, 11'h3FF, 52'd0} : {32'd0, s, 8'h7F, 23'd0};
-    endfunction
-    function automatic logic sign_of(input logic [63:0] x, input logic w);
-        return w ? x[63] : x[31];
-    endfunction
-    function automatic logic [63:0] mag_of(input logic [63:0] x, input logic w);
-        return w ? {1'b0, x[62:0]} : {33'd0, x[30:0]};
-    endfunction
-
-    // ---------------------------------------------------------------- state
     typedef enum logic [3:0] {
-        S_IDLE, S_UNPK, S_EXEC, S_ADD2, S_ADD3, S_MUL, S_DIV, S_SQRT, S_RND1, S_RND2, S_DONE
+        S_IDLE, S_UNPK, S_EXEC, S_ALIGN, S_ADD, S_MUL, S_ITER, S_QEND, S_LZ, S_SHIFT, S_RND, S_INT
     } st_t;
-    st_t st;
+    st_t state;
 
-    logic        r_cv, r_w;
-    logic [4:0]  r_ix;
-    logic [63:0] r_a, r_b;
-    unp_t        ua, ub;
+    // ---------------------------------------------------------------- the operation
+    logic       r_cv, r_w;          // r_w: the operands are 64 bits wide
+    logic [4:0] ix;
+    logic       src_w;              // of the operation at the inputs
+    always_comb
+        if (!cv) src_w = op[5];
+        else case (op[4:0])
+            5'd2, 5'd3, 5'd6, 5'd7, 5'd10, 5'd11, 5'd12, 5'd15, 5'd16, 5'd20, 5'd21, 5'd24, 5'd25: src_w = 1;
+            default: src_w = 0;
+        endcase
 
-    // working value for rounding: (-1)^rs * 0.rm * 2^(re + 1) with rm's leading 1 at 63
-    logic               rs, rw, rst;
-    logic signed [13:0] re;
-    logic [63:0]        rm;
+    logic is_add, is_mul, is_div, is_sqrt, is_rnd, is_toint, is_fromint, is_resize, unary, wd;
+    assign is_add     = !r_cv && (ix == 5'd7 || ix == 5'd8);
+    assign is_mul     = !r_cv && ix == 5'd9;
+    assign is_div     = !r_cv && ix == 5'd10;
+    assign is_sqrt    = !r_cv && ix == 5'd6;
+    assign is_rnd     = !r_cv && ix[4:2] <= 3'd1 && ix[2:0] >= 3'd2 && ix[2:0] <= 3'd5;
+    assign is_toint   = r_cv && (ix <= 5'd7 || ix >= 5'd18);
+    assign is_resize  = r_cv && (ix == 5'd12 || ix == 5'd17);
+    assign is_fromint = r_cv && !is_toint && !is_resize;
+    assign unary      = r_cv || is_sqrt || is_rnd;
+    assign wd         = r_cv ? ix >= 5'd13 : r_w;             // the result's format, if a float
+    // to an integer: its width, signedness, saturation
+    logic [2:0] ti;
+    logic       ti_sat, ti_64, ti_sg, fi_sg;
+    assign ti_sat = ix >= 5'd18;
+    assign ti     = ti_sat ? 3'(ix - 5'd18) : ix[2:0];
+    assign ti_64  = ti[2];
+    assign ti_sg  = !ti[0];
+    assign fi_sg  = ix == 5'd8 || ix == 5'd10 || ix == 5'd13 || ix == 5'd15;
 
-    // add
-    logic               ad_sub;
-    logic [65:0]        ad_x, ad_s;
-    logic [52:0]        ad_ym;
-    logic [13:0]        ad_d;
-    // mul: 53 x 53 on DSPs, registered in and out (as the integer multiplier)
-    logic [52:0]        fm_a, fm_b;
-    logic [105:0]       fm_p0, fm_p1, fm_p2;
-    logic [2:0]         cnt;
-    // div / sqrt
-    logic [6:0]         it;
-    logic [54:0]        dv_r;
-    logic [52:0]        dv_y;
-    logic [63:0]        qt;
-    logic [127:0]       sq_d;
-    logic [65:0]        sq_r;
-    // round, stage 1 -> 2
-    logic [52:0]        k_kept;
-    logic               k_g, k_st, k_s, k_w;
-    logic signed [13:0] k_e;
+    // ---------------------------------------------------------------- operands
+    logic [63:0] ra, rb;            // zero-extended
+    logic        lt_mag, eq_mag;    // |a| < |b|, |a| == |b|, as integers
+    logic        sa, sb;
+    assign sa = r_w ? ra[63] : ra[31];
+    assign sb = r_w ? rb[63] : rb[31];
 
+    logic [10:0] xa, xb;            // exponent fields
+    logic        fza, fzb;          // fraction is zero
+    assign xa  = r_w ? ra[62:52] : {3'd0, ra[30:23]};
+    assign xb  = r_w ? rb[62:52] : {3'd0, rb[30:23]};
+    assign fza = ra[22:0] == 0 && (!r_w || ra[51:23] == 0);
+    assign fzb = rb[22:0] == 0 && (!r_w || rb[51:23] == 0);
+    logic ona, onb;                 // exponent field all ones
+    assign ona = &xa[7:0] && (!r_w || &xa[10:8]);
+    assign onb = &xb[7:0] && (!r_w || &xb[10:8]);
+
+    logic a_nan, a_inf, a_zero, b_nan, b_inf, b_zero;
+
+    // m takes the smaller operand of an addition, the divisor, the subnormal factor
+    logic        pick_a;            // m <- a, n <- b (else the other way round)
+    logic [63:0] pm, pn;
+    logic [10:0] xm, xn;
+    assign pick_a = unary || (is_add && lt_mag) || (is_mul && xa == 0);
+    assign pm = pick_a ? ra : rb;
+    assign pn = pick_a ? rb : ra;
+    assign xm = pick_a ? xa : xb;
+    assign xn = pick_a ? xb : xa;
+
+    function automatic logic signed [13:0] unbias(input logic [10:0] x, input logic w);
+        return $signed({3'd0, x[10:1], x[0] | (x == 0)}) - (w ? 14'sd1023 : 14'sd127);
+    endfunction
+
+    // ---------------------------------------------------------------- working registers
+    logic [63:0]        m, n;
+    logic signed [13:0] em, en, e;
+    logic               st, s, msub;
+    logic [53:0]        q;
+    logic               led;        // q has its leading 1
+    logic [5:0]         cnt;
+
+    // the shifter: {m, 64 zeros} >> sh, sh = 0..128: left by 64 - sh or right by sh - 64
+    logic [7:0]   sh;
+    logic [63:0]  sh_y;
+    logic         sh_st;
+    always_comb begin
+        logic [126:0] z6;
+        logic [94:0]  z5;
+        logic [78:0]  z4;
+        logic [70:0]  z3;
+        logic [66:0]  z2;
+        logic [64:0]  z1;
+        z6 = sh[6] ? {63'd0, m} : {m[62:0], 64'd0};
+        z5 = sh[5] ? z6[126:32] : z6[94:0];
+        z4 = sh[4] ? z5[94:16] : z5[78:0];
+        z3 = sh[3] ? z4[78:8] : z4[70:0];
+        z2 = sh[2] ? z3[70:4] : z3[66:0];
+        z1 = sh[1] ? z2[66:2] : z2[64:0];
+        sh_y  = sh[7] ? 64'd0 : sh[0] ? z1[64:1] : z1[63:0];
+        sh_st = sh[7] ? m != 0 : (sh[5] && z6[31:0] != 0) || (sh[4] && z5[15:0] != 0) ||
+                (sh[3] && z4[7:0] != 0) || (sh[2] && z3[3:0] != 0) || (sh[1] && z2[1:0] != 0) ||
+                (sh[0] && z1[0]);
+    end
+
+    // leading zeros of m (64: none set)
+    logic [5:0] lz;
+    logic       mz;
+    always_comb begin
+        logic [63:0] t;
+        t = m;
+        lz[5] = t[63:32] == 0; if (lz[5]) t = t << 32;
+        lz[4] = t[63:48] == 0; if (lz[4]) t = t << 16;
+        lz[3] = t[63:56] == 0; if (lz[3]) t = t << 8;
+        lz[2] = t[63:60] == 0; if (lz[2]) t = t << 4;
+        lz[1] = t[63:62] == 0; if (lz[1]) t = t << 2;
+        lz[0] = !t[63];
+        mz = !t[63] && !t[62];
+    end
+
+    // the adder: n + m, n - m (less the lost bits), n - {q, 01} for a square root
+    logic        ad_sub, ad_cin, ad_inc;
+    logic [63:0] ad_b;
+    logic [64:0] ad_y;
+    always_comb begin
+        case (ix[1:0])                                        // to an integral value
+            2'd2:    ad_inc = !s && (m[0] || st);             // ceil
+            2'd3:    ad_inc = s && (m[0] || st);              // floor
+            2'd0:    ad_inc = 0;                              // trunc
+            default: ad_inc = m[0] && (st || m[1]);           // nearest
+        endcase
+        ad_inc = ad_inc && is_rnd;
+        ad_b   = is_sqrt ? {8'd0, q, 2'b01} : {m[63:1], is_rnd ? ad_inc : m[0]};
+        ad_sub = is_div || is_sqrt || (is_add ? sa ^ sb ^ (ix == 5'd8) : (is_toint || is_fromint) && s);
+        ad_cin = ad_sub ? !(is_add && st) : ad_inc;
+        ad_y   = {1'b0, n} + {1'b0, ad_sub ? ~ad_b : ad_b} + 65'(ad_cin);
+    end
+    logic [63:0] rem;               // div, sqrt: what is left
+    assign rem = ad_y[64] ? ad_y[63:0] : n;
+
+    // mul: 53 x 53 on DSPs, registered in and out
+    logic [52:0]  fm_a, fm_b;
+    logic [105:0] fm_p0, fm_p1, fm_p2;
     always_ff @(posedge clk) begin
+        fm_a  <= m[62:10];
+        fm_b  <= n[62:10];
         fm_p0 <= fm_a * fm_b;
         fm_p1 <= fm_p0;
         fm_p2 <= fm_p1;
     end
 
-    // ---------------------------------------------------------------- FLT/FCV helpers
-    // a < b and a == b for non-NaN operands (-0 == +0)
-    function automatic logic f_lt(input logic [63:0] x, input logic [63:0] z, input logic w);
-        logic sx, sz;
-        logic [63:0] mx, mz;
-        sx = sign_of(x, w); sz = sign_of(z, w); mx = mag_of(x, w); mz = mag_of(z, w);
-        if (mx == 0 && mz == 0) return 0;
-        if (sx != sz) return sx;
-        return sx ? (mx > mz) : (mx < mz);
-    endfunction
-    function automatic logic f_eq(input logic [63:0] x, input logic [63:0] z, input logic w);
-        logic [63:0] mx, mz;
-        mx = mag_of(x, w); mz = mag_of(z, w);
-        return (mx == 0 && mz == 0) || (w ? x == z : x[31:0] == z[31:0]);
-    endfunction
-
-    // ceil (0) floor (1) trunc (2) nearest (3) of a finite non-zero value
-    function automatic logic [63:0] f_round(input logic [63:0] x, input unp_t u, input logic w,
-                                            input logic [1:0] mode);
-        logic [5:0]  fb;            // fraction bits below the binary point
-        logic [63:0] mask, frac, half, base, r;
-        logic        inc, s;
-        logic [5:0]  p1;
-        s = u.s;
-        p1 = w ? 6'd52 : 6'd23;
-        if (u.e >= $signed({8'd0, p1})) return w ? x : {32'd0, x[31:0]};       // already integral
-        if (u.e < 0) begin                                          // |x| < 1
-            case (mode)
-                2'd0: return s ? zero_of(w, 1) : one_of(w, 0);
-                2'd1: return s ? one_of(w, 1) : zero_of(w, 0);
-                2'd2: return zero_of(w, s);
-                default: return (u.e == -1 && u.m[51:0] != 0) ? one_of(w, s) : zero_of(w, s);
-            endcase
-        end
-        fb   = p1 - 6'(u.e);
-        mask = (64'd1 << fb) - 1;
-        frac = x & mask;
-        half = 64'd1 << (fb - 1);
-        base = (w ? x : {32'd0, x[31:0]}) & ~mask;
-        case (mode)
-            2'd0: inc = !s && frac != 0;
-            2'd1: inc = s && frac != 0;
-            2'd2: inc = 0;
-            default: inc = frac > half || (frac == half && base[fb]);
+    // ---------------------------------------------------------------- dispatch
+    typedef enum logic [2:0] { R_A, R_B, R_ZERO, R_INF, R_NAN, R_BOOL, R_RUN } res_t;
+    res_t        rk;
+    logic        rs;
+    logic        f_bool;
+    always_comb begin
+        logic sbx, bz, lt, eq, nan2;
+        sbx  = sb ^ (ix == 5'd8);                             // sub: b with its sign flipped
+        bz   = a_zero && b_zero;
+        nan2 = a_nan || b_nan;
+        eq   = bz || (eq_mag && sa == sb);
+        lt   = !bz && ((sa != sb) ? sa : sa ? !lt_mag && !eq_mag : lt_mag);
+        rk = R_RUN; rs = sa; f_bool = 0;
+        if (r_cv) begin
+            if (is_resize) begin
+                if (a_nan) rk = R_NAN;
+                else if (a_inf) rk = R_INF;
+                else if (a_zero) rk = R_ZERO;
+            end
+        end else case (ix)
+            5'd0: begin rk = R_A; rs = 0; end
+            5'd1: begin rk = R_A; rs = !sa; end
+            5'd13: begin rk = R_A; rs = sb; end
+            5'd2, 5'd3, 5'd4, 5'd5:
+                if (a_nan) rk = R_NAN;
+                else if (a_inf || a_zero || em > 14'sd61) rk = R_A;
+            5'd6:
+                if (a_nan || (sa && !a_zero)) rk = R_NAN;
+                else if (a_inf || a_zero) rk = R_A;
+            5'd7, 5'd8: begin
+                rs = sa;
+                if (nan2 || (a_inf && b_inf && sa != sbx)) rk = R_NAN;
+                else if (a_inf) rk = R_A;
+                else if (b_inf) begin rk = R_B; rs = sbx; end
+                else if (bz) begin rk = R_ZERO; rs = sa && sbx; end
+                else if (a_zero) begin rk = R_B; rs = sbx; end
+                else if (b_zero) rk = R_A;
+                else rs = lt_mag ? sbx : sa;
+            end
+            5'd9: begin
+                rs = sa ^ sb;
+                if (nan2 || (a_inf && b_zero) || (a_zero && b_inf)) rk = R_NAN;
+                else if (a_inf || b_inf) rk = R_INF;
+                else if (a_zero || b_zero) rk = R_ZERO;
+            end
+            5'd10: begin
+                rs = sa ^ sb;
+                if (nan2 || (a_inf && b_inf) || bz) rk = R_NAN;
+                else if (a_inf || b_zero) rk = R_INF;
+                else if (a_zero || b_inf) rk = R_ZERO;
+            end
+            5'd11, 5'd12:                                     // min, max
+                if (nan2) rk = R_NAN;
+                else if (bz) begin rk = R_ZERO; rs = ix[0] ? sa || sb : sa && sb; end
+                else if (ix[0] == lt) rk = R_A;
+                else begin rk = R_B; rs = sb; end
+            default: begin
+                rk = R_BOOL;
+                case (ix)
+                    5'd14:   f_bool = !nan2 && eq;
+                    5'd15:   f_bool = nan2 || !eq;
+                    5'd16:   f_bool = !nan2 && lt;
+                    5'd17:   f_bool = !nan2 && !lt && !eq;
+                    5'd18:   f_bool = !nan2 && (lt || eq);
+                    default: f_bool = !nan2 && !lt;
+                endcase
+            end
         endcase
-        r = base + (inc ? (64'd1 << fb) : 64'd0);
-        return r;
-    endfunction
+    end
 
-    // float to integer: index 0..7 (trapping) or 18..25 (saturating)
-    function automatic logic [65:0] f_toint(input unp_t u, input logic [4:0] ix);
-        // returns {trap[1:0], value[63:0]}
-        logic [2:0]  k;
-        logic        sat, w64, sgn;
-        logic [64:0] mag;
-        logic [64:0] lim;           // largest magnitude allowed for this sign
-        logic [63:0] v, mx, mn;
-        k = (ix >= 5'd18) ? 3'(ix - 5'd18) : ix[2:0];
-        sat = ix >= 5'd18;
-        w64 = k[2];
-        sgn = !k[0];
-        mx = w64 ? (sgn ? 64'h7FFF_FFFF_FFFF_FFFF : 64'hFFFF_FFFF_FFFF_FFFF)
-                 : (sgn ? 64'h7FFF_FFFF : 64'hFFFF_FFFF);
-        mn = sgn ? (w64 ? 64'h8000_0000_0000_0000 : 64'h8000_0000) : 64'd0;
-        if (u.c == C_NAN) return sat ? 66'd0 : {2'd1, 64'd0};
-        if (u.c == C_INF) return sat ? {2'd0, u.s ? mn : mx} : {2'd2, 64'd0};
-        if (u.c == C_ZERO || u.e < 0) return 66'd0;
-        if (u.e > 14'sd64) return sat ? {2'd0, u.s ? mn : mx} : {2'd2, 64'd0};
-        if (u.e <= 14'sd52) mag = 65'({12'd0, u.m} >> (6'd52 - 6'(u.e)));
-        else                mag = 65'({12'd0, u.m}) << (7'(u.e) - 7'd52);
-        if (!sgn) lim = u.s ? 65'd0 : {1'b0, mx};
-        else      lim = u.s ? {1'b0, mx} + 65'd1 : {1'b0, mx};
-        if (mag > lim) return sat ? {2'd0, u.s ? mn : mx} : {2'd2, 64'd0};
-        v = u.s ? 64'(~mag + 65'd1) : mag[63:0];
-        return {2'd0, w64 ? v : {32'd0, v[31:0]}};
-    endfunction
+    // exponents: n's with m's added (mul) or taken away
+    logic signed [13:0] ex;
+    assign ex = (is_mul || is_resize) ? en + em : en - em;
 
-    /* verilator lint_on UNUSEDSIGNAL */
+    // round and pack: the exponent field and the fraction, plus one in the last place;
+    // a carry out of the fraction is the next exponent, up to infinity
+    logic signed [13:0] room, left; // field - 1 if m is shifted to have bit 63 set; after counting
+    logic               r_mz, r_pre;
+    logic [5:0]         r_lz;
+    logic [10:0]        fld;
+    logic               ovf;
+    logic [62:0]        pk;
+    always_comb begin
+        logic [51:0] f;
+        logic        g, sk;
+        f  = wd ? m[62:11] : {29'd0, m[62:40]};
+        g  = wd ? m[10] : m[39];
+        sk = st || (wd ? m[9:0] != 0 : m[38:0] != 0);
+        if (ovf) f = '0;
+        pk = (wd ? {fld, f} : {32'd0, fld[7:0], f[22:0]}) + 63'(g && (sk || f[0]) && !ovf);
+    end
+
+    // integer result out of range
+    logic big, i_ovf;
+    always_comb begin
+        logic lo;
+        lo = ti_64 ? m[62:0] != 0 : m[30:0] != 0;
+        i_ovf = big || (!ti_64 && m[63:32] != 0) ||
+                (ti_sg ? (ti_64 ? m[63] : m[31]) && !(s && !lo) : s && (lo || (ti_64 ? m[63] : m[31])));
+    end
+
     // ---------------------------------------------------------------- the machine
     always_ff @(posedge clk) begin
         done <= 0;
-        if (!rst_n) begin
-            st <= S_IDLE;
-            trap <= '0;
-        end else case (st)
+        room <= e + (wd ? 14'sd1023 : 14'sd127) +
+                ((is_div || is_sqrt) ? (wd ? 14'sd9 : 14'sd38) + 14'(is_sqrt) : 14'sd0);
+        case (state)
             S_IDLE: if (start) begin
-                r_cv <= cv; r_ix <= op[4:0]; r_a <= a; r_b <= b; trap <= '0;
-                // the operands' format: FLT op bit 5; FCV by index
-                if (!cv) r_w <= op[5];
-                else case (op[4:0])
-                    5'd2, 5'd3, 5'd6, 5'd7, 5'd12, 5'd20, 5'd21, 5'd24, 5'd25: r_w <= 1;
-                    default: r_w <= 0;
-                endcase
-                st <= S_UNPK;
+                r_cv <= cv; ix <= op[4:0]; r_w <= src_w; trap <= '0;
+                ra <= {src_w ? a[63:32] : 32'd0, a[31:0]};
+                rb <= {src_w ? b[63:32] : 32'd0, b[31:0]};
+                lt_mag <= {src_w ? a[62:31] : 32'd0, a[30:0]} < {src_w ? b[62:31] : 32'd0, b[30:0]};
+                eq_mag <= {src_w ? a[62:31] : 32'd0, a[30:0]} == {src_w ? b[62:31] : 32'd0, b[30:0]};
+                state <= S_UNPK;
             end
             S_UNPK: begin
-                ua <= unpack(r_a, r_w);
-                ub <= unpack(r_b, r_w);
-                st <= S_EXEC;
+                a_nan <= ona && !fza; a_inf <= ona && fza; a_zero <= xa == 0 && fza;
+                b_nan <= onb && !fzb; b_inf <= onb && fzb; b_zero <= xb == 0 && fzb;
+                if (is_fromint) m <= {r_w ? ra[63:32] : {32{fi_sg && ra[31]}}, ra[31:0]};
+                else            m <= {1'b0, xm != 0, r_w ? pm[51:0] : {pm[22:0], 29'd0}, 10'd0};
+                n    <= unary ? 64'd0 : {1'b0, xn != 0, r_w ? pn[51:0] : {pn[22:0], 29'd0}, 10'd0};
+                em   <= unbias(xm, r_w);
+                en   <= !unary ? unbias(xn, r_w) : is_rnd ? 14'sd61 : is_resize ? 14'sd0 : 14'sd62;
+                msub <= xm == 0;
+                st <= 0; q <= '0; led <= 0; r_pre <= 0;
+                state <= S_EXEC;
             end
             S_EXEC: begin
-                st <= S_DONE;
-                if (!r_cv) begin
-                    logic w, sb, sa_;
-                    w = r_w;
-                    sa_ = ua.s;
-                    sb = ub.s ^ (r_ix == 5'd8);       // sub: b with its sign flipped
-                    case (r_ix)
-                        5'd0: y <= w ? {1'b0, r_a[62:0]} : {33'd0, r_a[30:0]};
-                        5'd1: y <= w ? {~r_a[63], r_a[62:0]} : {32'd0, ~r_a[31], r_a[30:0]};
-                        5'd13: y <= w ? {r_b[63], r_a[62:0]} : {32'd0, r_b[31], r_a[30:0]};
-                        5'd2, 5'd3, 5'd4, 5'd5:
-                            if (ua.c == C_NAN) y <= nan_of(w);
-                            else if (ua.c != C_FIN) y <= w ? r_a : {32'd0, r_a[31:0]};
-                            else y <= f_round(r_a, ua, w, (r_ix == 5'd2) ? 2'd0 :
-                                              (r_ix == 5'd3) ? 2'd1 : (r_ix == 5'd4) ? 2'd2 : 2'd3);
-                        5'd11, 5'd12: begin           // min, max
-                            logic lt;
-                            lt = f_lt(r_a, r_b, w);
-                            if (ua.c == C_NAN || ub.c == C_NAN) y <= nan_of(w);
-                            else if (ua.c == C_ZERO && ub.c == C_ZERO)
-                                y <= zero_of(w, (r_ix == 5'd11) ? (ua.s | ub.s) : (ua.s & ub.s));
-                            else if ((r_ix == 5'd11) == lt) y <= w ? r_a : {32'd0, r_a[31:0]};
-                            else y <= w ? r_b : {32'd0, r_b[31:0]};
-                        end
-                        5'd14, 5'd15, 5'd16, 5'd17, 5'd18, 5'd19: begin
-                            logic n, eq, lt, gt, r;
-                            n  = ua.c == C_NAN || ub.c == C_NAN;
-                            eq = f_eq(r_a, r_b, w);
-                            lt = f_lt(r_a, r_b, w);
-                            gt = f_lt(r_b, r_a, w);
-                            case (r_ix)
-                                5'd14: r = !n && eq;
-                                5'd15: r = n || !eq;
-                                5'd16: r = !n && lt;
-                                5'd17: r = !n && gt;
-                                5'd18: r = !n && (lt || eq);
-                                default: r = !n && (gt || eq);
-                            endcase
-                            y <= {63'd0, r};
-                        end
-                        5'd7, 5'd8: begin             // add, sub
-                            if (ua.c == C_NAN || ub.c == C_NAN) y <= nan_of(w);
-                            else if (ua.c == C_INF && ub.c == C_INF)
-                                y <= (sa_ != sb) ? nan_of(w) : inf_of(w, sa_);
-                            else if (ua.c == C_INF) y <= inf_of(w, sa_);
-                            else if (ub.c == C_INF) y <= inf_of(w, sb);
-                            else if (ua.c == C_ZERO && ub.c == C_ZERO) y <= zero_of(w, sa_ & sb);
-                            else if (ua.c == C_ZERO)
-                                y <= w ? {sb, r_b[62:0]} : {32'd0, sb, r_b[30:0]};
-                            else if (ub.c == C_ZERO) y <= w ? r_a : {32'd0, r_a[31:0]};
-                            else begin
-                                logic big;
-                                big = (ua.e > ub.e) || (ua.e == ub.e && ua.m >= ub.m);
-                                rs     <= big ? sa_ : sb;
-                                re     <= big ? ua.e : ub.e;
-                                ad_x   <= {1'b0, big ? ua.m : ub.m, 12'd0};
-                                ad_ym  <= big ? ub.m : ua.m;
-                                ad_d   <= 14'(big ? ua.e - ub.e : ub.e - ua.e);
-                                ad_sub <= sa_ != sb;
-                                rw     <= w;
-                                st     <= S_ADD2;
-                            end
-                        end
-                        5'd9: begin                   // mul
-                            if (ua.c == C_NAN || ub.c == C_NAN) y <= nan_of(w);
-                            else if ((ua.c == C_INF && ub.c == C_ZERO) ||
-                                     (ua.c == C_ZERO && ub.c == C_INF)) y <= nan_of(w);
-                            else if (ua.c == C_INF || ub.c == C_INF) y <= inf_of(w, ua.s ^ ub.s);
-                            else if (ua.c == C_ZERO || ub.c == C_ZERO) y <= zero_of(w, ua.s ^ ub.s);
-                            else begin
-                                fm_a <= ua.m; fm_b <= ub.m;
-                                rs <= ua.s ^ ub.s; re <= ua.e + ub.e; rw <= w;
-                                cnt <= 3'd3;
-                                st <= S_MUL;
-                            end
-                        end
-                        5'd10: begin                  // div
-                            if (ua.c == C_NAN || ub.c == C_NAN) y <= nan_of(w);
-                            else if ((ua.c == C_INF && ub.c == C_INF) ||
-                                     (ua.c == C_ZERO && ub.c == C_ZERO)) y <= nan_of(w);
-                            else if (ua.c == C_INF || ub.c == C_ZERO) y <= inf_of(w, ua.s ^ ub.s);
-                            else if (ua.c == C_ZERO || ub.c == C_INF) y <= zero_of(w, ua.s ^ ub.s);
-                            else begin
-                                logic lo;
-                                lo = ua.m < ub.m;
-                                dv_r <= lo ? {1'b0, ua.m, 1'b0} : {2'b0, ua.m};
-                                dv_y <= ub.m;
-                                qt <= '0;
-                                rs <= ua.s ^ ub.s;
-                                re <= ua.e - ub.e - (lo ? 14'sd1 : 14'sd0);
-                                rw <= w;
-                                it <= 7'd64;
-                                st <= S_DIV;
-                            end
-                        end
-                        5'd6: begin                   // sqrt
-                            if (ua.c == C_NAN || (ua.s && ua.c != C_ZERO)) y <= nan_of(w);
-                            else if (ua.c != C_FIN) y <= w ? r_a : {32'd0, r_a[31:0]};
-                            else begin
-                                logic odd;
-                                odd = ua.e[0];
-                                // root = isqrt(m << 74): sqrt(m / 2^52) with 63 fraction bits
-                                sq_d <= odd ? {ua.m, 75'd0} : {1'b0, ua.m, 74'd0};
-                                sq_r <= '0;
-                                qt <= '0;
-                                rs <= 0;
-                                re <= (ua.e - (odd ? 14'sd1 : 14'sd0)) >>> 1;
-                                rw <= w;
-                                it <= 7'd64;
-                                st <= S_SQRT;
-                            end
-                        end
-                        default: y <= '0;
-                    endcase
-                end else begin
-                    // FCV
-                    if (r_ix <= 5'd7 || r_ix >= 5'd18) begin
-                        logic [65:0] t;
-                        t = f_toint(ua, r_ix);
-                        y <= t[63:0];
-                        trap <= t[65:64];
-                    end else if (r_ix == 5'd12 || r_ix == 5'd17) begin   // demote, promote
-                        logic w2;
-                        w2 = r_ix == 5'd17;
-                        if (ua.c == C_NAN) y <= nan_of(w2);
-                        else if (ua.c == C_INF) y <= inf_of(w2, ua.s);
-                        else if (ua.c == C_ZERO) y <= zero_of(w2, ua.s);
-                        else begin
-                            rs <= ua.s; re <= ua.e; rm <= {ua.m, 11'd0}; rst <= 0; rw <= w2;
-                            st <= S_RND1;
-                        end
-                    end else begin                    // integer to float
-                        logic        to64, i64, sgn, neg;
-                        logic [63:0] v, mg;
-                        logic [6:0]  lz;
-                        to64 = r_ix >= 5'd13;
-                        i64  = to64 ? (r_ix >= 5'd15) : (r_ix >= 5'd10);
-                        sgn  = to64 ? (r_ix == 5'd13 || r_ix == 5'd15) : (r_ix == 5'd8 || r_ix == 5'd10);
-                        v    = i64 ? r_a : {32'd0, r_a[31:0]};
-                        neg  = sgn && (i64 ? v[63] : v[31]);
-                        mg   = neg ? (i64 ? ~v + 1 : {32'd0, ~v[31:0] + 32'd1}) : v;
-                        if (mg == 0) y <= '0;
-                        else begin
-                            lz = lzc64(mg);
-                            rs <= neg; re <= 14'(7'd63 - lz); rm <= mg << lz; rst <= 0;
-                            rw <= to64;
-                            st <= S_RND1;
-                        end
+                s   <= is_fromint ? fi_sg && sa : rs;
+                big <= a_inf || em > 14'sd63;
+                e   <= is_sqrt ? em >>> 1 : (is_mul || is_div || is_resize) ? ex : en;
+                sh  <= ex >= 14'sd64 ? 8'd128 : ex[7:0] + 8'd64;
+                cnt <= is_mul ? 6'd3 : r_w ? 6'd53 : 6'd24;
+                case (rk)
+                    R_BOOL: y <= {63'd0, f_bool};
+                    default: begin
+                        logic [62:0] v;
+                        case (rk)
+                            R_A:     v = r_w ? ra[62:0] : {32'd0, ra[30:0]};
+                            R_B:     v = r_w ? rb[62:0] : {32'd0, rb[30:0]};
+                            R_INF:   v = wd ? {11'h7FF, 52'd0} : {32'd0, 8'hFF, 23'd0};
+                            R_NAN:   v = wd ? {12'hFFF, 51'd0} : {32'd0, 9'h1FF, 22'd0};
+                            default: v = '0;
+                        endcase
+                        y <= {wd && rs && rk != R_NAN, v[62:32], v[31] || (!wd && rs && rk != R_NAN), v[30:0]};
+                    end
+                endcase
+                if (rk != R_RUN) begin
+                    done <= 1; state <= S_IDLE;
+                end else if (is_toint && a_nan) begin
+                    y <= '0; trap <= {1'b0, !ti_sat}; done <= 1; state <= S_IDLE;
+                end else if (msub && (is_mul || is_div || is_sqrt)) begin
+                    r_pre <= 1; state <= S_LZ;                // normalise it first
+                end else if (is_mul) state <= S_MUL;
+                else if (is_div || is_sqrt) begin
+                    if (is_sqrt && em[0]) m <= m << 1;
+                    state <= S_ITER;
+                end else if (is_add || is_rnd || is_toint) state <= S_ALIGN;
+                else state <= S_ADD;
+            end
+            S_ALIGN: begin
+                m <= sh_y; st <= sh_st;
+                state <= S_ADD;
+            end
+            S_ADD: begin
+                m <= ad_y[63:0];
+                big <= i_ovf;
+                state <= is_toint ? S_INT : S_LZ;
+            end
+            S_INT: begin
+                if (!big) y <= {ti_64 ? m[63:32] : 32'd0, m[31:0]};
+                else if (!ti_sat) begin y <= '0; trap <= 2'd2; end
+                else begin                                    // largest, or smallest if negative
+                    y <= {{32{ti_64 && !s}}, {32{!s}}};
+                    if (ti_sg) begin
+                        if (ti_64) y[63] <= s; else y[31] <= s;
                     end
                 end
-            end
-            S_ADD2: begin
-                logic [65:0] yy, lost;
-                logic        jam;
-                yy = {1'b0, ad_ym, 12'd0};
-                if (ad_d >= 14'd66) begin
-                    lost = yy; yy = '0;
-                end else begin
-                    lost = yy & ((66'd1 << ad_d) - 66'd1);
-                    yy = yy >> ad_d;
-                end
-                jam = lost != 0;
-                ad_s <= ad_sub ? ad_x - (yy | 66'(jam)) : ad_x + (yy | 66'(jam));
-                st <= S_ADD3;
-            end
-            S_ADD3: begin
-                if (ad_s == 0) begin
-                    y <= zero_of(rw, 0);              // exact cancellation: +0
-                    st <= S_DONE;
-                end else begin
-                    logic [6:0]  lz;
-                    logic [65:0] n;
-                    lz = (ad_s[65:2] != 0) ? lzc64(ad_s[65:2]) : 7'd64 + lzc64({ad_s[1:0], 62'd0});
-                    n  = ad_s << lz;
-                    rm  <= n[65:2];
-                    rst <= n[1:0] != 0;
-                    re  <= re + 14'sd1 - 14'(lz);
-                    st  <= S_RND1;
-                end
+                done <= 1; state <= S_IDLE;
             end
             S_MUL: begin
-                if (cnt != 0) cnt <= cnt - 1'b1;
-                else begin
-                    if (fm_p2[105]) begin
-                        re <= re + 14'sd1; rm <= fm_p2[105:42]; rst <= fm_p2[41:0] != 0;
-                    end else begin
-                        rm <= fm_p2[104:41]; rst <= fm_p2[40:0] != 0;
-                    end
-                    st <= S_RND1;
+                cnt <= cnt - 1'b1;
+                if (cnt == 0) begin
+                    m <= fm_p2[105:42]; st <= fm_p2[41:0] != 0;
+                    state <= S_LZ;
                 end
             end
-            S_DIV: begin
-                if (it != 0) begin
-                    logic        bit_;
-                    logic [54:0] r2;
-                    bit_ = dv_r >= {2'b0, dv_y};
-                    r2 = bit_ ? dv_r - {2'b0, dv_y} : dv_r;
-                    dv_r <= r2 << 1;
-                    qt <= {qt[62:0], bit_};
-                    it <= it - 1'b1;
-                end else begin
-                    rm <= qt; rst <= dv_r != 0;
-                    st <= S_RND1;
-                end
+            S_ITER: begin                                     // counted from q's leading 1
+                q   <= {q[52:0], ad_y[64]};
+                led <= led || ad_y[64];
+                n   <= is_sqrt ? {rem[61:0], m[63:62]} : {rem[62:0], 1'b0};
+                if (is_sqrt) m <= m << 2;
+                if (led || ad_y[64]) begin
+                    cnt <= cnt - 1'b1;
+                    if (cnt == 0) state <= S_QEND;
+                end else e <= e - 14'sd1;
             end
-            S_SQRT: begin
-                if (it != 0) begin
-                    logic [65:0] r2, trial;
-                    r2 = {sq_r[63:0], sq_d[127:126]};
-                    trial = {qt, 2'b01};
-                    if (r2 >= trial) begin
-                        sq_r <= r2 - trial; qt <= {qt[62:0], 1'b1};
-                    end else begin
-                        sq_r <= r2; qt <= {qt[62:0], 1'b0};
-                    end
-                    sq_d <= sq_d << 2;
-                    it <= it - 1'b1;
-                end else begin
-                    rm <= qt; rst <= sq_r != 0;
-                    st <= S_RND1;
-                end
+            S_QEND: begin
+                m <= {10'd0, q}; st <= n != 0;
+                state <= S_LZ;
             end
-            S_RND1: begin                             // denormalise, split at the precision
-                logic signed [13:0] emin, ee;
-                logic [63:0]        m2;
-                logic               s2;
-                emin = rw ? -14'sd1022 : -14'sd126;
-                m2 = rm; s2 = rst; ee = re;
-                if (re < emin) begin
-                    logic [13:0]  sh;
-                    logic [127:0] z;
-                    sh = 14'(emin - re);
-                    ee = emin;
-                    if (sh >= 14'd66) begin
-                        s2 = rst || rm != 0; m2 = '0;
-                    end else begin
-                        z  = {rm, 64'd0} >> sh;
-                        m2 = z[127:64];
-                        s2 = rst || z[63:0] != 0;
-                    end
-                end
-                if (rw) begin
-                    k_kept <= m2[63:11]; k_g <= m2[10]; k_st <= s2 || m2[9:0] != 0;
-                end else begin
-                    k_kept <= {29'd0, m2[63:40]}; k_g <= m2[39]; k_st <= s2 || m2[38:0] != 0;
-                end
-                k_e <= ee; k_s <= rs; k_w <= rw;
-                st <= S_RND2;
+            S_LZ: begin
+                r_lz <= lz; r_mz <= mz;
+                left <= room - 14'(lz);
+                if (r_pre) sh <= 8'd65 - 8'(lz);
+                else if (room >= $signed(14'(lz))) sh <= 8'd64 - 8'(lz);
+                else sh <= room <= -14'sd64 ? 8'd128 : 8'd64 - room[7:0];
+                state <= S_SHIFT;
             end
-            S_RND2: begin                             // round to nearest even, pack
-                logic [53:0]        kk;
-                logic signed [13:0] ee;
-                logic               inc;
-                inc = k_g && (k_st || k_kept[0]);
-                kk = {1'b0, k_kept} + 54'(inc);
-                ee = k_e;
-                if (k_w) begin
-                    if (kk[53]) begin kk = kk >> 1; ee = ee + 14'sd1; end
-                    if (kk[52] && ee > 14'sd1023) y <= inf_of(1, k_s);
-                    else y <= {k_s, kk[52] ? 11'(ee + 14'sd1023) : 11'd0, kk[51:0]};
-                end else begin
-                    if (kk[24]) begin kk = kk >> 1; ee = ee + 14'sd1; end
-                    if (kk[23] && ee > 14'sd127) y <= inf_of(0, k_s);
-                    else y <= {32'd0, k_s, kk[23] ? 8'(ee + 14'sd127) : 8'd0, kk[22:0]};
-                end
-                st <= S_DONE;
+            S_SHIFT: begin
+                m <= sh_y; st <= st || sh_st;
+                fld <= (left < 0 || r_mz) ? 11'd0 : left >= (wd ? 14'sd2046 : 14'sd254) ? 11'h7FF : 11'(left + 14'sd1);
+                ovf <= !r_mz && left >= (wd ? 14'sd2046 : 14'sd254);
+                if (r_pre) begin em <= em - 14'(r_lz) + 14'sd1; msub <= 0; r_pre <= 0; st <= 0; state <= S_EXEC; end
+                else state <= S_RND;
             end
-            S_DONE: begin
-                done <= 1;
-                st <= S_IDLE;
+            S_RND: begin
+                y <= {1'b0, pk};
+                y[wd ? 63 : 31] <= s && !(is_add && r_mz);    // exact cancellation: +0
+                done <= 1; state <= S_IDLE;
             end
-            default: st <= S_IDLE;
+            default: state <= S_IDLE;
         endcase
+        if (!rst_n) begin
+            state <= S_IDLE; done <= 0; trap <= '0;
+        end
     end
 endmodule
