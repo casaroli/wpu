@@ -50,7 +50,8 @@ class Cls(enum.IntEnum):
     FCV = 8      # float conversions (trapping and saturating), D-064
     ATOM = 9     # atomic loads/stores, cmpxchg, wait, notify, fence (R2, D-075)
     RMW = 10     # atomic read-modify-write (R2, D-075)
-    # 11..15 reserved: fused operations, extensions
+    BLK = 11     # blocks of linear memory: copy and fill (VERSION 15, D-106)
+    # 12..15 reserved: fused operations, extensions
 
 
 class Trap(enum.IntEnum):
@@ -233,6 +234,16 @@ for _j, (_x, _asz, _at, _bits) in enumerate(_ASIZES):
     _op(f"{_at}_RMW{_bits}_CMPXCHG{_u}", Cls.ATOM, ATOM_CMPXCHG << 3 | _x << 2 | _asz,
         0xFE48 + _j, "AB", pops=3, pushes=1)
 del _j, _x, _asz, _at, _bits, _u, _f, _fn
+
+# --- BLK (VERSION 15, D-106): the operands are the destination, the source (fill: the
+# value) and the length. Each execution moves one piece, at most a line of the
+# destination, and stays at its pc with the operands of the rest until the length is 0.
+BLK_LINE = 64
+_op("MEMORY_COPY", Cls.BLK, 0, 0xFC0A, pops=3)
+_op("MEMORY_FILL", Cls.BLK, 1, 0xFC0B, pops=3)
+# from the memory of the program that made this call through a gate: the source is an
+# offset in window K (0, 1) of those the gate lends (r4.md 7)
+_op("LENT_COPY", Cls.BLK, 2, None, "K", pops=3)
 
 del _name, _wasm, _i64, _sgn, _sz, _w, _base_cmp, _base_alu, _t, _i, _n, _ba, _bc
 

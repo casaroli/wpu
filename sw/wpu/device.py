@@ -29,6 +29,7 @@ import dataclasses
 import hashlib
 import threading
 import time
+from typing import Callable
 from dataclasses import dataclass, field
 
 from . import bulk, flt
@@ -82,12 +83,13 @@ CMD_OPEN = 9
 S_READY, S_RUNNING, S_DONE, S_TRAPPED, S_HOSTCALL, S_HALTED, S_PREEMPTED, S_WAITING, S_CALLING = range(9)
 STATE_NAMES = ("READY", "RUNNING", "DONE", "TRAPPED", "HOSTCALL", "HALTED", "PREEMPTED",
                "WAITING", "CALLING")
-HC_IMPORT, HC_GROW, HC_NOTIFY = 0, 1, 2          # HC_KIND (R2: the rest of a notify)
+# HC_KIND (R2: the rest of a notify; VERSION 15: the rest of a LENT_COPY)
+HC_IMPORT, HC_GROW, HC_NOTIFY, HC_LENT = 0, 1, 2, 3
 CTRL_STEP, CTRL_FUEL, CTRL_STOP, CTRL_YIELD = 1, 2, 4, 8
 DBG_NAMES = {1: "BRK", 2: "STEP", 3: "STOP", 4: "HALT", 5: "BREAKPOINT", 6: "WATCHPOINT",
              7: "ENTRY"}
 CORE_ID = 0x57505531
-VERSION = 14
+VERSION = 15
 IC_SPREAD = 64 << 10      # carve(): spread code bases over an instruction cache this size
 
 CAPS = ("CODE_MAX", "STACK_MAX", "CSTACK_MAX", "GLOBALS_MAX", "TABLE_MAX", "MEM_MAX")
@@ -525,6 +527,11 @@ class Device:
         self.result_types: dict = {}
         self.log: list[HostEvent] = []      # every host-call response, in order
         self.replay_log: dict[int, HostEvent] | None = None   # answers when re-executing
+        # who runs this program for another: window k its caller lends, as (read(address,
+        # n) of the caller's memory, start, end); and the retired counts at which the
+        # manager did what was left of a LENT_COPY (Context.lender, lent_whole)
+        self.lender: Callable | None = None
+        self.lent: list[int] = []
 
     # ------------------------------------------------------------ regions
     def allocate(self, sizes: dict, code_key: bytes | None = None,
@@ -872,6 +879,17 @@ class Device:
                                f"the log has {logged}")
             return True
         idx, nres, nargs = hc >> 2 & 63, hc >> 8 & 15, hc >> 12 & 15
+        if hc & 3 == HC_LENT:
+            # the rest of a copy from the caller's window idx; without a caller: empty
+            d, s, n = (v & M32 for v in self.rd64_block(self.STACK + 8 * sp, 3))
+            read, at, end = self.lender(idx) if self.lender and idx < 2 else (None, 0, 0)
+            if d + n > self.reg("MEM") or at + s + n > end:
+                self.host_trap(Trap.OOB_MEMORY)
+                return False
+            if n:
+                self.t.write_bytes(self.MEM + d, read(at + s, n))
+            self.lent.append(ret)
+            return True
         if nargs == 15:
             nargs = self.reg("HC_NARGS")
         args = tuple(self.rd64_block(self.STACK + 8 * sp, nargs))
@@ -1172,12 +1190,13 @@ def compare_traces(model_lines: list[str], rtl_lines: list[str], what: str):
                        f"rtl {len(rtl_lines)}; next: {extra}")
 
 
-def replay(dev: Device, rec, stats: ReplayStats, check_memory: bool = True,
+def replay(dev: Device, rec, stats: ReplayStats, check_memory: bool | int = True,
            step: bool = False, hosts=None, trace=None) -> None:
     """Run one recorded context on the model and the device, call by call.
 
     The configuration is the recorded one clamped to the context's regions, on both
     sides. `hosts()` returns a fresh import dict (default: the recorded host log).
+    `check_memory`: 0 no, 1 all of it, n > 1 one word in n of the pages that are zero.
     With `trace` (a function returning the device's new commit-log lines for this
     context, simulation only) every commit-log line is compared as well. Raises
     Mismatch on the first difference."""
@@ -1248,16 +1267,24 @@ def replay(dev: Device, rec, stats: ReplayStats, check_memory: bool = True,
         if mo.kind == "halted":
             return
     if check_memory:
-        compare_memory(dev, ctx, rec.name)
+        compare_memory(dev, ctx, rec.name, int(check_memory))
 
 
-def compare_memory(dev: Device, ctx: Context, what: str) -> None:
+def compare_memory(dev: Device, ctx: Context, what: str, sparse: int = 1) -> None:
+    """The device's linear memory equals the model's. With sparse > 1 only one word in
+    `sparse` is read of the pages that are zero in the model (a port may be slow)."""
     mem = bytes(ctx.mem)
-    words = dev.t.read_block(dev.MEM, len(mem) // 4)
-    for i, w in enumerate(words):
-        m = int.from_bytes(mem[4 * i:4 * i + 4], "little")
-        if w != m:
-            raise Mismatch(f"{what}: memory word {4 * i:#x} model {m:#x}, device {w:#x}")
+    for p in range(0, len(mem), PAGE):
+        page = mem[p:p + PAGE]
+        if sparse == 1 or any(page):
+            at, words = range(p, p + PAGE, 4), dev.t.read_block(dev.MEM + p, PAGE // 4)
+        else:
+            at = range(p + p // PAGE % sparse * 4, p + PAGE, 4 * sparse)
+            words = [dev.t.read(dev.MEM + a) for a in at]
+        for a, w in zip(at, words):
+            m = int.from_bytes(mem[a:a + 4], "little")
+            if w != m:
+                raise Mismatch(f"{what}: memory word {a:#x} model {m:#x}, device {w:#x}")
 
 
 # ------------------------------------------------------------------------ convenience

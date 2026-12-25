@@ -732,7 +732,12 @@ pub struct Gate {
     pub entry: u32,
     pub tag: u16,
     pub nargs: u32,
+    pub lends: Lends,
 }
+
+/// The lists the caller of a function lends it (D-110), at most two: (the parameter with
+/// the list's address, log2 of an element's bytes); the next parameter is its length.
+pub type Lends = [Option<(u8, u8)>; 2];
 
 /// Gates a program has, at most (the register GATES), and arguments of a call through one.
 pub const MAX_GATES: u32 = 63;
@@ -850,6 +855,11 @@ pub trait Host {
     /// Go on with the call that answered `HostResult::Guest`: the blocks' addresses.
     fn resume(&mut self, _at: &[u64], _mem: &mut Mem) -> HostResult {
         HostResult::Fail("no call waits for memory".into())
+    }
+    /// `n` bytes at `off` of the list `k` that the running program's caller lends it
+    /// (D-110); None: not in it. Without such a call every list is empty.
+    fn lent(&mut self, _k: u32, off: u32, n: u32) -> Option<Vec<u8>> {
+        (off as u64 + n as u64 == 0).then(Vec::new)
     }
     /// The program's owner is gone (a client closed its connection): halt it.
     fn cancelled(&mut self) -> bool {
@@ -1627,7 +1637,9 @@ impl Program {
     pub fn set_gates(&mut self, gates: &[Gate]) {
         let at = self.region(P_TABLE) + 8 * self.img.table_size.unwrap_or(0);
         for g in gates.iter().filter(|g| g.import < self.gates && g.nargs as usize <= MAX_GATE_ARGS) {
-            let e = g.entry as u64 | (g.tag as u64) << 32 | (g.nargs as u64) << 48 | 1 << 63;
+            let lend = |k: usize| g.lends[k].map_or(0, |(at, unit)| at as u64 + 1 | (unit as u64) << 4);
+            let e = (g.entry & 0xFF_FFFF) as u64 | lend(1) << 24 | (g.tag as u64) << 32 | (g.nargs as u64) << 48
+                | lend(0) << 52 | 1 << 63;
             self.wr64_block(at + 8 * g.import, &[e]);
         }
     }
@@ -1881,6 +1893,9 @@ impl Program {
                 Entered::Trapped { code, pc } => Ok(Outcome::Trap { code, pc }),
             };
         }
+        // the manager's call: the writes below shut it for the core. (Left open here, a park
+        // in the middle of this call would take it for idle and lose where it was.)
+        self.opened = false;
         let a: Vec<u64> = args.iter().zip(&ft.params).map(|(v, t)| v & vmask(*t)).collect();
         self.wr64_block(self.region(P_STACK), &a);
         self.set(r::SP, a.len() as u32);
@@ -2467,6 +2482,24 @@ impl Program {
             self.wr64_block(slots, &[(woken + n) as u64]);
             self.host_ns += t0.elapsed().as_nanos() as u64;
             return Ok(None);
+        }
+        if hc & 3 == HC_LENT {
+            // what is left of a copy from a list its caller lends (D-110): the caller does
+            // not wait in the core
+            let mut a = [0u64; 3];
+            self.rd64_into(slots, &mut a);
+            let [d, off, n] = a.map(|v| v as u32);
+            let done = match host.lent(hc >> 2 & 63, off, n) {
+                Some(v) => {
+                    let mut m = Mem::begin(self);
+                    let r = GuestMem::write(&mut m, d, &v);
+                    m.end();
+                    r.is_ok()
+                }
+                None => false,
+            };
+            self.host_ns += t0.elapsed().as_nanos() as u64;
+            return Ok((!done).then(|| self.end_in_trap(trap::OOB_MEMORY)));
         }
         let mut idx = hc >> 2 & 63;
         let nres = (hc >> 8 & 15) as usize;

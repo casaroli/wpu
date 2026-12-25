@@ -56,6 +56,7 @@ the integer code in files that also contain floats. Never used for real images.
 | `return_call f` / `return_call_indirect` | `RETURN_CALL` / `RETURN_CALL_INDIRECT` with K = the argument count (D-068). An import, or more than 15 arguments, becomes the call followed by `RETURN` (same results, the frame stays) |
 | `ref.null func` / `ref.is_null` / `ref.func f` | a funcref is a 64-bit table entry (`entry pc | type ID << 32`; null = `0xFFFF_FFFF_FFFF`): `I64_CONST`, `I64_CONST null; I64_EQ`, and an `I64_CONST` patched with f's entry once the code is laid out. `ref.func` needs f declared (element segment, export or global) |
 | `table.get/set/size/grow/fill`, `table.init`, `table.copy`, `elem.drop`, `memory.init`, `data.drop` | calls of the manager's internal import `wpu:internal.bulk` (host-call 62): the operands, then the op and the segment index (D-068). The image keeps every data and element segment by index |
+| `memory.copy`, `memory.fill` | `MEMORY_COPY`, `MEMORY_FILL`: one instruction that the core executes a line at a time (`isa.md` §3, D-106) |
 | atomics (`0xFE`, threads, R2) | classes `ATOM` and `RMW` (`isa.md` §3, D-075); the memarg's alignment must equal the natural one. A wait on a memory that is not shared becomes `UNREACHABLE` |
 | a shared memory, or an imported one (`env.memory`, what Rust threads use) | the image's memory section adds a shared flag and the import's name; the manager creates the memory with the import's limits (R2) |
 | constants | fixed-width immediates (no LEB128 in the image) |

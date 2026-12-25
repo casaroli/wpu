@@ -334,6 +334,31 @@ check, the fence's bounds check, whether the data cache holds the core, every wr
 enable. Whether the cache is busy does not depend on the fence, so `44b29bb` takes the
 fence out of that decision (not out of the access). No cycle changes.
 
+## Copies and fills in the core (2026-12-25, simulation)
+
+Cycles of one `memory.copy` or `memory.fill`, with the data already in the cache, before
+(VERSION 14, a loop that the converter writes) and with the instructions of D-106
+(VERSION 15). Not measured on the board yet.
+
+| Operation | VERSION 14 | VERSION 15 | Faster |
+|---|---|---|---|
+| copy 8 bytes | 105 | 24 | 4.4x |
+| copy 64 bytes | 336 | 52 | 6.5x |
+| copy 4 KiB | 16,968 | 2,509 | 6.8x |
+| fill 64 bytes | 245 | 35 | 7.0x |
+| fill 4 KiB | 11,837 | 1,421 | 8.3x |
+
+The whole FPGA design at 100 MHz, one run each (Vivado 2025.1, 8 contexts). VERSION 15 adds
+the copies, the fills and the lists lent between programs (D-110):
+
+| | VERSION 14 (BUILD 044b29bb) | VERSION 15 (BUILD 0fe2f665) |
+|---|---|---|
+| LUTs | 34,481 (49%) | 36,709 (52%) |
+| Registers | 17,837 | 18,415 |
+| Logic blocks (CLB) | 7,022 (80%) | 7,235 (82%) |
+| Block RAM, DSP | 115.5, 19 | 115.5, 19 |
+| Slack | +0.308 ns | +0.062 ns |
+
 ## R1: the native manager on the board (2026-12-13, BUILD 0eb06366)
 
 `make board-mgr`: `wpu-mgr bench` (same programs as `hostcall_cost.py`):

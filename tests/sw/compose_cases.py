@@ -90,8 +90,8 @@ def random_value(r: random.Random, t):
 class _Static(canon.Side):
     """A memory being laid out: `put` a value, its lists and strings after it."""
 
-    def __init__(self):
-        self.b, self.top, self.mem = bytearray(HEAP), AREA, self
+    def __init__(self, heap: int = HEAP):
+        self.b, self.top, self.mem, self.heap = bytearray(heap), AREA, self, heap
 
     def size(self):
         return len(self.b)
@@ -105,7 +105,7 @@ class _Static(canon.Side):
     def realloc(self, align, size):
         p = canon._up(self.top, align)
         self.top = p + size
-        if self.top > HEAP:
+        if self.top > self.heap:
             raise OverflowError("the static values do not fit")
         return p
 
@@ -311,21 +311,54 @@ def _const(f: int, v: int) -> str:
             F64: f"(f64.reinterpret_i64 (i64.const {v}))"}[f]
 
 
-def values(seed: int, d: Path, want: int = 0, bad: bool = False, rounds: int = 2) -> bytes:
+def list_type(r: random.Random):
+    """A list that the core copies itself (D-110), a string, or one it leaves to the host."""
+    e = r.choice(["string", "string", "u8", "s8", "u16", "s32", "u64", "f32", "f64", ("tuple", ("u32", "f32")),
+                  ("tuple", ("u16", "u8", "s8")), ("record", (("a", "u64"), ("b", ("tuple", ("u32", "u32"))))),
+                  ("flags", tuple(f"l{i}" for i in range(16)))] * 3 +
+                 ["bool", "char", ("tuple", ("u16", "u8")), ("tuple", ("u8", "u8", "u8"))])
+    return e if e == "string" else ("list", e)
+
+
+def list_value(r: random.Random, t):
+    n = r.choice([0, 1, r.randrange(20), r.randrange(80)])
+    if t == "string":
+        top = r.choice([0x7F, 0x7F, 0x7FF, 0xFFFF, 0x10FFFF])
+        return "".join(chr(c if not 0xD800 <= c < 0xE000 else 0xE000) for c in
+                       (r.randrange(top + 1) if r.random() < 0.5 else r.randrange(32, 127) for _ in range(n))).encode()
+    return r.randbytes(n) if t[1] == "u8" else [random_value(r, t[1]) for _ in range(n)]
+
+
+BAD_LISTS = {"utf8": ("string", "xé…".encode(), 2, 3), "utf8end": ("string", "xé…".encode(), 0, 5), "align": (("list", "u32"), [1, 2, 3], 2, 2),
+             "bounds": (("list", "u32"), [1, 2, 3], 0, 0x4000_0001), "past": (("list", "u64"), [1], 0, PAGES << 13)}
+
+
+def values(seed: int, d: Path, want: int = 0, bad: bool | str = False, rounds: int = 2, lists: bool = False) -> bytes:
     """A library of functions that take and give values only, called with bits that are
     no values yet: the core may make these calls itself. Both programs keep what they
-    get in memory. `bad`: the last call passes what is no char."""
+    get in memory. `bad`: the last call passes what is no char, or one of BAD_LISTS.
+    `lists`: functions that take lists and strings too."""
     from wpu import compose
     r = random.Random(seed)
     fns = []
     while len(fns) < 6:
         ps = [value_type(r) for _ in range(r.randint(0, 6))]
         res = r.choice([None, value_type(r)])
+        for _ in range(r.choice([1, 1, 2, 2, 2, 3]) if lists else 0):
+            ps.insert(r.randint(0, len(ps)), list_type(r))
         t = canon.Func(tuple((f"p{i}", p) for i, p in enumerate(ps)), res)
         if len(canon._flat_params(t)) <= 15 and not canon.spills_result(t):
             fns.append(t)
     if bad:
-        fns.append(canon.Func((("p0", "char"),), "char"))
+        fns.append(canon.Func((("p0", BAD_LISTS[bad][0]),), "u32") if bad in BAD_LISTS else
+                   canon.Func((("p0", "char"),), "char"))
+    heap = 0x4000 if lists else HEAP
+    s = _Static(heap)
+
+    def args(p) -> list[int]:
+        if p == "string" or p[0] == "list":
+            return canon._lower_flat(s, p, list_value(r, p))
+        return [raw(r, _typed(x)) for x in compose._values(p)]
     names, decls = _wit_types([x for t in fns for x in [p for _, p in t.params] + [t.result] if x is not None])
     it = iter(names)
     funcs = []
@@ -344,16 +377,18 @@ def values(seed: int, d: Path, want: int = 0, bad: bool = False, rounds: int = 2
     lib, imports, calls = [], [], []
     for i, t in enumerate(fns):
         ps, rs = canon.core_sig(t, True)
-        prims = [x for _, p in t.params for x in compose._values(p)]
         res = compose._values(t.result) if t.result is not None else []
         lib.append(f'(func (export "demo:v/lib#f{i}") (param {_params(ps)}) (result {_params(rs)})'
                    + "".join(f" (call $keep {bits(f, f'(local.get {n})')})" for n, f in enumerate(ps))
                    + "".join(_const(f, raw(r, _typed(x))) for f, x in zip(rs, res)) + ")")
         imports.append(f'(import "demo:v/lib" "f{i}" (func $f{i} (param {_params(ps)}) (result {_params(rs)})))')
         for _ in range(3):
-            c = f"(call $f{i} " + "".join(_const(f, raw(r, _typed(x))) for f, x in zip(ps, prims)) + ")"
+            c = f"(call $f{i} " + "".join(map(_const, ps, [v for _, p in t.params for v in args(p)])) + ")"
             calls.append(f"(call $keep {bits(rs[0], c)})" if rs else c)
-    if bad:
+    if bad in BAD_LISTS:
+        t, v, skip, n = BAD_LISTS[bad]
+        calls.append(f"(drop (call $f{len(fns) - 1} (i32.const {canon._lower_flat(s, t, v)[0] + skip}) (i32.const {n})))")
+    elif bad:
         calls.append(f"(drop (call $f{len(fns) - 1} (i32.const 0xD800)))")
     return _compose(d, {"v.wit": w, "deps/cli.wit": RUN_WIT}, {
         "lib": f"""(module {HEAD} {HASH} {keep}
@@ -361,7 +396,7 @@ def values(seed: int, d: Path, want: int = 0, bad: bool = False, rounds: int = 2
   (func (export "demo:v/lib#sum") (result i32) (call $hash (i32.const -2128831035))))""",
         "prog": f"""(module {chr(10).join(imports)}
   (import "demo:v/lib" "sum" (func $sum (result i32)))
-  {HEAD} {HASH} {keep}
+  {HEAD.replace(str(HEAP), str(heap))} {HASH} {keep} {f'(data (i32.const {AREA}) "{s.segment()}")' if lists else ""}
   (func (export "wasi:cli/run@0.2.0#run") (result i32) (local $h i32) (local $n i32)
     (loop $l
       {(chr(10) + "      ").join(calls)}
@@ -438,11 +473,15 @@ def gate_cases(seeds=range(4)) -> dict[str, tuple[bytes, int | str, bytes, int]]
         out[name] = data, end, b"", r.calls
     for s in seeds:
         add(f"values{s}", lambda d, w, s=s: values(s, d, w))
+    for s in seeds:
+        add(f"lists{s}", lambda d, w, s=s: values(s, d, w, lists=True))
+    for x in BAD_LISTS:
+        add(f"listsbad-{x}", lambda d, w, x=x: values(1, d, w, bad=x, lists=True))
     add("valuesbad", lambda d, w: values(1, d, w, bad=True))
     add("chain", chain)
     add("chaintrap", lambda d, w: chain(d, w, trap=101))
     add("chainlong", lambda d, w: chain(d, w, n=25, work=1500))
-    assert all(v[1] == ("UNREACHABLE" if k in ("valuesbad", "chaintrap") else 0) for k, v in out.items())
+    assert all(v[1] == ("UNREACHABLE" if "bad" in k or k == "chaintrap" else 0) for k, v in out.items())
     return out
 
 

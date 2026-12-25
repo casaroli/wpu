@@ -67,6 +67,70 @@ def test_values(seed, tmp_path):
 
 
 @needs_tools
+@pytest.mark.parametrize("seed", range(24))
+def test_lists(seed, tmp_path):
+    """Functions that take lists and strings (D-110): the callee copies those that the core
+    lends it, the others go through the host."""
+    data = cc.values(seed, tmp_path, lists=True)
+    ln = compose.link(data)
+    ims = [im for p in ln.progs for im in p.imports if im.kind == "call" and im.name != "demo:v/lib#sum"]
+    for im in ims:
+        ls = [p for _, p in im.type.params if p == "string" or p[0] == "list"]
+        ok = [p == "string" or compose._plain(p[1]) and p[1] != ("tuple", ("u8",) * 3) for p in ls]
+        assert im.direct == (all(ok) and len(ok) <= 2) and len(im.lends) == im.direct * len(ls), im
+    rc, r = run(data)
+    assert rc == 1
+    h = int.from_bytes(r.parts[-1].mem.read(0, 4), "little")
+    assert run(cc.values(seed, tmp_path, h, lists=True))[0] == 0
+    p = wasmtime(tmp_path / "both.wasm")
+    assert p.returncode == 0, p.stderr
+
+
+@needs_tools
+@pytest.mark.parametrize("bad", cc.BAD_LISTS)
+def test_lists_bad(bad, tmp_path):
+    data = cc.values(1, tmp_path, bad=bad, lists=True)
+    assert compose.link(data).progs[1].imports[-2].direct
+    with pytest.raises(TrapError):
+        run(data)
+    p = wasmtime(tmp_path / "both.wasm")       # (1: its adapter's own error)
+    assert p.returncode not in (0, 1) or "invalid utf8" in p.stderr
+
+
+def test_utf8():
+    """compose.UTF8 is utf8.wat's function, and says what Python's decoder says."""
+    from wasmtime import wat2wasm
+    from wpu.convert import convert, parse
+    from wpu.model import Context
+    w = bytes(wat2wasm((HERE / "utf8.wat").read_text()))
+    b = parse(w).bodies[0]
+    assert w[b.offset:b.end] == compose.UTF8
+    r = random.Random(8)
+    good = ["", "a", "é", "…", "😀", "a" * 8, "\x7f\x80\u07ff\u0800\ud7ff\ue000\uffff\U00010000\U0010ffff"]
+    cases = [bytes([a, b]) for a in (0xC1, 0xC2, 0xDF) for b in (0x7F, 0x80, 0xBF, 0xC0)]
+    cases += [bytes([a, b, 0x80]) for a in (0xE0, 0xE1, 0xED, 0xEE, 0xEF) for b in (0x7F, 0x80, 0x9F, 0xA0, 0xBF, 0xC0)]
+    cases += [bytes([a, b, 0x80, 0xBF]) for a in (0xF0, 0xF1, 0xF3, 0xF4, 0xF5, 0xFF) for b in (0x7F, 0x80, 0x8F, 0x90, 0xBF, 0xC0)]
+    for _ in range(400):
+        x = bytearray("".join(r.choice(good + ["x" * r.randrange(20)]) for _ in range(r.randrange(6))).encode())
+        for _ in range(r.randrange(3) if x else 0):
+            x[r.randrange(len(x))] = r.choice([r.randrange(256), 0x80, 0xBF, 0xC0])
+        cases.append(bytes(x[:r.randint(0, len(x))]))
+    n = 0
+    for x in cases:
+        c, at = Context(convert(w)), r.randrange(9)
+        c.mem[at:at + len(x) + 3] = x + b"\x80\x80\x80"         # (what follows is not looked at)
+        try:
+            x.decode()
+        except UnicodeDecodeError:
+            n += 1
+            with pytest.raises(TrapError):
+                c.invoke("check", [at, len(x)])
+        else:
+            c.invoke("check", [at, len(x)])
+    assert 100 < n < len(cases) - 100
+
+
+@needs_tools
 def test_chain(tmp_path):
     """Three programs, each calling the one before it."""
     rc, r = run(cc.chain(tmp_path))
@@ -177,7 +241,7 @@ def test_refused(text, why):
 def test_manager_files(tmp_path):
     """The native manager's test files (compose.rs) are what the converter makes now."""
     made = {"resource": wat((HERE / "compose_resource.wat").read_text()), "variant": cc.build(cc.EDGES[11], 1, tmp_path),
-            "task": p3_cases.build("task-exit")}
+            "task": p3_cases.build("task-exit"), "lists": cc.values(1, tmp_path / "lists", lists=True, rounds=1)}
     for name, data in made.items():
         f = HERE.parents[1] / "sw" / "wpu-mgr" / "testdata" / f"{name}.wpu"
         assert compose.file_bytes(data) == f.read_bytes(), f"write {f} again"

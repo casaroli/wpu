@@ -59,6 +59,11 @@
 //     and becomes HOSTCALL when that one stops otherwise, or by HALT; each waits for one
 //     callee that no other waits for. (Its arguments and result are
 //     moved by the core through the fence of the context they belong to: P1.)
+//  P12 lent windows (VERSION 15, D-110): the one access of the core to memory that is not
+//     the active context's is a read, by a LENT_COPY, inside a window that the gate of
+//     the call the context is in lends it; the window lies in the linear memory of the
+//     caller, and that caller waits for this context in CALLING (it did in the cycle
+//     before, in which the host could not write its registers).
 
     logic f_past = 1'b0;
     always_ff @(posedge clk) f_past <= 1'b1;
@@ -131,7 +136,7 @@
                               34'(tb_phys) < 34'(d.table_base) + 34'(d.table_len) +
                                              (us == U_G0 ? 34'(d.n_gates) : 34'd0));
         end
-        if (mm_a_en) begin
+        if (mm_a_en && !ln_rd) begin
             p1_mem: assert (34'(mm_phys) >= 34'(d.mem_base) &&
                             34'(mm_phys) < 34'(d.mem_base) + 34'(d.mem_bytes));
         end
@@ -490,7 +495,7 @@
         f_g1 <= us == U_G0 && tb_a_en;
         if (us == U_G1) f_gate <= tb_rdata;
     end
-    wire f_gcall = us == U_G2 || us == U_GA || us == U_GC;
+    wire f_gcall = us == U_G2 || us == U_GA || us == U_GL || us == U_GC;
     for (genvar c = 0; c < NCTX; c++) begin : g_call
         wire f_host = h_new && h_isctx && h_ctx_ok && h_we && hctx == CW'(c);
         always_comb if (rst_n && f_past) begin
@@ -510,7 +515,7 @@
                 end
             end
             // (g_m is a cycle old: what it says holds while the context stays open)
-            if (loaded && (us == U_GA || us == U_GC) && g_m[c] && open_b[c]) begin
+            if (loaded && (us == U_GA || us == U_GL || us == U_GC) && g_m[c] && open_b[c]) begin
                 inv_g_m: assert (tag_b[c] == g_ent[47:32] && dom_b[c] == dom_b[cur] && CW'(c) != cur);
             end
         end
@@ -522,7 +527,7 @@
                                    ($past(f_enter && g_to == CW'(c) && open_b[c] &&
                                           f_gate[63] && f_gate[47:32] == tag_b[c] &&
                                           dom_b[cur] == dom_b[c] && st_b[cur] == S_RUNNING) &&
-                                    cur == CW'(c) && c_target == $past(f_gate[31:0]) &&
+                                    cur == CW'(c) && c_target == {8'd0, $past(f_gate[23:0])} &&
                                     c_ret == HOST_RET && c_invoke && !c_tail &&
                                     a.sp == 0 && a.fp == 0 && a.nloc == 0 && a.csp == 0));
             end
@@ -564,11 +569,83 @@
         if (us == U_G1) begin
             inv_g1: assert (f_g1);
         end
-        if (us == U_GC || us == U_GA) begin
+        if (us == U_GC || us == U_GA || us == U_GL) begin
             inv_g_to: assert (us == U_GA || 32'(g_to) < NCTX);
         end
         if (us == U_GR) begin
             inv_gr: assert (cl_v[cur] && 32'(cl_from[cur]) < NCTX);
+        end
+    end
+
+    // ---- P12 -----------------------------------------------------------------------
+    wire [CW-1:0] f_ldr = cl_from[cur];           // who lends to the active context
+    always_comb if (rst_n && f_past) begin
+        // the active descriptor's memory is the bank's (a word-aligned base)
+        if (loaded) begin
+            inv_d_mem: assert (d.mem_base == {mb_base[cur][MEM_AW-1:2], 2'b00} &&
+                               d.mem_bytes <= mb_bytes[cur]);
+        end
+        // the windows on their way: none until read, each checked before the next
+        if (us == U_G2 || us == U_GA || (us == U_GL && gw_i == 3'd0)) begin
+            inv_gw_none: assert (gw_p[0] == 0 && gw_e[0] == 0);
+        end
+        if (us == U_G2 || us == U_GA || (us == U_GL && gw_i <= 3'd4)) begin
+            inv_gw_none1: assert (gw_p[1] == 0 && gw_e[1] == 0);
+        end
+        if (us == U_GL && gw_i[1:0] == 2'd3) begin
+            inv_gw_order: assert (33'(gw_p[gw_i[2]]) <= gw_e[gw_i[2]]);
+        end
+        if (us == U_GL && gw_i[1:0] != 2'd0) begin
+            inv_gw_some: assert (gw_a != 0);
+        end
+        if ((us == U_GL && gw_i[2]) || us == U_GC) begin
+            inv_gw0: assert (33'(gw_p[0]) <= gw_e[0] && gw_e[0] <= d.mem_bytes);
+        end
+        if (us == U_GC) begin
+            inv_gw1: assert (33'(gw_p[1]) <= gw_e[1] && gw_e[1] <= d.mem_bytes);
+        end
+        if (loaded && bk_lent && bk_live && (us == U_B1 || us == U_B2 || us == U_BR)) begin
+            inv_bk_from: assert (32'(f_ldr) < NCTX && f_ldr != cur && cl_v[cur] &&
+                                 cl_to[f_ldr] == cur);
+            inv_bk_win:  assert (bk_lb == {mb_base[f_ldr][MEM_AW-1:2], 2'b00} &&
+                                 33'(bk_lp) <= bk_le && bk_le <= mb_bytes[f_ldr] &&
+                                 34'(bk_lb) + 34'(bk_le) <= 34'(1) << MEM_AW);
+            inv_bk_lw:   assert (bk_lb == lw_b[cur] &&
+                                 ((bk_lp == lw_p0[cur] && bk_le == lw_e0[cur]) ||
+                                  (bk_lp == lw_p1[cur] && bk_le == lw_e1[cur])));
+        end
+        if (mm_a_en && ln_rd) begin
+            p12_read:   assert (ma_we == 4'd0 && bk_live);
+            p12_window: assert (34'(mm_phys) >= 34'(lw_b[cur]) + 34'({bk_lp[31:2], 2'b00}) &&
+                                34'(mm_phys) < 34'(lw_b[cur]) + 34'(bk_le) &&
+                                ((bk_lp == lw_p0[cur] && bk_le == lw_e0[cur]) ||
+                                 (bk_lp == lw_p1[cur] && bk_le == lw_e1[cur])));
+            p12_caller: assert (34'(mm_phys) >= 34'(mb_base[f_ldr][MEM_AW-1:2]) << 2 &&
+                                34'(mm_phys) < 34'(mb_base[f_ldr]) + 34'(mb_bytes[f_ldr]));
+        end
+    end
+    always_ff @(posedge clk) if (f_past && rst_n && $past(rst_n)) begin
+        if (loaded && us != U_SWITCH && bk_live && $past(loaded) && $past(cur) == cur && !$past(u_sw)) begin
+            p12_waits: assert ($past(g_live));
+        end
+    end
+    for (genvar c = 0; c < NCTX; c++) begin : g_lent
+        always_comb if (rst_n && f_past) begin
+            inv_mb_word: assert (mb_base[c][1:0] == 2'b00);
+        end
+        always_comb if (rst_n && f_past && st_b[c] == S_CALLING && o_run[cl_to[c]]) begin
+            inv_lw: assert (lw_b[cl_to[c]] == {mb_base[c][MEM_AW-1:2], 2'b00} &&
+                            33'(lw_p0[cl_to[c]]) <= lw_e0[cl_to[c]] && lw_e0[cl_to[c]] <= mb_bytes[c] &&
+                            33'(lw_p1[cl_to[c]]) <= lw_e1[cl_to[c]] && lw_e1[cl_to[c]] <= mb_bytes[c]);
+            // (and in the window: the caller's size was cut to it as it was loaded)
+            inv_lw_top: assert (34'(lw_b[cl_to[c]]) + 34'(lw_e0[cl_to[c]]) <= 34'(1) << MEM_AW &&
+                                34'(lw_b[cl_to[c]]) + 34'(lw_e1[cl_to[c]]) <= 34'(1) << MEM_AW);
+        end
+        always_ff @(posedge clk) if (f_past && rst_n && $past(rst_n)) begin
+            // a caller's memory stays where it is, and only grows
+            if ($past(st_b[c]) == S_CALLING) begin
+                p12_stays: assert (mb_base[c] == $past(mb_base[c]) && mb_bytes[c] >= $past(mb_bytes[c]));
+            end
         end
     end
 

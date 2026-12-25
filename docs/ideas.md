@@ -218,6 +218,25 @@ removes most of the supervisor gap; under Linux, wpu-mgrd would shrink to policy
   unit"). The instructions would need the same shifter, zero count and rounding, so they
   could save only a part of that.
 
+## Three choices of float unit: large, small, none (25 Dec 2026)
+
+**Question:** should a build choose between the first float unit, the smaller one (D-109)
+and none?
+
+- **Two choices exist:** the smaller unit or none (`FPU` = 1 or 0, D-107).
+- **The first unit as the third** would add nothing: 3 times the LUTs for the same speed at
+  add, multiply and compare, slower at divide and square root, and only 1 to 3 cycles faster
+  at conversions and rounding. It would be one more unit to test and to keep correct.
+- **A large unit that is faster** would earn its place. An f64 add takes about 11 cycles in
+  the unit, of 46 in a loop with its loads and store; divide and square root still take a
+  bit a cycle. A guess, not measured: the add in about half, divide and square root in half
+  or less, for several thousand LUTs. The core waits for each result, so a unit that only
+  starts an operation every cycle gains nothing.
+- **When (agreed 25 Dec 2026: later):** on a larger device (KR260, F2), once programs that
+  matter spend their time there.
+  The `FPU` parameter, one bit today, would name the unit; programs need no conversion of
+  their own, as the instructions are the same.
+
 ## The WPU as the main CPU of a microcontroller (15 Dec 2026)
 
 **Question:** instead of a WPU beside a CPU, what about the WPU as the

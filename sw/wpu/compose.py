@@ -558,9 +558,11 @@ class Import:
     `async_`: lowered `async`; an async built-in, or a cancellable one. Of a "call":
     `callback`: the function is lifted async, with this callback export; `slots`: how
     many slots of the task's storage the callback takes and both give (`tasked`);
-    `direct`: the export takes and gives values only, and makes those it takes what
-    lifting and lowering would, as the caller does the one it gets (`Prog.guards`), so the
-    core may call it with no manager in between (D-105)."""
+    `direct`: the export takes its arguments as they are, so the core may call it with no
+    manager in between (D-105): it makes the values what lifting and lowering would, as
+    the caller does the one it gets (`Prog.guards`), and copies the lists that its caller
+    lends (D-110). `lends`: those: (the argument with its address, log2 of an element's
+    bytes); the next argument is its length."""
     kind: str
     iface: str = ""
     name: str = ""
@@ -573,6 +575,7 @@ class Import:
     callback: str | None = None
     slots: int = 0
     direct: bool = False
+    lends: tuple[tuple[int, int], ...] = ()
 
 
 @dataclass
@@ -587,10 +590,13 @@ class Prog:
     # imports that the program calls through a function added to it, which checks what
     # comes back: index -> the function
     guards: dict[int, int] = field(default_factory=dict)
+    # functions added to it that stand for LENT_COPY: function -> the window
+    lents: dict[int, int] = field(default_factory=dict)
 
     def image(self, floats: str = "unit"):
         from .convert import Converter
-        return Converter(self.main, natives=self.natives, guards=self.guards, floats=floats).run()
+        return Converter(self.main, natives=self.natives, guards=self.guards, lents=self.lents,
+                         floats=floats).run()
 
 
 @dataclass
@@ -606,18 +612,43 @@ class Linked:
     callback: str | None = None               # run is lifted async: its callback export
 
 
-MAX_GATE_ARGS = 15                            # the core's (docs/core.md, "Calls through gates")
+MAX_GATE_ARGS, MAX_LENDS = 15, 2              # the core's (docs/core.md, "Calls through gates")
+UTF8 = bytes.fromhex(
+    "01027f200020016a2101034002400340200120006b4108490d01200029000042808182848890a0c0807f834200520d"
+    "01200041086a21000c000b0b200020014604400f0b20002d00002102200041016a21002002418001490d0020"
+    "0241c2016b41324b0440000b4101200241e0014f200241f0014f6a6a2103200120006b2003490440000b2000"
+    "2d000041a001419001418001200241f001461b200241e001461b490440000b20002d0000419f01418f0141bf"
+    "01200241f401461b200241ed01461b4b0440000b0340200041016a2100200341016b2203044020002d000041"
+    "c00171418001470440000b0c010b0b0c000b0b")
 
 
-def _values(t) -> list:
+def _plain(t) -> bool:
+    """Whether every bit pattern in memory is a value of type t, with no byte that is
+    none of it (padding is not another program's to see): a list of them is copied as it
+    is. (The canonical ABI lets a NaN keep its bits.)"""
+    if isinstance(t, str):
+        return t not in ("string", "bool", "char")
+    if t[0] in ("record", "tuple"):
+        fs = canon._fields(t)
+        return all(map(_plain, fs)) and sum(map(canon.size, fs)) == canon.size(t)
+    return t[0] == "flags" and len(t[1]) == 8 * canon.size(t)
+
+
+def _values(t, lists: bool = False) -> list:
     """The values type t is made of, one core value each: primitives, ("flags", n) and
-    ("enum", n). ValueError: there is more to it (memory, handles, a case's payload)."""
+    ("enum", n); with `lists` also ("list", log2 of an element's bytes, its alignment, is
+    it a string), two core values. ValueError: there is more to it (memory, handles, a
+    case's payload, elements that need a look at each)."""
+    if lists and t == "string":
+        return [("list", 0, 1, True)]
+    if lists and t[0] == "list" and _plain(t[1]) and (n := canon.size(t[1])) in (1, 2, 4, 8, 16, 32, 64, 128):
+        return [("list", n.bit_length() - 1, canon.align(t[1]), False)]
     if isinstance(t, str):
         if t == "string":
             raise ValueError(t)
         return [t]
     if t[0] in ("record", "tuple"):
-        return [v for x in canon._fields(t) for v in _values(x)]
+        return [v for x in canon._fields(t) for v in _values(x, lists)]
     if t[0] == "flags":
         return [("flags", len(t[1]))]
     if t[0] in ("variant", "enum", "option", "result") and not any(x is not None for x in canon._cases(t)):
@@ -784,45 +815,85 @@ def link(data: bytes) -> Linked:
         wrapped[i, name, how] = new
         return new
 
-    def direct(i: int, name: str, t: canon.Func) -> str | None:
+    def findex(i: int, name: str) -> int:
+        """The function that program i exports as `name`, added or its own."""
+        k = next((mods[i].n_funcs + n for n, f in enumerate(added.get(i, ())) if f[0] == name), None)
+        return k if k is not None else next(e.index for e in mods[i].exports if e.name == name and e.kind == 0)
+
+    def helper(i: int, name: str, params: tuple, code: bytes) -> int:
+        """A function that several wrappers of program i use: its index."""
+        fns = added.setdefault(i, [])
+        if not any(f[0] == name for f in fns):
+            fns.append((name, params, (), code))
+        return findex(i, name)
+
+    def direct(i: int, name: str, t: canon.Func) -> tuple[str, tuple] | None:
         """Export `name` of program i as the core may call it from another program
-        (D-105): with every parameter as lifting and lowering it makes it (a value that
-        has no such form traps). Its caller's code has no part in it; the caller checks
-        the result (`guard`). None: the type has more than values in it, or too many."""
+        (D-105), and the lists its caller lends (`Import.lends`). It makes every parameter
+        what lifting and lowering would (a value that has no such form traps), and copies
+        each list out of the caller's memory into room from its own realloc (D-110). Its
+        caller's code has no part in it; the caller checks the result (`guard`). None: the
+        type has more in it, or too much."""
         ps, rs = sig(i, name)
         try:
-            prims = [x for _, a in t.params for x in _values(a)]
+            prims = [x for _, a in t.params for x in _values(a, lists=True)]
             res = _values(t.result) if t.result is not None else []
         except ValueError:
             return None
-        if len(prims) > MAX_GATE_ARGS or len(res) > 1 or (len(prims), len(res)) != (len(ps), len(rs)):
+        lists = [x for x in prims if x[0] == "list"]
+        if (len(prims) + len(lists) > MAX_GATE_ARGS or len(lists) > MAX_LENDS or len(res) > 1 or
+                (len(prims) + len(lists), len(res)) != (len(ps), len(rs))):
             return None
-        b = [_normal(x, n) for n, x in enumerate(prims)]
-        if not any(b):
-            return name
+        before, args, lends, at = b"", b"", [], 0
+        for x in prims:
+            if x[0] != "list":
+                args += _normal(x, at) or b"\x20" + _leb(at)
+                at += 1
+                continue
+            _, unit, al, text = x
+            p, n = b"\x20" + _leb(at), b"\x20" + _leb(at + 1)
+            size = n + (b"\x41" + _leb(unit) + b"\x74" if unit else b"")     # (the gate: below 2^32)
+            before += (b"\x41\0\x41\0\x41" + _leb(al) + size + b"\x10" + _leb(findex(i, tasked(i, realloc[i], "sync"))) +
+                       b"\x21" + _leb(at))
+            if al > 1:                        # (realloc's block, aligned)
+                before += p + b"\x41" + _leb(al - 1) + b"\x71\x04\x40\x00\x0b"
+            copy = helper(i, f"wpu:lent-{len(lends)}", (I32,) * 3, b"\0\x00\x0b")
+            lents.setdefault(i, {})[copy] = len(lends)
+            before += p + b"\x41\0" + size + b"\x10" + _leb(copy)
+            if text:
+                before += p + n + b"\x10" + _leb(helper(i, "wpu:utf8", (I32, I32), UTF8))
+            args += p + n
+            lends.append((at, unit))
+            at += 2
+        if not lists and all(_normal(x, n) is None for n, x in enumerate(prims)):
+            return name, ()
         key = i, name, repr(prims)
         if key not in wrapped:
+            k = findex(i, name)
             fns = added.setdefault(i, [])
-            k = next((mods[i].n_funcs + n for n, f in enumerate(fns) if f[0] == name), None)
-            if k is None:
-                k = next(e.index for e in mods[i].exports if e.name == name and e.kind == 0)
-            code = b"\0" + b"".join(x or b"\x20" + _leb(n) for n, x in enumerate(b)) + b"\x10" + _leb(k) + b"\x0b"
             wrapped[key] = f"wpu:direct-{len(fns)}"
-            fns.append((wrapped[key], ps, rs, code))
-        return wrapped[key]
+            fns.append((wrapped[key], ps, rs, b"\0" + before + args + b"\x10" + _leb(k) + b"\x0b"))
+        return wrapped[key], tuple(lends)
 
     def guard(i: int, j: int, t: canon.Func) -> int | None:
         """The function program i calls for its import j, which the core may call directly:
         it makes the result what lifting and lowering would, whatever the other program
-        gave (each program's code guards that program: D-008). None: no need."""
+        gave (each program's code guards that program: D-008), and traps on a list that
+        is not aligned, as lifting it would. None: no need."""
         ct = mods[i].func_type(j)
         ps, rs = tuple(ct.params), tuple(ct.results)
         after = _normal(_values(t.result)[0], len(ps)) if rs else None
-        if after is None:
+        at, before = 0, b""
+        for x in (x for _, a in t.params for x in _values(a, lists=True)):
+            if x[0] == "list" and x[2] > 1:
+                before += b"\x20" + _leb(at) + b"\x41" + _leb(x[2] - 1) + b"\x71\x04\x40\x00\x0b"
+            at += 1 + (x[0] == "list")
+        if after is None and not before:
             return None
         fns = added.setdefault(i, [])
-        code = b"\x01\x01" + bytes(rs) + b"".join(b"\x20" + _leb(n) for n in range(len(ps)))
-        fns.append((f"wpu:guard-{len(fns)}", ps, rs, code + b"\x10" + _leb(j) + b"\x21" + _leb(len(ps)) + after + b"\x0b"))
+        code = (b"\x01\x01" + bytes(rs) if after else b"\0") + before + b"".join(b"\x20" + _leb(n) for n in range(len(ps)))
+        code += b"\x10" + _leb(j) + (b"\x21" + _leb(len(ps)) + after if after else b"")
+        fns.append((f"wpu:guard-{len(fns)}", ps, rs, code + b"\x0b"))
         return mods[i].n_funcs + len(fns) - 1
 
     def options(i: int, o: dict, t: canon.Func, what: str, lowering: bool) -> None:
@@ -873,6 +944,7 @@ def link(data: bytes) -> Linked:
     wrapped: dict[tuple[int, str, str], str] = {}        # (`tasked`, `direct`)
     # each program's realloc: the one its functions are lifted and lowered with
     realloc: dict[int, str] = {}
+    lents: dict[int, dict[int, int]] = {}                # `Prog.lents` of each
     out = []
     for x, m in zip(progs, mods):
         by = {}
@@ -945,8 +1017,9 @@ def link(data: bytes) -> Linked:
                     to = None if a or back or post or f.type.async_ else direct(k, name, f.type)
                     if to is not None and (g := guard(i, j, f.type)) is not None:
                         guards[j] = g
-                    imps.append(Import("call", mod, to or name, f.type, k, post, async_=a, callback=back,
-                                       slots=len(storage[k]) if back or post else 0, direct=to is not None))
+                    imps.append(Import("call", mod, to[0] if to else name, f.type, k, post, async_=a, callback=back,
+                                       slots=len(storage[k]) if back or post else 0,
+                                       direct=to is not None, lends=to[1] if to else ()))
             if got != want:
                 raise NotAProgram(f"{what}: its core type {got} is not its type's {want}")
         out.append(Prog(x.module, None, imps, x.owner, natives, guards))
@@ -969,6 +1042,7 @@ def link(data: bytes) -> Linked:
         begin = starts()
         for i, p in enumerate(out):
             p.realloc = tasked(i, realloc[i], "sync") if i in realloc else None
+            p.lents = lents.get(i, {})
             if i in added:
                 p.main = add_functions(p.main, added[i], begin.get(i))
         return Linked(out, *a, ln.world, list(top.exports), **kw)
@@ -994,7 +1068,7 @@ def link(data: bytes) -> Linked:
 
 
 # ------------------------------------------------------------------ the file
-MAGIC, FORMAT = b"WPUC", 4
+MAGIC, FORMAT = b"WPUC", 5
 NONE = 0xFFFF_FFFF
 MAX_PROGS = 16                                # sw/wpu-mgr/src/compose.rs
 PRIM_CODES = ("bool", "s8", "u8", "s16", "u16", "s32", "u32", "s64", "u64", "f32", "f64", "char", "string")
@@ -1107,7 +1181,9 @@ def to_bytes(ln: Linked, floats: str = "unit") -> bytes:
                 text(im.name)
             elif im.kind == "call":
                 u32(im.prog, func(im.prog, im.name), func(im.prog, im.post), func(im.prog, im.callback))
-                out.extend((im.slots, im.async_, im.type.async_, im.direct))
+                out.extend((im.slots, im.async_, im.type.async_, im.direct, len(im.lends)))
+                for lent in im.lends:
+                    out.extend(lent)
                 fn_type(im.type)
             else:
                 r = rid(im.res)
@@ -1155,6 +1231,8 @@ class Part(canon.Side):
 
     def bind(self, ctx, mem) -> None:
         self.ctx, self.mem = ctx, mem
+        # its memory as LENT_COPY of a program it calls reads it (Context.lender)
+        self.bytes = ctx.p.memory_read if hasattr(ctx, "p") else None
         self.w.bind(mem, self.call)
 
     def call(self, name: str, args: list[int]) -> list[int]:
@@ -1166,6 +1244,14 @@ class Part(canon.Side):
     def answer(self, results: list[int]) -> list[int]:
         """Go on with the call the program was left in (Parked)."""
         return self._run(lambda: self.ctx.answer(self.at, results))
+
+    def lend(self, to: "Part", lends, args: list[int]) -> None:
+        """What a call of `to` with `args` lends it (`Import.lends`)."""
+        w = [(args[at] & canon.M32, (args[at] & canon.M32) + ((args[at + 1] & canon.M32) << unit)) for at, unit in lends]
+        mem = self.bytes or self.ctx.mem
+        if any(end > self.mem.size() for _, end in w):
+            raise canon.AbiTrap("a list outside memory")
+        to.ctx.lender = lambda k: (mem, *(w[k] if k < len(w) else (0, 0)))
 
     def _run(self, f) -> list[int]:
         self.busy, left = True, False
@@ -1334,6 +1420,8 @@ def device(wpu, data: bytes, wasi, max_pages: int = 256, **kw) -> Running:
     class Ctx:
         def __init__(self, p: Program):
             self.p, self.call_nested, self.answer = p, p.call_nested, p.answer
+
+        lender = property(lambda self: self.p.dev.lender, lambda self, f: setattr(self.p.dev, "lender", f))
 
         def invoke(self, name: str, args: list[int]) -> list[int]:
             return self.p.invoke(name, *args)

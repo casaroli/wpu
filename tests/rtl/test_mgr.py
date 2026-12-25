@@ -588,8 +588,8 @@ async def float_unit(dut):
 def comp_daemon(dut, t, d: Path, progs: dict, bad: list):
     """What `compositions` and `gate_calls` share: a daemon with compositions run one
     after another, then some at once, on few contexts. progs: name -> (its end, its
-    output, its calls between programs), with name.wpu in d. `gates`: the share of a
-    lone composition's calls that the core has to have made itself."""
+    output, its calls between programs), with name.wpu in d. `gates`: name -> how many of
+    a lone composition's calls the core has to have made itself; "0": it may make none."""
     import threading
     import time
     sock = d / "wpu.sock"
@@ -602,7 +602,7 @@ def comp_daemon(dut, t, d: Path, progs: dict, bad: list):
         log: list[str] = []
         p = subprocess.Popen([str(MGR), "--sim", f"127.0.0.1:{srv.port}", "daemon", "--no-irq", "--contexts", str(contexts),
                               "--alive", "2", "--socket", str(sock), *iso], stdin=subprocess.DEVNULL,
-                             stderr=subprocess.PIPE, text=True, env={**os.environ, "WPU_SWAP_CHECK": "1"})
+                             stderr=subprocess.PIPE, text=True, env={**os.environ, "WPU_SWAP_CHECK": "1"} | ({"WPU_GATES": "0"} if gates == "0" else {}))
         threading.Thread(target=lambda: log.extend(ln.rstrip() for ln in p.stderr), daemon=True).start()
 
         def run(name):
@@ -651,7 +651,7 @@ def comp_daemon(dut, t, d: Path, progs: dict, bad: list):
         if len(ends) != len(alone) + len(beside) or any(sum(e) < w for e, w in zip(ends, want)):
             bad.append(("calls between programs", want, ends))
         for n, (_, core) in zip(alone, ends):
-            if gates is not None and core < gates * progs[n][2]:
+            if core if gates == "0" else core < (gates or {}).get(n, 0):
                 bad.append(("calls made by the core", n, core, progs[n][2]))
     return daemon
 
@@ -699,11 +699,12 @@ async def compositions(dut):
 @cocotb.test()
 async def gate_calls(dut):
     """Calls the core makes itself between a composition's programs (R4 step A, D-105)
-    under the daemon: functions of values only, over random types, and three programs in
-    a chain with host calls and a trap inside such calls. Each ends as on the model.
+    under the daemon: functions of values, and of lists and strings that the callee copies
+    itself (D-110), over random types, and three programs in a chain with host calls and a trap inside such calls. Each ends as on the model.
     Alone with a context for every program, nearly every call is the core's; with two
     contexts and others beside, programs are halted and swapped out in the middle of
-    them and the manager finishes the calls."""
+    them and the manager finishes the calls, and what is left of a copy. At last the
+    core makes no call, and every copy is the manager's."""
     import shutil
     sys.path.insert(0, str(ROOT))
     from tests.sw import compose_cases as cc
@@ -712,18 +713,22 @@ async def gate_calls(dut):
     d = RUN / "gates"
     shutil.rmtree(d, ignore_errors=True)
     d.mkdir()
-    progs = {}
+    progs, least = {}, {}
     for name, (data, *want) in cc.gate_cases().items():
         progs[name] = want
+        # (a program of lists: some of its functions take what only the client copies)
+        ims = [im.direct for p in compose.link(data).progs for im in p.imports if im.kind == "call"]
+        least[name] = 0.8 * want[2] * sum(ims) / len(ims) - 4 * ("list" in name)
         (d / f"{name}.wpu").write_bytes(compose.file_bytes(data))
     bad: list = []
     daemon = comp_daemon(dut, t, d, progs, bad)
 
     def body():
-        side = ["chainlong", "values1", "chain", "chaintrap"]
-        daemon(["--isolate", "off"], list(progs), side, contexts=3, gates=0.8)
+        side = ["chainlong", "lists1", "chain", "chaintrap", "lists2"]
+        daemon(["--isolate", "off"], list(progs), side, contexts=3, gates=least)
         daemon(["--isolate", "off"], ["chain", "chaintrap"], side)
-        daemon(["--isolate", "slots", "--slot-len", "40000"], ["chain", "values2"], side, contexts=3)
+        daemon(["--isolate", "slots", "--slot-len", "40000"], ["chain", "values2", "lists0"], side, contexts=3)
+        daemon(["--isolate", "off"], [x for x in progs if "list" in x], [], gates="0")
         for b in bad:
             dut._log.error(repr(b))
         assert not bad

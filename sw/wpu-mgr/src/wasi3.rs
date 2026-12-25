@@ -954,7 +954,11 @@ impl<'a> Client<'a> {
             self.tasks.inst[q].exclusive = Some(t);
         }
         let mut a = Vec::new();
-        if let Some(c) = k.callee {
+        if k.callee.is_some_and(|c| c.direct.is_some()) {
+            // (the converter's wrapper checks its values and copies its lists)
+            a = args;
+            self.st(|s| s.p3.now(i, STARTED))?;
+        } else if let Some(c) = k.callee {
             let ty = &c.ty;
             let spills = ty.in_memory(c.async_).0;
             let v = self.mem(p, &mut |m, w| {

@@ -301,7 +301,7 @@ port between two of the fill's words.
 | Offset | Register | | Offset | Register |
 |---|---|---|---|---|
 | 0x000 | ID `0x57505531` ("WPU1") | | 0x030 | QUANTUM (instructions per slice, rw) |
-| 0x004 | VERSION (13 = calls through gates, D-105; 12 = the save engine and PORT_DOM, D-093; 11 = domains and the core's slots, D-089, D-092; 10 = R2 complete: PARK, grow by region, the notify filter, D-081; 9 = atomics, WAITING, wait/notify, D-075, D-076; 8 = R1) | | 0x034 | CUR (context in the core) |
+| 0x004 | VERSION (15 = copy, fill and lent lists, D-106, D-110; 14 = FEATURES, D-107; 13 = calls through gates, D-105; 12 = the save engine and PORT_DOM, D-093; 11 = domains and the core's slots, D-089, D-092; 10 = R2 complete: PARK, grow by region, the notify filter, D-081; 9 = atomics, WAITING, wait/notify, D-075, D-076; 8 = R1) | | 0x034 | CUR (context in the core) |
 | 0x008 | NCTX | | 0x038/03C | STATES0/1: 4 bits per context |
 | 0x00C | BUILD (git hash of the bitstream) | | 0x040 | FENCE (accesses the fence blocked; must stay 0) |
 | 0x010–0x024 | CODE/STACK/CSTACK/GLOBALS/TABLE/MEM_MAX (pool sizes; MEM_MAX: DDR window below the code area) | | 0x044 | SWITCHES |
@@ -384,9 +384,11 @@ table pool's entry TABLE_BASE + TABLE_LEN + *i*, which only the host writes:
 
 | Bits | Field |
 |---|---|
-| [31:0] | the callee's entry pc |
+| [23:0] | the callee's entry pc |
+| [27:24], [30:28] | list 1 (VERSION 15): 1 + the argument with its address, 0 for none; log2 of an element's bytes |
 | [47:32] | the callee's tag |
 | [51:48] | the number of arguments |
+| [55:52], [58:56] | list 0 (VERSION 15), as list 1 |
 | [63] | valid |
 
 - **The call.** With GATES > *i*, a valid gate, as many arguments as the HOSTCALL has (at
@@ -403,6 +405,13 @@ table pool's entry TABLE_BASE + TABLE_LEN + *i*, which only the host writes:
   an ordinary HOSTCALL one cycle later. The callee stays entered (LINK [1]); when it
   returns after that, it stops in DONE. HALT of a CALLING context turns it into HOSTCALL at
   once, and its callee runs on, on its own.
+- **Lists** (VERSION 15, D-110). The argument after a list's address is its length in
+  elements. The core works out where the list ends and checks that it is in the caller's
+  memory; if not, the call is the host's. It keeps start, end and the caller's memory
+  base for the callee, whose `LENT_COPY` reads there while the caller is CALLING.
+  Afterwards a `LENT_COPY` stops as a host call of kind 3: HC_IDX is the list, the
+  operands are its three arguments, and the host does all that is left. In a context that
+  was not entered through a gate every `LENT_COPY` is the host's.
 - The two share one quantum, so programs that call each other get no more of the core than
   one program. A CALLING context's registers are the core's, as a RUNNING one's.
 - The global register CALLS (0x0F0) counts the calls the core made.
@@ -566,6 +575,10 @@ of its own, up to three at once (`WPU_JOBS`), with its log in
    instead (shut, another tag, another domain, no gate, another count, no gates, the
    callee's host call, `memory.grow`, trap and stack limit, HALT of either). The random
    one halts and shuts programs at any moment, with slots off and on.
+   **VERSION 15** (`blocks`, D-106; `gates`, `gates_random`, D-110): copies and fills of
+   random addresses and lengths, with preemption, fuel, single steps and watchpoints, as
+   the model's; lists lent to a callee, two at a time, at the end of the caller's memory
+   and past it, read past their end, and copies that the host finishes.
    **Without the float unit** (`WPU_FPU=0`, D-107; a build of its own beside the
    other): the same tests with the model's float instructions illegal, `profile_v1`
    with the image that has the unit's instructions (`ILLEGAL_OP` at the first), with
@@ -646,7 +659,10 @@ of its own, up to three at once (`WPU_JOBS`), with its log in
    starts only by an INVOKE, or by a call of its own domain through a gate of the
    caller's with its tag, at that gate's entry with no frame, while it is open; only OPEN
    and its own return open it; a CALLING context goes on only by its callee's return, and
-   is the host's as soon as that one stops; no two wait for one (P11, VERSION 13). A cover task shows stores,
+   is the host's as soon as that one stops; no two wait for one (P11, VERSION 13); the one
+   access outside the active context's memory is a read by `LENT_COPY`, inside a list that
+   the call's gate lends, in the memory of the caller, which waits for this context (P12,
+   VERSION 15). A cover task shows stores,
    preemption, two RUNNING contexts, a fill beside a guest, a wait that blocks, an
    immediate HALT, a slot switch, the engine saving and loading, and PORT_DOM dropping
    an access are reachable (the proof is not vacuous); `cover_r2` (two contexts) reaches a

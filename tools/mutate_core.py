@@ -79,14 +79,36 @@ M = {
                                       "wire h_ctx_wr  = h_new && h_we && h_isctx && h_ctx_ok && !u_sw;")),
  "fill: no context of its region loads": (("formal",), ("dom_b[c] == sl_dom)) && !f_blk[c];",
                                                         "dom_b[c] == sl_dom));")),
- # ---- VERSION 13: calls through gates (R4 step A, D-105)
+ # ---- VERSION 15: copy and fill (R4 step B, D-106)
+ "copy: destination bounds": (("cocotb", "blocks"), ("if (bk_de > d.mem_bytes ||", "if (1'b0 ||")),
+ "copy: source bounds": (("cocotb", "blocks"), ("(!bk_fill && !bk_lent && bk_se > d.mem_bytes) ||", "1'b0 ||")),
+ "copy: from the end down": (("cocotb", "blocks"), ("bk_down <= !bk_fill && !bk_lent && stk_rdata[31:0] > p1[31:0];", "bk_down <= 1'b0;")),
+ "copy: first bytes": (("cocotb", "blocks"), ("(bk_i == 0 ? 4'hF << ea[1:0] : 4'hF)", "4'hF")),
+ "copy: last bytes": (("cocotb", "blocks"), ("(bk_i + 5'd1 == bk_dw ? 4'hF >> (2'd3 - bk_end) : 4'hF)", "4'hF")),
+ "copy: words read": (("cocotb", "blocks"), ("U_BR: if (bk_i < bk_sw && (!bk_lent || bk_live)) begin", "U_BR: begin")),
+ "copy: operands of the rest": (("cocotb", "blocks"), ("bk_w == 2'd0 ? bk_nd : bk_w == 2'd1 ? bk_ns : bk_nn}", "bk_w == 2'd0 ? bk_nd : bk_nn}")),
+ "copy: watchpoints": (("cocotb", "blocks"), ("if (bk_i == 0 && wm[4] && !ln_rd) begin wp_pend", "if (1'b0) begin wp_pend")),
+ # ---- VERSION 15: lists lent to a callee (D-110)
+ "lent: in the caller's memory": (("formal",), ("default: if (gw_bad || gw_e[gw_i[2]] > d.mem_bytes) stop", "default: if (1'b0) stop")),
+ "lent: a long list": (("cocotb", "gates"), ("gw_bad        <= gw_len[38:32] != 0;", "gw_bad        <= 0;")),
+ "lent: its unit": (("cocotb", "gates"), ("(gw_i[2] ? g_ent[30:28] : g_ent[58:56])", "g_ent[58:56]")),
+ "lent: none of the call before": (("formal",), ("                    for (int k = 0; k < 2; k++) begin gw_p[k] <= '0; gw_e[k] <= '0; end\n                    us <= U_G2;",
+                                                 "                    us <= U_G2;")),
+ "lent: past its end": (("cocotb", "gates"), ("(bk_lent && 34'(bk_lp) + 34'(bk_se) > 34'(bk_le))", "1'b0")),
+ "lent: which list": (("cocotb", "gates"), ("bk_le   <= ik[0] ? lw_e1[cur] : lw_e0[cur];", "bk_le   <= lw_e0[cur];"),
+                                            ("bk_lp   <= ik[0] ? lw_p1[cur] : lw_p0[cur];", "bk_lp   <= lw_p0[cur];")),
+ "lent: the fence": (("formal",), ("bk_live && ma_off >= {1'b0, bk_lp[31:2], 2'b00} && ma_off < bk_le :", "bk_live :"),
+                                  ("(bk_lent && 34'(bk_lp) + 34'(bk_se) > 34'(bk_le))", "1'b0")),
+ "lent: while the caller waits": (("formal",), ("            bk_live <= g_live;", "            bk_live <= cl_v[cur];")),
+ "lent: this callee's caller": (("formal",), ("st_b[cl_from[cur]] == S_CALLING && cl_to[cl_from[cur]] == cur;\n    wire g_back", "st_b[cl_from[cur]] == S_CALLING;\n    wire g_back")),
+ "lent: the host's when the caller stops": (("cocotb", "gates"), ("if (ln_rd && !bk_live) lent_host();\n                        else if", "if")),
+# ---- VERSION 13: calls through gates (R4 step A, D-105)
  "gate: beyond the program's": (("formal",), ("wire ta_ok = us == U_G0 ? a.hc_idx < d.n_gates : ta_off < d.table_len;",
                                               "wire ta_ok = us == U_G0 ? 1'b1 : ta_off < d.table_len;"),
                                              ("if (us == U_G0 && a.hc_idx < d.n_gates) begin", "if (us == U_G0) begin")),
  "gate: gates beyond the pool": (("formal",), ("        return (33'(v) > room) ? 6'(room) : v;", "        return v;")),
  "gate: no gate":    (("formal",), ("U_G2: if (g_ent[63] && 16'(g_ent[51:48])", "U_G2: if (16'(g_ent[51:48])")),
- "gate: arguments":  (("cocotb", "gates"), ("U_G2: if (g_ent[63] && 16'(g_ent[51:48]) == a.hc_nargs) us <= U_GA;",
-                                            "U_G2: if (g_ent[63]) us <= U_GA;")),
+ "gate: arguments":  (("cocotb", "gates"), ("U_G2: if (g_ent[63] && 16'(g_ent[51:48]) == a.hc_nargs &&", "U_G2: if (g_ent[63] &&")),
  "gate: another tag": (("formal",), ("g_m[c] <= open_b[c] && tag_b[c] == g_ent[47:32] && dom_b[c] == dom_b[cur];",
                                      "g_m[c] <= open_b[c] && dom_b[c] == dom_b[cur];")),
  "gate: another domain": (("formal",), ("g_m[c] <= open_b[c] && tag_b[c] == g_ent[47:32] && dom_b[c] == dom_b[cur];",
@@ -97,8 +119,7 @@ M = {
                                                    "CMD_OPEN: if (!h_ctx_busy) begin")),
  "gate: the callee's stack": (("cocotb", "gates"), ("U_GW: if (a.sp >= d.stack_limit) trap(TRAP_STACK_OVERFLOW);",
                                             "U_GW: if (1'b0) trap(TRAP_STACK_OVERFLOW);")),
- "gate: return to a caller that waits": (("formal",), ("wire g_back  = cl_v[cur] && st_b[cl_from[cur]] == S_CALLING &&",
-                                                       "wire g_back  = cl_v[cur] &&")),
+ "gate: return to a caller that waits": (("formal",), ("wire g_back  = g_live &&", "wire g_back  = cl_v[cur] &&")),
  "gate: return to another domain": (("formal",), ("                   dom_b[cl_from[cur]] == dom_b[cur] &&\n", "")),
  "gate: results":    (("cocotb", "gates"), ("a.sp == SW'(cl_nr[cur]) && may_load", "may_load")),
  "gate: the callee stops": (("formal",), ("if (st_b[c] == S_CALLING && !o_run[cl_to[c]]) st_b[c] <= S_HOSTCALL;", "")),
@@ -232,7 +253,7 @@ def sh(cmd, cwd, env=None, timeout=3600, stop=None) -> tuple[int | None, str]:
     t.start()
     try:
         if not done.wait(timeout):
-            raise Timeout
+            raise Timeout("".join(lines[-200:]))    # (what it did last)
     except BaseException:
         kill_session(p.pid)
         p.wait()
@@ -247,8 +268,11 @@ def sh(cmd, cwd, env=None, timeout=3600, stop=None) -> tuple[int | None, str]:
 def run(how) -> str:
     try:
         return check(how)
-    except Timeout:
-        return "FAILED otherwise: timed out (a hang the catcher does not report)"
+    except Timeout as e:
+        log = ROOT / "build" / "mutant-timeout.log"
+        log.parent.mkdir(exist_ok=True)
+        log.write_text(str(e))
+        return f"FAILED otherwise: timed out (a hang the catcher does not report); its last lines: {log}"
 
 
 def check(how) -> str:
@@ -257,6 +281,7 @@ def check(how) -> str:
         # means the proof cannot pass: stop there, as the solver may take long to
         # finish the other half
         _, out = sh(["sby", "-f", "wpu_core.sby", "prove"], ROOT / "formal",
+                    timeout=4 * 3600,       # (minutes alone, over an hour on a busy host)
                     stop=r"Assert failed in wpu_core:")
         if "DONE (PASS" in out:
             return "SURVIVED"

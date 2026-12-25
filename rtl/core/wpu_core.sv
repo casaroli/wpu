@@ -121,8 +121,9 @@ module wpu_core
     localparam logic [3:0] S_READY = 4'd0, S_RUNNING = 4'd1, S_DONE = 4'd2,
                            S_TRAPPED = 4'd3, S_HOSTCALL = 4'd4, S_HALTED = 4'd5,
                            S_PREEMPTED = 4'd6, S_WAITING = 4'd7, S_CALLING = 4'd8;
-    // host-call kinds (HC_KIND): an import, memory.grow, the rest of a notify (D-076)
-    localparam logic [1:0] HC_IMPORT = 2'd0, HC_GROW = 2'd1, HC_NOTIFY = 2'd2;
+    // host-call kinds (HC_KIND): an import, memory.grow, the rest of a notify (D-076), the
+    // rest of a LENT_COPY whose caller does not wait in CALLING (any more)
+    localparam logic [1:0] HC_IMPORT = 2'd0, HC_GROW = 2'd1, HC_NOTIFY = 2'd2, HC_LENT = 2'd3;
     // ATOM class: op = {kind[5:3], i64[2], log2 size[1:0]} (isa.md, D-075)
     localparam logic [2:0] AK_LOAD = 3'd0, AK_STORE = 3'd1, AK_CMPXCHG = 3'd2,
                            AK_WAIT = 3'd3, AK_NOTIFY = 3'd4, AK_FENCE = 3'd5;
@@ -205,7 +206,10 @@ module wpu_core
         R_IMG = 8'hEC,                  // the context's image in the window (VERSION 12)
         // VERSION 13 (D-105): GATES: how many gates follow the context's table in its
         // region of the table pool, one an import from import 0 on. A gate: [31:0] the
-        // callee's entry, [47:32] its tag, [51:48] the arguments, [63] valid. LINK: [31:16]
+        // callee's entry ([23:0]), [47:32] its tag, [51:48] the arguments, [63] valid; two
+        // windows of the caller's memory it lends (VERSION 15), {[58:56], [55:52]} and
+        // {[30:28], [27:24]}: 1 + the argument that is the window's address (0: none),
+        // the next one is its length, in units of 1 << [58:56] bytes. LINK: [31:16]
         // the context's tag (rw); read: [0] open, [1] entered through a gate and not
         // returned to its caller, [11:8] that caller
         R_GATES = 8'hF0, R_LINK = 8'hF4;
@@ -297,6 +301,13 @@ module wpu_core
     logic [CW-1:0] cl_from [NCTX];
     logic [CW-1:0] cl_to   [NCTX];
     logic [31:0]   calls;
+    // the windows a call lends its callee (VERSION 15): the caller's memory base, and
+    // the start and end of each in that memory. Checked against the caller's memory as
+    // the call is made; read only while the caller waits in CALLING, which keeps its
+    // memory where it is.
+    logic [MEM_AW-1:0] lw_b  [NCTX];
+    logic [31:0]       lw_p0 [NCTX], lw_p1 [NCTX];
+    logic [32:0]       lw_e0 [NCTX], lw_e1 [NCTX];
     // wait/notify (R2, D-076). A WAITING context waits on the word at wt_pa (an offset
     // in the DDR window: physical, so a notify matches only waiters in its own memory
     // region). w_old[i][j]: i started waiting before j (notify wakes the oldest first).
@@ -408,8 +419,11 @@ module wpu_core
         U_AA, U_NTF, U_APUSH,               // atomics (R2): address, notify, push
         // calls through a gate (VERSION 13): read the gate (G0, G1), match its tag (G2),
         // take the arguments (G0 .. GA), enter the callee (GC), put them on its stack
-        // (GW); GR: back to the caller
-        U_G0, U_G1, U_G2, U_GA, U_GC, U_GW, U_GR,
+        // (GW); GR: back to the caller. GL: the windows it lends
+        U_G0, U_G1, U_G2, U_GA, U_GL, U_GC, U_GW, U_GR,
+        // a piece of a memory copy or fill (VERSION 15): the ends (B0), the checks and
+        // the piece (B1, B2), read its source (BR), write it (BW), the rest (BE)
+        U_B0, U_B1, U_B2, U_BR, U_BW, U_BE,
         U_SWITCH
     } ustate_t;
     ustate_t us;
@@ -476,8 +490,47 @@ module wpu_core
                             16'(g_i) < a.hc_nargs;
     logic [NCTX-1:0] g_m;               // open contexts with the gate's tag, of cur's domain
     logic [CW-1:0] g_to;                // the callee
+    // the windows it lends: which argument (+ 1), its unit, address, length and end
+    wire  [3:0]    gw_a0 = g_ent[55:52], gw_a1 = g_ent[27:24];
+    logic [31:0]   gw_p [2], gw_n;
+    logic [32:0]   gw_e [2];
+    logic          gw_bad;
+    logic [2:0]    gw_i;                // [2] which window, [1:0] the step
+    wire  [3:0]    gw_a   = gw_i[2] ? gw_a1 : gw_a0;
+    wire  [38:0]   gw_len = 39'(gw_n) << (gw_i[2] ? g_ent[30:28] : g_ent[58:56]);
     // br_table
     logic [35:0]   bt_ent;
+    // memory.copy and memory.fill (VERSION 15, D-106): an execution moves one piece, at
+    // most a line of the destination, and leaves the operands of the rest on the stack;
+    // a copy to a higher address goes from the end down. The operands: the destination
+    // bk_d, the source (the value of a fill) p1, the length p0. A piece's source goes
+    // through g_buf, shifted to the destination's place in a word, so that a piece may
+    // overlap its own source.
+    logic [31:0]   bk_d;
+    logic [32:0]   bk_de, bk_se;        // the ends of destination and source
+    logic          bk_down, bk_last;    // from the end down; the piece is the last one
+    logic [6:0]    bk_m;                // its bytes; its destination is ea
+    logic [32:0]   bk_a;                // the next word's address
+    logic [1:0]    bk_r;                // the source's place in a word
+    logic [31:0]   bk_nd, bk_ns, bk_nn; // the operands of the rest
+    logic [1:0]    bk_w;                // the next of them to go on the stack
+    logic [4:0]    bk_i;                // the next word
+    logic [31:0]   bk_prev;             // the source word before the one arriving
+    wire           bk_fill = opc == OPC_MEMORY_FILL;
+    wire           bk_lent = opc == OPC_LENT_COPY;
+    logic          bk_live;             // the caller waits in CALLING (in the last cycle)
+    logic [MEM_AW-1:0] bk_lb;           // the window: its base, start, end
+    logic [31:0]   bk_lp;
+    logic [32:0]   bk_le, bk_la;        // the source's address in the caller's memory
+    wire           ln_rd = us == U_BR && bk_lent;       // the core reads the window
+    wire  [4:0]    bk_dw   = 5'((7'(ea[1:0]) + bk_m + 7'd3) >> 2);     // words written
+    wire  [4:0]    bk_sw   = 5'((7'(bk_r) + bk_m + 7'd3) >> 2);        // words read
+    wire           bk_off  = bk_r > ea[1:0];   // the first word written needs two read
+    wire  [1:0]    bk_sh   = bk_r - ea[1:0];
+    wire  [1:0]    bk_end  = ea[1:0] + bk_m[1:0] - 2'd1;                // the last byte's place
+    // (a lent piece may still be the host's while it is read: its operands stay)
+    wire           bk_sreq = ((us == U_BR && !bk_lent) || us == U_BW || us == U_BE) && !bk_last && bk_w != 2'd3;
+    logic [31:0]   bk_word;             // the word for g_buf
     // multiplier (pipelined: inputs, product, 2 more stages, so DSP48 cascades meet timing)
     logic [63:0]   mul_a, mul_b, mul_s0, mul_s1, mul_s2;
     logic [2:0]    mul_cnt;
@@ -528,7 +581,9 @@ module wpu_core
     wire ga_ok = ga_off < d.n_globals;
     // (a gate is after the table: U_G0 alone reads there)
     wire ta_ok = us == U_G0 ? a.hc_idx < d.n_gates : ta_off < d.table_len;
-    wire ma_ok = ma_off < d.mem_bytes;
+    // (the source of a LENT_COPY: the window, in the memory of the caller)
+    wire ma_ok = ln_rd ? bk_live && ma_off >= {1'b0, bk_lp[31:2], 2'b00} && ma_off < bk_le :
+                         ma_off < d.mem_bytes;
     wire fence_hit = (ca0_req && !ca0_ok) || (ca1_req && !ca1_ok) || (sa_req && !sa_ok) || (sr_req && !sr_ok) || (ka_req && !ka_ok) ||
                      (ga_req && !ga_ok) || (ta_req && !ta_ok) || (ma_req && !ma_ok);
 
@@ -539,7 +594,7 @@ module wpu_core
     wire [CSTACK_AW-1:0]  cs_phys   = d.cstack_base + CSTACK_AW'(ka_off);
     wire [GLOBALS_AW-1:0] gl_phys   = d.globals_base + GLOBALS_AW'(ga_off);
     wire [TABLE_AW-1:0]   tb_phys   = d.table_base + TABLE_AW'(ta_off);
-    wire [MEM_AW-1:0]     mm_phys   = d.mem_base + MEM_AW'(ma_off);
+    wire [MEM_AW-1:0]     mm_phys   = (ln_rd ? bk_lb : d.mem_base) + MEM_AW'(ma_off);
 
     logic            m_stall;           // the memory cache holds the core this cycle
     logic            i_stall;           // the instruction cache holds the core
@@ -826,7 +881,20 @@ module wpu_core
     wire [63:0] nos = fw_v ? fw_d : stk_rdata;   // in U_X: stack[sp - 2] or the local
     wire [63:0] alu_y = alu(icls, iop, alu_unary ? tos : nos, alu_unary ? 64'd0 : tos);
 
-    always_ff @(posedge clk) if (g_q && !stall) g_buf[g_qi] <= stk_rdata;
+    // the source word that arrives and the one before it, shifted
+    always_comb case (bk_sh)
+        2'd0: bk_word = mm_rdata;
+        2'd1: bk_word = {mm_rdata[7:0], bk_prev[31:8]};
+        2'd2: bk_word = {mm_rdata[15:0], bk_prev[31:16]};
+        2'd3: bk_word = {mm_rdata[23:0], bk_prev[31:24]};
+    endcase
+    wire       bk_g  = us == U_BR && bk_i > 5'(bk_off);
+    wire [3:0] bk_gi = 4'(bk_i - 5'd1 - 5'(bk_off));
+    wire [63:0] g_out = g_buf[us == U_BW ? bk_i[3:0] : us != U_GL ? g_i :
+                              gw_i[0] ? gw_a : gw_a - 4'd1];
+    always_ff @(posedge clk)
+        if ((g_q || bk_g) && !stall)
+            g_buf[bk_g ? bk_gi : g_qi] <= {stk_rdata[63:32], bk_g ? bk_word : stk_rdata[31:0]};
 
     always_ff @(posedge clk) begin
         mul_a  <= p1;              // the low bits of a product depend only on the low bits
@@ -906,7 +974,8 @@ module wpu_core
     // the callee may return to its caller now: that still waits for it, is of its domain
     // still (the host may give a WAITING context another), and gets as many results as
     // it expects
-    wire g_back  = cl_v[cur] && st_b[cl_from[cur]] == S_CALLING && cl_to[cl_from[cur]] == cur &&
+    wire g_live  = cl_v[cur] && st_b[cl_from[cur]] == S_CALLING && cl_to[cl_from[cur]] == cur;
+    wire g_back  = g_live &&
                    dom_b[cl_from[cur]] == dom_b[cur] &&
                    a.sp == SW'(cl_nr[cur]) && may_load[cl_from[cur]];
     logic others_running;
@@ -930,7 +999,7 @@ module wpu_core
                 bp_hit = 1; bp_idx = 4'(i);
             end
     end
-    function automatic logic [4:0] wp_match(input logic [32:0] e, input logic [3:0] size,
+    function automatic logic [4:0] wp_match(input logic [32:0] e, input logic [6:0] size,
                                             input logic store);
         logic [33:0] last;
         logic [4:0]  r;
@@ -1149,7 +1218,7 @@ module wpu_core
         for (int c = 0; c < NCTX; c++) states[4*c +: 4] = st_b[c];
         case (o)
             G_ID:          return 32'h5750_5531;          // "WPU1"
-            G_VERSION:     return 32'd14;  // FEATURES (D-107); 13: calls through gates (D-105); 12: save engine, PORT_DOM (D-093)
+            G_VERSION:     return 32'd15;  // copy and fill (D-106); 14: FEATURES (D-107); 13: calls through gates (D-105); 12: save engine, PORT_DOM (D-093)
             G_PORT_DOM:    return {23'd0, pd_miss, 4'd0, port_dom};
             G_CALLS:       return calls;
             G_FEATURES:    return {31'd0, FPU};
@@ -1337,6 +1406,8 @@ module wpu_core
         if (h_grow)
             for (int c = 0; c < NCTX; c++)
                 if (mb_base[c] == g_base && g_bytes > mb_bytes[c]) mb_bytes[c] <= g_bytes;
+        // (nothing else is reset: whatever the registers held, the base is of a word)
+        if (!rst_n) for (int c = 0; c < NCTX; c++) mb_base[c][1:0] <= 2'b00;
     end
 
 `ifndef SYNTHESIS
@@ -1399,6 +1470,7 @@ module wpu_core
                     default: ;
                 endcase
             CLS_RMW:   x_pops = 2;
+            CLS_BLK:   x_pops = 2'd3;
             default: begin   // CLS_CTRL
                 case (opc)
                     OPC_NOP:  x_simple = 1;
@@ -1607,8 +1679,9 @@ module wpu_core
                     if (!x_uf && icls == CLS_CTRL && opc == OPC_SELECT) begin
                         sa_req = 1; sa_off = a.sp - SW'(3);
                     end
-                    // cmpxchg, wait: the address is the third operand
-                    if (!x_uf && a_three && a.sp >= SW'(3) && a.sp - SW'(3) < d.stack_limit) begin
+                    // cmpxchg, wait: the address is the third operand (copy, fill: the
+                    // destination)
+                    if (!x_uf && (a_three || icls == CLS_BLK) && a.sp >= SW'(3) && a.sp - SW'(3) < d.stack_limit) begin
                         sa_req = 1; sa_off = a.sp - SW'(3);
                     end
                     if (x_cf) fetch({1'b0, ib});
@@ -1672,7 +1745,16 @@ module wpu_core
                     if (g_take) begin sa_req = 1; sa_off = a.sp + SW'(g_i); end
                 end
                 U_GW: if (a.sp < d.stack_limit) begin
-                    sa_req = 1; sa_we = 1; sa_off = a.sp; sa_wdata = g_buf[g_i];
+                    sa_req = 1; sa_we = 1; sa_off = a.sp; sa_wdata = g_out;
+                end
+                U_BR: if (bk_i < bk_sw && (!bk_lent || bk_live)) begin
+                    ma_req = 1; ma_off = {bk_a[32:2], 2'b00};
+                end
+                U_BW: begin
+                    ma_req = 1; ma_off = {bk_a[32:2], 2'b00};
+                    ma_we = (bk_i == 0 ? 4'hF << ea[1:0] : 4'hF) &
+                            (bk_i + 5'd1 == bk_dw ? 4'hF >> (2'd3 - bk_end) : 4'hF);
+                    ma_wdata = bk_fill ? {4{p1[7:0]}} : g_out[31:0];
                 end
                 U_CF0: if (c_target[1:0] == 0 && {1'b0, c_target} + 33'd8 <= {1'b0, d.code_len})
                     fetch({1'b0, c_target});
@@ -1682,6 +1764,11 @@ module wpu_core
                 end
                 default: ;
             endcase
+            // the operands of a copy's or fill's rest, while its piece moves
+            if (bk_sreq) begin
+                sa_req = 1; sa_we = 1; sa_off = a.sp + SW'(bk_w);
+                sa_wdata = {32'd0, bk_w == 2'd0 ? bk_nd : bk_w == 2'd1 ? bk_ns : bk_nn};
+            end
         end
     end
 
@@ -1967,6 +2054,16 @@ module wpu_core
         us      <= U_MW;
     endtask
 
+    // a LENT_COPY without its caller in CALLING: the host does what is left of it. The
+    // operands are at stack[sp] and above it, as a host call's arguments
+    task automatic lent_host();
+        a.hc_kind  <= HC_LENT;
+        a.hc_idx   <= 6'(ik);
+        a.hc_nargs <= 16'd3;
+        a.hc_nres  <= '0;
+        stop(S_HOSTCALL, 8'd0);
+    endtask
+
     // an atomic that read `old` (zero-extended): read-modify-write, cmpxchg or wait
     task automatic a_done(input logic [63:0] old);
         logic [63:0] sm, nw;
@@ -2071,6 +2168,7 @@ module wpu_core
                 // complete a host call: the instruction is HOSTCALL, MEMORY_GROW or
                 // MEMORY_ATOMIC_NOTIFY (the manager's part of a notify)
                 w0      <= {20'd0, abank[n].hc_kind == HC_NOTIFY ? OPC_MEMORY_ATOMIC_NOTIFY :
+                                   abank[n].hc_kind == HC_LENT ? OPC_LENT_COPY :
                                    abank[n].hc_kind == HC_GROW ? OPC_MEMORY_GROW : OPC_HOSTCALL,
                             LEN_64};
                 next_pc <= abank[n].pc + 32'd8;
@@ -2097,7 +2195,9 @@ module wpu_core
                 open_b[c] <= 0; tag_b[c] <= '0; cl_v[c] <= 0; cl_nr[c] <= 0;
                 cl_from[c] <= '0; cl_to[c] <= '0;
             end
-            calls <= '0; g_ent <= '0; g_i <= '0; g_qi <= '0; g_q <= 0; g_m <= '0; g_to <= '0;
+            calls <= '0; g_ent <= '0; gw_i <= '0; gw_n <= '0; gw_bad <= 0; bk_live <= 0;
+            for (int k = 0; k < 2; k++) begin gw_p[k] <= '0; gw_e[k] <= '0; end
+            g_i <= '0; g_qi <= '0; g_q <= 0; g_m <= '0; g_to <= '0;
             cycles <= '0; quantum <= 32'd64; q_cnt <= '0; fence_cnt <= '0; switches <= '0;
             for (int c = 0; c < NCTX; c++) begin
                 fx_addr[c] <= '0; fx_len[c] <= '0; fx_base[c] <= '0; fx_dom[c] <= '0;
@@ -2437,6 +2537,7 @@ module wpu_core
                 if (st_b[c] == S_CALLING && !o_run[cl_to[c]]) st_b[c] <= S_HOSTCALL;
             for (int c = 0; c < NCTX; c++)
                 g_m[c] <= open_b[c] && tag_b[c] == g_ent[47:32] && dom_b[c] == dom_b[cur];
+            bk_live <= g_live;
             // the arguments of a call through a gate, one a cycle
             if (!stall) begin
                 g_q  <= g_take;
@@ -2585,7 +2686,7 @@ module wpu_core
                                 addr = (icls == CLS_LOAD) ? tos : nos;
                                 e  = {1'b0, addr[31:0]} + {1'b0, ib};
                                 sz = 4'd1 << iop[1:0];
-                                wm = wp_match(e, sz, icls == CLS_STORE);
+                                wm = wp_match(e, 7'(sz), icls == CLS_STORE);
                                 ea      <= e;
                                 msize   <= sz;
                                 mi      <= 0;
@@ -2610,6 +2711,7 @@ module wpu_core
                                     us <= (icls == CLS_LOAD) ? U_MR : U_MW;
                             end
                             CLS_ATOM, CLS_RMW: us <= U_AA;  // (fence is simple)
+                            CLS_BLK: us <= U_B0;
                             default: begin   // CLS_CTRL
                                 case (opc)
                                     OPC_BR:        branch(ik, ia, ib, a.sp);
@@ -2731,8 +2833,8 @@ module wpu_core
                     ad = a_three ? stk_rdata[31:0] : a_ld ? p0[31:0] : p1[31:0];
                     e  = {1'b0, ad} + {1'b0, ib};
                     sz = 4'd1 << iop[1:0];              // notify: 4 bytes
-                    wl = wp_match(e, sz, 1'b0);
-                    ws = wp_match(e, sz, 1'b1);
+                    wl = wp_match(e, 7'(sz), 1'b0);
+                    ws = wp_match(e, 7'(sz), 1'b1);
                     // watchpoints: loads by atomic loads, read-modify-write and cmpxchg;
                     // stores by atomic stores and both of those (not wait and notify)
                     wm = 5'd0;
@@ -2792,6 +2894,77 @@ module wpu_core
                     end
                 end
                 U_APUSH: push_retire(pv, RT_F);
+
+                // ---------------------------------------- memory.copy, memory.fill (D-106)
+                U_B0: begin
+                    bk_d    <= stk_rdata[31:0];
+                    bk_de   <= {1'b0, stk_rdata[31:0]} + {1'b0, p0[31:0]};
+                    bk_se   <= {1'b0, p1[31:0]} + {1'b0, p0[31:0]};
+                    bk_down <= !bk_fill && !bk_lent && stk_rdata[31:0] > p1[31:0];
+                    bk_lb   <= lw_b[cur];
+                    bk_lp   <= ik[0] ? lw_p1[cur] : lw_p0[cur];
+                    bk_le   <= ik[0] ? lw_e1[cur] : lw_e0[cur];
+                    us      <= U_B1;
+                end
+                // all that is left is checked, whatever the piece; its length: to the end
+                // of the destination's line, or from the start of its last one
+                U_B1: begin
+                    logic [6:0] room;
+                    room    = bk_down ? 7'(6'(bk_de[5:0] - 6'd1)) + 7'd1 : 7'd64 - 7'(bk_d[5:0]);
+                    bk_last <= p0[31:0] <= 32'(room);
+                    bk_m    <= p0[31:0] <= 32'(room) ? p0[6:0] : room;
+                    tr_ret  <= 1;
+                    bk_la   <= {1'b0, bk_lp} + {1'b0, p1[31:0]};
+                    if (bk_lent && (!bk_live || ik[3:1] != 0)) lent_host();
+                    else if (bk_de > d.mem_bytes || (!bk_fill && !bk_lent && bk_se > d.mem_bytes) ||
+                             (bk_lent && 34'(bk_lp) + 34'(bk_se) > 34'(bk_le)))
+                        trap(TRAP_OOB_MEMORY);
+                    else us <= p0[31:0] == 0 ? U_TR : U_B2;
+                end
+                U_B2: begin
+                    logic [32:0] x, y;
+                    x = bk_down ? bk_de - 33'(bk_m) : {1'b0, bk_d} + 33'(bk_m);
+                    y = bk_down ? bk_se - 33'(bk_m) : {1'b0, p1[31:0]} + 33'(bk_m);
+                    ea    <= bk_down ? x : {1'b0, bk_d};
+                    bk_nd <= bk_down ? bk_d : x[31:0];
+                    bk_ns <= bk_down || bk_fill ? p1[31:0] : y[31:0];
+                    bk_nn <= p0[31:0] - 32'(bk_m);
+                    bk_a  <= bk_fill ? {1'b0, bk_d} : bk_lent ? bk_la : bk_down ? y : {1'b0, p1[31:0]};
+                    bk_r  <= bk_lent ? bk_la[1:0] : bk_down ? y[1:0] : p1[1:0];
+                    bk_i  <= '0;
+                    bk_w  <= '0;
+                    msize <= '0;                    // the commit record: where, no value
+                    us    <= bk_fill ? U_BW : U_BR;
+                end
+                // word bk_i is requested while the one before it arrives
+                U_BR, U_BW: begin
+                    logic [4:0] wm;
+                    wm = wp_match(bk_a, bk_m, us == U_BW);
+                    if (bk_i == 0 && wm[4] && !ln_rd) begin wp_pend <= 1; wp_idx <= wm[3:0]; end
+                    if (bk_sreq) bk_w <= bk_w + 1'b1;
+                    bk_a    <= bk_a + 33'd4;
+                    bk_i    <= bk_i + 1'b1;
+                    bk_prev <= mm_rdata;
+                    if (us == U_BR) begin
+                        // the caller does not wait in CALLING any more: nothing is written
+                        // yet, so the host may do it
+                        if (ln_rd && !bk_live) lent_host();
+                        else if (bk_i == bk_dw + 5'(bk_off)) begin
+                            bk_i <= '0; bk_a <= ea; us <= U_BW;
+                        end
+                    end else if (bk_i + 5'd1 == bk_dw) begin
+                        st_valid <= 1;
+                        us       <= bk_last ? U_TR : U_BE;
+                    end
+                end
+                // the rest: the same instruction again, with its operands on the stack
+                U_BE: if (bk_sreq) bk_w <= bk_w + 1'b1;
+                else begin
+                    a.sp <= a.sp + SW'(3);
+                    tos  <= {32'd0, bk_nn};
+                    dl_w <= {ib, w0};
+                    retire(a.pc, a.sp + SW'(3), 1'b1, {32'd0, bk_nn}, RT_DL);
+                end
 
                 // ---------------------------------------- reload tos, then retire or fetch
                 U_TR:  us <= U_TRW;
@@ -2928,13 +3101,39 @@ module wpu_core
                 U_G0: if (a.hc_idx < d.n_gates && a.hc_nargs < 16'd16 && a.hc_nres <= 4'd1)
                           us <= U_G1;
                       else stop(S_HOSTCALL, 8'd0);
-                U_G1: begin g_ent <= tb_rdata; us <= U_G2; end
-                U_G2: if (g_ent[63] && 16'(g_ent[51:48]) == a.hc_nargs) us <= U_GA;
+                U_G1: begin
+                    g_ent <= tb_rdata;
+                    for (int k = 0; k < 2; k++) begin gw_p[k] <= '0; gw_e[k] <= '0; end
+                    us <= U_G2;
+                end
+                U_G2: if (g_ent[63] && 16'(g_ent[51:48]) == a.hc_nargs &&
+                          (gw_a0 == 0 || gw_a0 < g_ent[51:48]) && (gw_a1 == 0 || gw_a1 < g_ent[51:48]))
+                          us <= U_GA;
                       else stop(S_HOSTCALL, 8'd0);
                 U_GA: begin
                     for (int c = NCTX - 1; c >= 0; c--) if (g_m[c]) g_to <= CW'(c);
                     if (g_m == '0) stop(S_HOSTCALL, 8'd0);
-                    else if (16'(g_i) == a.hc_nargs) us <= U_GC;    // (the last arrives now)
+                    else if (16'(g_i) == a.hc_nargs)                // (the last arrives now)
+                        us <= (gw_a0 != 0 || gw_a1 != 0) ? U_GL : U_GC;
+                    gw_i <= '0;
+                end
+                // the windows, from the arguments in g_buf: each within the caller's
+                // memory, or the call is the host's (none: empty, from 0)
+                U_GL: begin
+                    gw_i <= gw_i + 1'b1;
+                    if (gw_a == 0) begin
+                        gw_i <= 3'd4;
+                        if (gw_i[2]) us <= U_GC;
+                    end else case (gw_i[1:0])
+                        2'd0: gw_p[gw_i[2]] <= g_out[31:0];
+                        2'd1: gw_n <= g_out[31:0];
+                        2'd2: begin
+                            gw_e[gw_i[2]] <= {1'b0, gw_p[gw_i[2]]} + {1'b0, gw_len[31:0]};
+                            gw_bad        <= gw_len[38:32] != 0;
+                        end
+                        default: if (gw_bad || gw_e[gw_i[2]] > d.mem_bytes) stop(S_HOSTCALL, 8'd0);
+                                 else if (gw_i[2]) us <= U_GC;
+                    endcase
                 end
                 // enter the callee: a new call of the gate's entry on an empty stack, as
                 // an INVOKE; the caller waits in CALLING. The quantum goes on: programs
@@ -2952,6 +3151,9 @@ module wpu_core
                     cl_v[g_to]    <= 1;
                     cl_from[g_to] <= cur;
                     cl_nr[g_to]   <= a.hc_nres[0];
+                    lw_b[g_to]    <= d.mem_base;
+                    lw_p0[g_to]   <= gw_p[0]; lw_e0[g_to] <= gw_e[0];
+                    lw_p1[g_to]   <= gw_p[1]; lw_e1[g_to] <= gw_e[1];
                     calls         <= calls + 1;
                     load();
                     q_cnt    <= q_cnt;
@@ -2962,7 +3164,7 @@ module wpu_core
                     a.sig    <= '0;
                     a.pc     <= HOST_RET;               // traps during the call report pc -1
                     g_i      <= '0;
-                    c_target <= g_ent[31:0];
+                    c_target <= {8'd0, g_ent[23:0]};
                     c_ret    <= HOST_RET;
                     c_invoke <= 1;
                     c_tail   <= 0;

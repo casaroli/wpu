@@ -141,12 +141,13 @@ pub const S_CALLING: u32 = 8;
 pub const HC_IMPORT: u32 = 0;
 pub const HC_GROW: u32 = 1;
 pub const HC_NOTIFY: u32 = 2;
+pub const HC_LENT: u32 = 3;
 pub const CTRL_STEP: u32 = 1;
 pub const CTRL_FUEL: u32 = 2;
 pub const CTRL_STOP: u32 = 4;
 pub const CTRL_YIELD: u32 = 8;
 pub const CORE_ID: u32 = 0x57505531;
-pub const VERSION: u32 = 14;
+pub const VERSION: u32 = 15;
 
 /// trap codes (sw/wpu/isa.py Trap)
 pub mod trap {

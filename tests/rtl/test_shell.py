@@ -15,8 +15,10 @@ Environment:
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -32,6 +34,8 @@ from wpu.device import Transport  # noqa: E402
 
 BUILD = ROOT / "build" / "sim" / "shell"
 CORPUS = Path(os.environ.get("WPU_CORPUS", ROOT / "build" / "corpus" / "m1.pkl"))
+PART = 500                                      # calls of a record replayed in one context
+PAGES = 64                                      # memory a record may have (a page is read back in 40 s)
 BUILD_ID = 0x5157_0001
 BOARD = {"NCTX": 8, "CODE_AW": 23, "STACK_AW": 15, "CSTACK_AW": 12, "GLOBALS_AW": 10,   # D-088
          "TABLE_AW": 12, "MEM_AW": 26}
@@ -189,6 +193,7 @@ async def shell_corpus(dut):
     from tests.common.record import load
     from tests.common.simcore import run_jobs
     from wpu.device import ReplayStats, Wpu, replay
+    from wpu.image import Image
     t = await _setup(dut)
     every = int(os.environ.get("WPU_SHELL_EVERY", "6"))
     lanes = int(os.environ.get("WPU_SHELL_LANES", "2"))
@@ -197,16 +202,31 @@ async def shell_corpus(dut):
         recs = recs[:int(os.environ["WPU_SHELL_LIMIT"])]
     wpu = (await run_jobs([lambda: Wpu(t)]))[0]
     devs = (await run_jobs([lambda: wpu.carve(lanes)]))[0]
+    for d in devs:
+        d.caps["MEM_MAX"] = min(d.caps["MEM_MAX"], PAGES << 16)
+    # a record of very many calls in parts, each from a new context (the model runs the
+    # same part): one lane would work on it long after the others are done
+    parts = []
+    for rec in recs:
+        n = len(rec.calls)
+        whole = n <= PART or rec.host_log or Image.from_bytes(rec.image).start is not None
+        parts += [rec] if whole else [dataclasses.replace(rec, calls=rec.calls[i:i + PART]) for i in range(0, n, PART)]
+    todo = iter(enumerate(parts))               # (a lane takes the next one when it is free)
+    lock = threading.Lock()
     stats = [ReplayStats() for _ in devs]
     t0 = time.monotonic()
 
     def lane(k):
         def f():
-            for i, rec in enumerate(recs[k::lanes]):
-                replay(devs[k], rec, stats[k])
-                if k == 0 and i % 25 == 0:
-                    dut._log.info(f"lane 0: {i}/{len(recs) // lanes} {rec.name}: "
-                                  f"{stats[k].calls} calls, {time.monotonic() - t0:.0f} s")
+            while True:
+                with lock:
+                    i, rec = next(todo, (0, None))
+                if rec is None:
+                    return
+                if i % 25 == 0:
+                    dut._log.info(f"lane {k}: {i}/{len(parts)} {rec.name}: "
+                                  f"{sum(s.calls for s in stats)} calls, {time.monotonic() - t0:.0f} s")
+                replay(devs[k], rec, stats[k], check_memory=256)
         return f
     await run_jobs([lane(k) for k in range(lanes)])
     st = ReplayStats()

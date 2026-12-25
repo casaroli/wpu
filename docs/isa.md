@@ -58,7 +58,12 @@ The class field selects the functional unit, and inside the integer units the
 | 4 `CMP` | integer comparisons | `op[5]` = 64-bit; `op[4:0]` in Wasm order (eqz, eq, ne, lt_s, …) |
 | 5 `ALU` | integer arithmetic and logic | `op[5]` = 64-bit; `op[4:0]` in Wasm order (clz, ctz, popcnt, add, …) |
 | 6 `CONV` | width conversions, sign extension | enumerated |
-| 7–15 | reserved | floats (compare, arithmetic, convert), **fused operations** (D-006), extensions |
+| 7 `FLT` | float arithmetic and comparisons (D-064) | `op[5]` = f64; `op[4:0]` enumerated |
+| 8 `FCV` | float conversions | enumerated |
+| 9 `ATOM` | atomic loads, stores, compare-exchange, wait, notify, fence (D-075) | `op[5:3]` = kind, `op[2]` = 64-bit, `op[1:0]` = log2 bytes |
+| 10 `RMW` | atomic read-modify-write (D-075) | `op[5:3]` = function, `op[2]` = 64-bit, `op[1:0]` = log2 bytes |
+| 11 `BLK` | copy and fill a block of linear memory (D-106) | enumerated |
+| 12–15 | reserved | **fused operations** (D-006), extensions |
 
 ## 3. Semantics that differ from plain Wasm
 
@@ -136,6 +141,35 @@ The `if` instruction becomes `BR_UNLESS`; `else` becomes a `BR` to the end.
 `ea = zext32(addr) + B` (33 bits). The access traps `OOB_MEMORY` unless
 `ea + size ≤ mem_bytes`. A is the alignment hint and is ignored.
 `MEMORY_GROW` is host-assisted: the manager decides, and the result is logged.
+
+### Copy and fill (VERSION 15, D-106)
+`MEMORY_COPY` (operands: destination, source, length) and `MEMORY_FILL` (destination,
+value, length) move a block a piece at a time. Each execution
+
+1. checks all that is left: `OOB_MEMORY` unless destination + length and, for a copy,
+   source + length are within `mem_bytes`. So the first piece traps before anything is
+   written, as Wasm 2.0 asks;
+2. moves one piece, at most a 64-byte line of the destination;
+3. puts the operands of the rest back and stays at its pc, or goes on when the length
+   is 0.
+
+Each piece is one retired instruction and one unit of fuel. Between two pieces the
+context can be preempted, stopped, saved and moved like between any two instructions.
+Only the operands decide where a piece ends, so the model counts the same.
+
+A copy to a higher address goes from the end down: the pieces end at the end of the
+block and only the length changes. A copy to a lower or the same address, and a fill, go
+up. A piece may overlap its own source: it is read whole before it is written.
+
+The commit record of a piece has the address of its destination, with size 0 and value 0.
+Watchpoints compare the bytes a piece reads and those it writes.
+
+`LENT_COPY K` (operands: destination, offset, length) copies from list K, 0 or 1, that the
+caller of the program lends it in a call through a gate (D-110, `core.md` §3). It goes up,
+a piece at a time like the others, and offset + length must be within the list. In a call
+that lends no list K, the list is empty. If the caller no longer waits in the core, the
+instruction is a host call and the manager copies all that is left in one instruction.
+No Wasm instruction becomes a `LENT_COPY`: only the wrappers which the linker adds use it.
 
 ### Atomics (R2, D-075)
 Classes `ATOM` and `RMW` access memory like `LOAD` and `STORE` (A = alignment hint,
@@ -489,6 +523,14 @@ traffic around `i32.add` is the classic stack-machine overhead.
 | 45 | `0x2DA` | `I64_ATOMIC_RMW16_XCHG_U` | `0xFE46` | AB | −2 +1 |
 | 46 | `0x2EA` | `I64_ATOMIC_RMW32_XCHG_U` | `0xFE47` | AB | −2 +1 |
 | 47 | `0x2FA` | `I64_ATOMIC_RMW_XCHG` | `0xFE42` | AB | −2 +1 |
+
+**BLK** (class 11)
+
+| op | opcode (bits 11:2) | name | from Wasm | fields | stack |
+|---|---|---|---|---|---|
+| 0 | `0x00B` | `MEMORY_COPY` | `0xFC0A` | – | −3 +0 |
+| 1 | `0x01B` | `MEMORY_FILL` | `0xFC0B` | – | −3 +0 |
+| 2 | `0x02B` | `LENT_COPY` | WPU only | K | −3 +0 |
 
 **Trap codes**
 

@@ -28,10 +28,10 @@ use crate::wasi::Wasi;
 use crate::wasi2::{Lower, ResDef, Served};
 use crate::wasi3::{self, Builtin};
 use crate::worker::{BrokerMem, Slice, SliceMem};
-use crate::wpu::{Host, HostResult, MAX_GATE_ARGS, MAX_GATES, Mem, Outcome, Program, Results, Seed};
+use crate::wpu::{Host, HostResult, Lends, MAX_GATE_ARGS, Mem, Outcome, Program, Results, Seed};
 
 pub const MAGIC: &[u8; 4] = b"WPUC";
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 /// Programs in a composition, at most: each holds a memory of its own
 pub const MAX_PROGS: usize = 16;
 
@@ -64,19 +64,21 @@ pub struct Callee {
     pub slots: usize,
     /// the caller lowers it async
     pub async_: bool,
-    /// it takes and gives values only, and checks them itself (the converter's wrapper):
-    /// the core may call it with nobody in between (D-105)
-    pub direct: bool,
+    /// the converter's wrapper of it, which checks the values it takes and copies the lists
+    /// its caller lends (D-105, D-110): the core may call it with nobody in between, and
+    /// the client hands it the arguments as they are
+    pub direct: Option<Lends>,
     pub ty: Func,
 }
 
 /// Import `import` of a program: function `func` of program `prog`, called by the core
-/// itself when it can.
+/// itself when it can, with the lists it lends.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Direct {
     pub import: u32,
     pub prog: usize,
     pub func: u32,
+    pub lends: Lends,
 }
 
 pub struct Prog {
@@ -132,7 +134,11 @@ impl Composition {
                         let (prog, func) = (c.u32()? as usize, c.u32()?);
                         let (post, callback) = (opt(c.u32()?), opt(c.u32()?));
                         let (slots, async_, is_async) = (c.u8()? as usize, c.u8()? != 0, c.u8()? != 0);
-                        let direct = c.u8()? != 0;
+                        let mut direct = (c.u8()? != 0).then(Lends::default);
+                        for k in 0..c.u8()? as usize {
+                            let l = direct.as_mut().and_then(|d| d.get_mut(k)).ok_or("a list too many")?;
+                            *l = Some((c.u8()?, c.u8()?));
+                        }
                         let ty = Func { async_: is_async, ..Func::parse(&mut c, nres)? };
                         if prog >= i {
                             return Err("a program calls one instantiated after it".into());
@@ -193,7 +199,15 @@ impl Composition {
                             Some(c) => ty.async_ && t.post.is_none() && has(t.func, ep, 1 + t.slots)
                                 && has(c, 3 + t.slots, 1 + t.slots),
                         };
-                        is(np, nr) && np <= mbox::MAX_ARGS && lifted && (ty.async_ || !t.async_)
+                        // the client passes a direct call's arguments on: one type on both
+                        // sides, lists that are parameters, nothing that waits or returns late
+                        let plain = t.direct.is_none_or(|l| {
+                            !t.async_ && !ty.async_ && t.callback.is_none() && t.post.is_none() && nr <= 1 && np <= MAX_GATE_ARGS
+                                && q.img.func(t.func).is_some_and(|f| f.1.params == ft.params && f.1.results == ft.results)
+                                && l.iter().flatten().all(|&(at, unit)| unit < 8
+                                    && ft.params.get(at as usize..at as usize + 2) == Some(&[I32, I32]))
+                        });
+                        is(np, nr) && np <= mbox::MAX_ARGS && lifted && plain && (ty.async_ || !t.async_)
                             && t.post.is_none_or(|f| has(f, er + kept, 0))
                     }
                     Target::New(r) | Target::Rep(r) => {
@@ -229,18 +243,10 @@ impl Composition {
             .filter(|(_, t)| !matches!(t, Target::Wasi(None) | Target::Core | Target::Host { f: None, .. })).map(|(k, _)| k as u32).collect()
     }
 
-    /// Program `i`'s calls the core may make itself: those the converter says take and
-    /// give values only, of the same core type on both sides. None in a WASI 0.3
-    /// program, whose calls are tasks.
+    /// Program `i`'s calls of the converter's wrappers (`Callee::direct`).
     pub fn direct(&self, i: usize) -> Vec<Direct> {
-        let p = &self.progs[i];
-        let ty = |k: u32| p.img.imports.iter().find(|m| m.wasm_index == k).and_then(|m| p.img.types.get(m.type_id as usize));
-        p.imports.iter().enumerate().take(MAX_GATES as usize).filter_map(|(k, t)| match t {
-            Target::Call(c) if self.task.is_none() && c.direct && !c.async_ && c.callback.is_none() && c.post.is_none() => {
-                let (a, b) = (ty(k as u32)?, self.progs[c.prog].img.func(c.func)?.1);
-                (a.params == b.params && a.results == b.results && a.params.len() <= MAX_GATE_ARGS && a.results.len() <= 1)
-                    .then_some(Direct { import: k as u32, prog: c.prog, func: c.func })
-            }
+        self.progs[i].imports.iter().enumerate().filter_map(|(k, t)| match t {
+            Target::Call(c) => c.direct.map(|lends| Direct { import: k as u32, prog: c.prog, func: c.func, lends }),
             _ => None,
         }).collect()
     }
@@ -300,13 +306,16 @@ pub struct CompHost {
     pub calls: u64,
     /// each program's calls that the core makes when it can (D-105)
     direct: Vec<Vec<Direct>>,
+    /// of those that run now as host calls: the caller, the callee, and the lists the one
+    /// lends the other (D-110; start and end in the caller's memory)
+    lending: Vec<(usize, usize, [(u64, u64); 2])>,
 }
 
 impl CompHost {
     pub fn new(base: ClientHost, progs: Vec<Program>, direct: Vec<Vec<Direct>>) -> CompHost {
         CompHost { base, rest: RefCell::new(Rest { progs: progs.into_iter().map(|p| Some(Box::new(p))).collect(),
                                                    up: Vec::new() }),
-                   cur: 0, end: None, calls: 0, direct }
+                   cur: 0, end: None, calls: 0, direct, lending: Vec::new() }
     }
 
     /// Run `f` on program `i`, which does not run, in a context.
@@ -483,15 +492,46 @@ impl CompHost {
 
 impl Host for CompHost {
     fn call(&mut self, idx: u32, args: &[u64], mem: &mut Mem) -> HostResult {
-        if let Some(d) = self.direct.get(self.cur).and_then(|d| d.iter().find(|d| d.import == idx)) {
+        let direct = self.direct.get(self.cur).and_then(|d| d.iter().find(|d| d.import == idx)).copied();
+        if let Some(d) = direct {
             // the core may have made the call, and one of the two stopped since: the
             // callee stands still while the client is asked, as in any call
             if let Some(p) = self.rest.borrow_mut().progs[d.prog].as_mut()
                 && let Err(e) = p.settle() {
                 return HostResult::Fail(e);
             }
+            let w = d.lends.map(|l| l.map_or((0, 0), |(at, unit)| {
+                let a = |k: usize| args.get(at as usize + k).map_or(0, |v| v & 0xFFFF_FFFF);
+                (a(0), a(0) + (a(1) << unit))
+            }));
+            if w.iter().any(|w| w.1 > GuestMem::size(mem) as u64) {
+                self.calls += 1;
+                return HostResult::Trap(trap::UNREACHABLE); // (the core does not make such a call)
+            }
+            self.lending.push((self.cur, d.prog, w));
         }
-        self.go(Req::Call(idx, args), Some(mem))
+        let r = self.go(Req::Call(idx, args), Some(mem));
+        if direct.is_some() {
+            self.lending.pop();
+        }
+        r
+    }
+    /// Out of the memory of its caller, which waits in the host call below.
+    fn lent(&mut self, k: u32, off: u32, n: u32) -> Option<Vec<u8>> {
+        let (caller, (start, end)) = match self.lending.last() {
+            Some(l) if l.1 == self.cur => (l.0, *l.2.get(k as usize)?),
+            _ => (self.cur, (0, 0)),
+        };
+        let at = start + off as u64;
+        if at + n as u64 > end {
+            return None;
+        }
+        if n == 0 {
+            return Some(Vec::new());
+        }
+        let up = self.rest.borrow().up.iter().rev().find(|u| u.0 == caller)?.1;
+        // (suspended in `go`, below us, like in `give_all`)
+        GuestMem::read(unsafe { &mut *up }, u32::try_from(at).ok()?, n as usize).ok()
     }
     fn resume(&mut self, at: &[u64], mem: &mut Mem) -> HostResult {
         self.go(Req::Memory(at), Some(mem))
@@ -732,8 +772,8 @@ mod tests {
     use super::*;
 
     // (made by the converter: tests/sw/test_compose.py keeps them up to date)
-    const FILES: [&[u8]; 3] = [include_bytes!("../testdata/resource.wpu"), include_bytes!("../testdata/variant.wpu"),
-                               include_bytes!("../testdata/task.wpu")];
+    const FILES: [&[u8]; 4] = [include_bytes!("../testdata/resource.wpu"), include_bytes!("../testdata/variant.wpu"),
+                               include_bytes!("../testdata/task.wpu"), include_bytes!("../testdata/lists.wpu")];
 
     #[test]
     fn parses_the_converters_files() {
@@ -742,6 +782,8 @@ mod tests {
         assert!(c.res[0].owner == Some(c.progs[1].owner) && c.res[0].dtor.is_some());
         assert_eq!(c.progs[0].owner, c.progs[1].owner);
         assert_eq!(Composition::parse(FILES[1]).unwrap().progs.len(), 2);
+        let c = Composition::parse(FILES[3]).unwrap();
+        assert!(c.direct(1).iter().any(|d| d.lends.iter().flatten().count() == 2));
     }
 
     /// The daemon parses what any client sends: a damaged file is refused or parsed,

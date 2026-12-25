@@ -41,7 +41,7 @@ use crate::sched::Sched;
 use crate::threads::{End, Group, MAX_THREADS, THREAD_START};
 use crate::wasi::Wasi;
 use crate::regs::{REG, g};
-use crate::wpu::{Gate, Host, HostResult, Limits, Mem, Outcome, Program, Seed, Wpu};
+use crate::wpu::{Gate, Host, HostResult, Limits, MAX_GATES, Mem, Outcome, Program, Seed, Wpu};
 
 pub const SOCKET: &str = "/run/wpu/wpu.sock";
 /// 2: threads (R2), a mailbox slot per thread
@@ -827,8 +827,10 @@ fn run_comp(wpu: &Arc<Wpu>, sched: &Arc<Sched>, id: u64, c: Composition, ctx: u3
                        ..Limits::default() };
     let grants: Vec<Vec<u32>> = (0..n).map(|i| c.grants(i)).collect();
     let (start, task) = (c.start, c.task.is_some());
-    // the calls the core makes itself (D-105; WPU_GATES=0: none, to compare)
-    let direct: Vec<Vec<Direct>> = (0..n).map(|i| if gates_on() { c.direct(i) } else { Vec::new() }).collect();
+    let direct: Vec<Vec<Direct>> = (0..n).map(|i| c.direct(i)).collect();
+    // the core makes them itself (D-105), but in a WASI 0.3 program, whose calls are tasks
+    // (WPU_GATES=0: none, to compare)
+    let by_core = gates_on() && !task;
     let imgs: Vec<Arc<Image>> = c.progs.into_iter().map(|p| Arc::new(p.img)).collect();
     let (t0, mut held, mut said) = (std::time::Instant::now(), Some(ctx), false);
     // each program loaded in `held`, then swapped out: a composition holds one context
@@ -838,8 +840,9 @@ fn run_comp(wpu: &Arc<Wpu>, sched: &Arc<Sched>, id: u64, c: Composition, ctx: u3
         let mut bad = None;
         for ((img, g), d) in imgs.iter().zip(&grants).zip(&direct) {
             let Some(c) = held else { break };
+            let d: Vec<Direct> = d.iter().filter(|d| by_core && d.import < MAX_GATES).copied().collect();
             let lim = Limits { gates: d.iter().map(|d| d.import + 1).max().unwrap_or(0), ..lim };
-            let made = gates(&mut progs, d).and_then(|gates| {
+            let made = gates(&mut progs, &d).and_then(|gates| {
                 let mut p = Program::new_arc(wpu.clone(), img.clone(), c, g, lim)?;
                 p.set_gates(&gates);
                 p.park().map(|_| p)
@@ -906,7 +909,7 @@ fn gates(progs: &mut [Program], direct: &[Direct]) -> Result<Vec<Gate>, String> 
     direct.iter().map(|d| {
         let p = progs.get_mut(d.prog).ok_or("a call to a program that is not there")?;
         let (entry, nargs) = p.img.func(d.func).map(|f| (f.0, f.1.params.len() as u32)).ok_or("no such function")?;
-        Ok(Gate { import: d.import, entry, tag: p.give_tag()?, nargs })
+        Ok(Gate { import: d.import, entry, tag: p.give_tag()?, nargs, lends: d.lends })
     }).collect()
 }
 

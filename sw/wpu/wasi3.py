@@ -552,6 +552,10 @@ class Async:
 
         def start() -> list[int]:
             side.lending = lends
+            if im.direct:                     # (it checks its values and copies its lists)
+                side.lend(callee.side, im.lends, args)
+                sub.now(STARTED)
+                return args
             v = canon.lift_args(t, side, args, im.async_)
             callee.side.borrower = task
             core = canon.lower_args(t, callee.side, v)

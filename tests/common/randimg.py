@@ -91,7 +91,8 @@ def generate(seed: int) -> tuple[Image, Record]:
                 "BR_IF": (1, 0), "BR_UNLESS": (1, 0), "BR_TABLE": (1, 0),
                 "MEMORY_SIZE": (0, 1), "MEMORY_GROW": (1, 1), "HOSTCALL": (a, k),
                 "CALL_INDIRECT": (1, 0), "RETURN_CALL": (k, 0),
-                "RETURN_CALL_INDIRECT": (k + 1, 0)}.get(n, (0, 0))
+                "RETURN_CALL_INDIRECT": (k + 1, 0), "MEMORY_COPY": (3, 0),
+                "MEMORY_FILL": (3, 0)}.get(n, (0, 0))
 
     func_pcs: list[list[int]] = []
     for f in range(nfuncs):
@@ -165,6 +166,12 @@ def generate(seed: int) -> tuple[Image, Record]:
                                 rng.randrange(0, 256)))
             elif n == "I64_CONST":
                 imm = rng.choice((0, 1, 63, 1 << 63, (1 << 64) - 1, rng.getrandbits(64)))
+            elif o.cls == isa.Cls.BLK and not hostile:    # mostly operands that fit
+                base = rng.choice((0, 100, 65300, rng.randrange(0, 65000)))
+                for v in (base + rng.randrange(0, 200), base + rng.randrange(0, 200),
+                          rng.choice((0, 3, rng.randrange(0, 40), rng.randrange(0, 300)))):
+                    emit("I32_CONST", 0, 0, v)
+                h += 3
             elif o.cls in (isa.Cls.LOAD, isa.Cls.STORE):
                 b = rng.choice((0, 0, 1, 3, 16, 65530, 65536, rng.getrandbits(32)))
             elif n == "ENTER":

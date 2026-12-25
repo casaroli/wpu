@@ -930,6 +930,112 @@ async def profile_v1(dut):
 
 
 @cocotb.test()
+async def blocks(dut):
+    """memory.copy and memory.fill (VERSION 15, D-106) against the model, in lockstep by
+    the commit signature: every alignment, lengths around a word and a line, overlaps
+    both ways, both ends of memory (tests/sw/test_bulk.py); two contexts that take turns
+    between the pieces; fuel that ends between two; single steps; watchpoints on one byte
+    of the source or the destination. Prints the cycles of some lengths."""
+    import wasmtime
+    from tests.common.simcore import run_jobs
+    from tests.sw.test_bulk import WAT, cases
+    from wpu.convert import convert
+    from wpu.device import CMD_RESUME, CTRL_STEP, CTRL_YIELD, Program, Wpu
+    from wpu.model import Context, TrapError
+    t, _ = await _setup(dut)
+    img = convert(wasmtime.wat2wasm(WAT))
+    cyc = {}
+
+    def outcome(f, *args):
+        try:
+            return f(*args)
+        except TrapError as e:
+            return "trap", e.code, e.pc
+
+    def body():
+        wpu = Wpu(t)
+        progs = [(Program(wpu, img, ctx=c), Context(img, sign=True)) for c in (0, 1)]
+        for p, ctx in progs:
+            p.invoke("init")
+            ctx.invoke("init", [])
+
+        def same(p, ctx, what):
+            assert p.dev.retired == ctx.retired, what
+            assert p.dev.reg64("SIG") == ctx.signature, what
+            assert p.memory_read(0, 1100) == bytes(ctx.mem[:1100]), what
+            assert p.memory_read(65400, 136) == bytes(ctx.mem[65400:]), what
+        p, ctx = progs[0]
+        for fn, *args in cases(int(os.environ.get("WPU_BLOCKS", 400))):
+            ctx.signature = 0
+            got, want = outcome(p.invoke, fn, *args), outcome(ctx.invoke, fn, args)
+            assert got == want, (fn, args, got, want)
+            same(p, ctx, (fn, args))
+
+        # two contexts, a switch every 3 instructions
+        wpu.gset("QUANTUM", 3)
+        sw0 = wpu.g("SWITCHES")
+        runs = (("copy", 3, 70, 900), ("copy", 77, 5, 901))
+        for (p, ctx), (fn, *args) in zip(progs, runs):
+            p.start(fn, *args)
+            ctx.signature = 0
+            ctx.invoke(fn, args)
+        for (p, ctx), r in zip(progs, runs):
+            assert p.wait().kind == "ok"
+            same(p, ctx, r)
+        assert wpu.g("SWITCHES") - sw0 >= 8
+        wpu.gset("QUANTUM", 1024)
+
+        # fuel ends between two pieces, single steps: the context can stop there
+        p, ctx = progs[0]
+        for (fn, *args), kw in ((("copy", 130, 9, 700), dict(fuel=7, ctrl=CTRL_YIELD)),
+                                (("fill", 13, 0x77, 700), dict(ctrl=CTRL_STEP))):
+            ctx.signature = 0
+            ctx.invoke(fn, args)
+            p.start(fn, *args, **kw)
+            stops, pcs = 0, []
+            while (o := p.wait()).kind != "ok":
+                assert o.kind in ("preempted", "halted"), o
+                pcs.append(p.dev.reg("PC"))
+                stops += 1
+                if o.kind == "preempted":
+                    p.dev.set64("FUEL", 1)
+                p.dev.command(CMD_RESUME)
+            assert max(map(pcs.count, pcs)) >= 7, pcs      # (at the copy, between its pieces)
+            p.dev.set("CTRL", 0)
+            same(p, ctx, (fn, args))
+
+        # watchpoints: the piece that touches the byte is the last before the stop
+        for (fn, *args), lo, kw, left in (
+                (("copy", 128, 512, 200), 128 + 64 + 5, dict(loads=False), 200 - 128),
+                (("copy", 128, 512, 200), 512 + 64 + 5, dict(stores=False), 200 - 128),
+                (("copy", 512, 128, 200), 512 + 128 - 1, dict(loads=False), 64),
+                (("fill", 130, 1, 100), 130 + 99, dict(loads=False), 0)):
+            wpu.set_watchpoint(0, 0, lo, lo, **kw)
+            p.start(fn, *args)
+            assert p.wait().kind == "halted", (fn, args)
+            if left:
+                sp = p.dev.reg("SP")
+                assert p.dev.rd64(p.dev.STACK, sp - 1) == left, (fn, args)
+            wpu.set_watchpoint(0, None)
+            p.dev.command(CMD_RESUME)
+            assert p.wait().kind == "ok"
+            ctx.invoke(fn, args)
+        assert p.memory_read(0, 1100) == bytes(ctx.mem[:1100])
+
+        for fn, *args in ([("copy", 8192, 4096, n) for n in (8, 32, 64, 256, 4096)] +
+                          [("copy", 8193, 4096, 4096), ("copy", 4160, 4096, 4096)] +
+                          [("fill", 8192, 0, n) for n in (8, 64, 4096)]):
+            for _ in range(2):                             # (the second: the source cached)
+                c0 = p.dev.cycles
+                p.invoke(fn, *args)
+                cyc[fn, *args] = p.dev.cycles - c0
+        _fence_clear(wpu)
+    await run_jobs([body])
+    for (fn, d, _s, n), c in cyc.items():
+        dut._log.info(f"blocks: {fn} {n:>5} bytes to {d}: {c} cycles, {n / c:.2f} bytes a cycle")
+
+
+@cocotb.test()
 async def wasi(dut):
     """WASI preview 1 through the manager on the core: the hand-written wasip1 command
     tests/wasi/hello.wat (args, environ, stdin, stdout, clock, random, proc_exit)
@@ -1901,6 +2007,19 @@ GATE_WAT = {
     "b": f"""(module (import "c" "scale" (func $scale (param i32) (result i32)))
         (import "env" "h" (func $h (param i32) (result i32)))
         (memory 1 4)
+        (func $l0 (param i32 i32 i32) (unreachable)) (func $l1 (param i32 i32 i32) (unreachable))   ;; LENT_COPY
+        (func (export "join") (param i32 i32 i32 i32) (result i64) (local i64 i32)
+          (call $l0 (i32.add (i32.const 1000) (i32.and (local.get 1) (i32.const 7))) (i32.const 0) (local.get 1))
+          (call $l1 (i32.const 2048) (i32.const 0) (i32.shl (local.get 3) (i32.const 3)))
+          (call $l0 (i32.const 3001) (i32.shr_u (local.get 1) (i32.const 1))
+                    (i32.sub (local.get 1) (i32.shr_u (local.get 1) (i32.const 1))))
+          (local.set 5 (i32.const 992))
+          (loop $l
+            (local.set 4 (i64.add (i64.mul (local.get 4) (i64.const 0x100000001B3)) (i64.load (local.get 5))))
+            (br_if $l (i32.lt_u (local.tee 5 (i32.add (local.get 5) (i32.const 8))) (i32.const 3200))))
+          (local.get 4))
+        (func (export "over") (param i32 i32) (result i32)
+          (call $l0 (i32.const 0) (i32.const 1) (local.get 1)) (i32.const 1))
         (func (export "add") (param i64 i64) (result i64) (local i64 i64)
           (i64.store (i32.const 32) (local.get 0))
           (local.set 2 (i64.add (i64.load (i32.const 32)) (local.get 1)))
@@ -1929,7 +2048,20 @@ GATE_WAT = {
         (import "b" "spin" (func $spin (param i32) (result i32)))
         (import "b" "grow" (func $grow (param i32) (result i32)))
         (import "b" "trap" (func $trap (param i32) (result i32)))
+        (import "b" "join" (func $join (param i32 i32 i32 i32) (result i64)))
+        (import "b" "over" (func $over (param i32 i32) (result i32)))
         (memory 1)
+        (func (export "join") (param i32) (result i64) (local i32)
+          (loop $l
+            (i32.store offset=64 (local.get 1) (i32.mul (i32.add (local.get 0) (local.get 1)) (i32.const 0x9E3779B1)))
+            (br_if $l (i32.lt_u (local.tee 1 (i32.add (local.get 1) (i32.const 4))) (i32.const 500))))
+          (call $join (i32.add (i32.const 64) (i32.and (local.get 0) (i32.const 63)))
+                      (i32.and (i32.shr_u (local.get 0) (i32.const 6)) (i32.const 255))
+                      (i32.add (i32.const 64) (i32.and (i32.shr_u (local.get 0) (i32.const 14)) (i32.const 63)))
+                      (i32.and (i32.shr_u (local.get 0) (i32.const 20)) (i32.const 31))))
+        (func (export "lend") (param i32 i32 i32 i32) (result i64)
+          (call $join (local.get 0) (local.get 1) (local.get 2) (local.get 3)))
+        (func (export "over") (param i32 i32) (result i32) (call $over (local.get 0) (local.get 1)))
         (func (export "add") (param i64 i64) (result i64) (i64.mul (call $add (local.get 0) (local.get 1)) (i64.const 3)))
         (func (export "sum") (param i64) (result i64) (i64.add (i64.const 5) (call $sum
           {" ".join("(i64.add (local.get 0) (i64.const %d))" % (k << 33 | k) if k % 3 else
@@ -1955,6 +2087,10 @@ GATE_WAT = {
         (func (export "trap") (param i32) (result i32) (call $trap (local.get 0))))"""}
 
 
+# the windows a call lends: (the argument with its address, log2 of its length's unit)
+GATE_LENDS = {"join": ((0, 0), (2, 3)), "over": ((0, 0),)}
+
+
 class Gated:
     """The three programs of GATE_WAT in contexts, with a gate for each import from
     another, and beside them the same on the model. The host serves a call the core
@@ -1963,7 +2099,7 @@ class Gated:
 
     def __init__(self, wpu, demux, ctx=(0, 1, 2), dom=None, tags=(0x1234, 0x8001, 0x7FFF)):
         import wasmtime
-        from wpu.convert import convert
+        from wpu.convert import Converter
         from wpu.device import Program
         from wpu.model import Context
         self.wpu, self.demux = wpu, demux
@@ -1973,11 +2109,12 @@ class Gated:
         for c in ctx:
             demux.take(c)
         for name, c in reversed(list(zip("abc", ctx))):
-            img = convert(wasmtime.wat2wasm(GATE_WAT[name]))
+            img = Converter(wasmtime.wat2wasm(GATE_WAT[name]),
+                            lents={2: 0, 3: 1} if name == "b" else None).run()
             called = {im.wasm_index: (im.module, im.name) for im in img.imports if im.module in "abc"}
             env = {im.wasm_index: lambda a: [a[0] ^ 0x55] for im in img.imports if im.module == "env"}
-            dev = env | {i: self.host(*x) for i, x in called.items()}
-            mod = env | {i: (lambda a, x=x: self.m[x[0]].invoke(x[1], a)) for i, x in called.items()}
+            dev = env | {i: self.host(name, *x) for i, x in called.items()}
+            mod = env | {i: self.on_model(name, *x) for i, x in called.items()}
             self.lines[name] = []
             self.m[name] = Context(img, imports=mod, max_pages=4, sign=True, trace=self.lines[name].append)
             # (a gate for each import up to the last that has one)
@@ -1997,6 +2134,8 @@ class Gated:
         q = self.p[to]
         entry, ft = q._func(f)
         d = self.p[name].dev
+        for (at, unit), k in zip(GATE_LENDS.get(f, ()), (52, 24)):
+            entry |= (unit << 4 | at + 1) << k
         g = {"valid": 1, "nargs": len(ft.params), "tag": self.tag[to], "entry": entry} | kw
         d.wr64(d.TABLE, d.reg("TABLE_LEN") + i,
                g["valid"] << 63 | g["nargs"] << 48 | g["tag"] << 32 | g["entry"])
@@ -2005,10 +2144,25 @@ class Gated:
         from wpu.device import CMD_OPEN
         self.p[name].dev.set("CMD", CMD_OPEN)
 
-    def host(self, to, f):
+    @staticmethod
+    def lends(f, args, mem):
+        """The lender of a call of f: window k as (mem, start, end)."""
+        w = [(mem, args[at] & 0xFFFFFFFF, (args[at] & 0xFFFFFFFF) + ((args[at + 1] & 0xFFFFFFFF) << unit))
+             for at, unit in GATE_LENDS.get(f, ())]
+        return lambda k: w[k] if k < len(w) else (mem, 0, 0)
+
+    def on_model(self, me, to, f):
+        def serve(args):
+            self.m[to].lender = self.lends(f, args, self.m[me].mem)
+            self.m[to].lent_whole = set(self.p[to].dev.lent)
+            return self.m[to].invoke(f, args)
+        return serve
+
+    def host(self, me, to, f):
         def serve(args):
             self.served[f] = self.served.get(f, 0) + 1
             q = self.p[to]
+            q.dev.lender = self.lends(f, args, self.p[me].memory_read)
             if q.dev.reg("LINK") & 2:                # entered through the gate: go on
                 q.dev.gen = q.dev.reg("GEN")
                 q._rtypes = q._func(f)[1].results
@@ -2017,7 +2171,7 @@ class Gated:
                 q.start(f, *args)
                 o = self.wait(to)
             if o.kind != "ok":
-                raise RuntimeError(o)
+                raise AssertionError(o)
             self.open(to)
             return list(o.values)
         return serve
@@ -2032,9 +2186,10 @@ class Gated:
             self.halted += 1
             self.p[name].dev.command(CMD_RESUME)
 
-    def call(self, f, *args):
+    def call(self, f, *args, meanwhile=lambda: None):
         """Program a's `f` on both sides: the results, and every commit of all three."""
         self.p["a"].start(f, *args)
+        meanwhile()
         o = self.wait("a")
         want = self.m["a"].invoke(f, list(args))
         assert o.kind == "ok" and list(o.values) == want, (f, args, o, want)
@@ -2070,6 +2225,15 @@ async def gates(dut):
         a, b, c = (g.p[x].dev for x in "abc")
         n0 = wpu.g("CALLS")
 
+        def break_link(g):
+            """Both programs idle again, and the model's counts theirs."""
+            for x in "ab":
+                g.p[x].dev.set("STATE", S_READY)
+                demux.take(g.p[x].dev.index)
+                g.lines[x].clear()
+                g.m[x].retired = g.p[x].dev.retired
+            g.open("b")
+
         def calls():
             nonlocal n0
             n, n0 = wpu.g("CALLS") - n0, wpu.g("CALLS")
@@ -2090,6 +2254,55 @@ async def gates(dut):
         n = calls()
         dut._log.info(f"gates: {n} calls in {cyc} cycles, {cyc / n:.1f} a call with what they do")
         assert not g.served
+
+        # lists: the callee copies them out of the caller's memory, and only them
+        for x in (0, 0x0F0, 63 << 6 | 1, 0x7FF_FFFF, *(random.Random(5).getrandbits(25) for _ in range(40))):
+            g.call("join", x)
+        assert calls() == 44 and not g.served and not b.lent
+        for args in ((65535, 1, 65528, 1), (65536, 0, 0, 0)):               # (to its end)
+            g.call("lend", *args)
+        # too long for the callee's memory: a trap of the callee
+        g.p["a"].start("lend", 0, 65536, 0, 0)
+        assert t.wait_stop(0, 1.0) and b.state == S_TRAPPED and b.reg("TRAP") == Trap.OOB_MEMORY
+        break_link(g)
+        calls()
+        # a window that is not all in the caller's memory: the host's call
+        for args in ((1, 65536, 0, 0), (0, 0, 1, 8192), (0xFFFFFFFF, 1, 0, 0), (0, 0, 0, 1 << 29), (0, 0, 8, 0xFFFFFFFF)):
+            g.p["a"].start("lend", *args)
+            assert t.wait_stop(0, 1.0) and a.state == S_HOSTCALL and b.reg("LINK") & 1, args
+            break_link(g)
+        assert calls() == 0
+        # past the end of the window: a trap of the callee
+        g.p["a"].start("over", 100, 10)
+        assert t.wait_stop(0, 1.0) and b.state == S_TRAPPED and b.reg("TRAP") == Trap.OOB_MEMORY
+        break_link(g)
+        # the call is the host's, and so are its copies
+        calls()
+        b.set("STOP_LO", 0)
+        g.served.clear(); g.call("join", 0x1234567)
+        assert g.served == {"join": 1} and calls() == 0 and len(b.lent) == 3
+        b.lent.clear()
+        g.served.clear(); g.call("join", 0x1234567)
+        assert not g.served and calls() == 1 and not b.lent
+
+        # the caller halted at any time while its callee copies, also between the words of
+        # a piece: the host does the rest of that copy, and nothing of the piece is lost
+        g.call("join", 0x2A5_0000)                                          # (the caller's data)
+        g.served.clear(); by_host = 0
+        for i in range(160):
+            def halt():
+                for _ in range(100):
+                    if a.state == S_CALLING:
+                        break
+                for _ in range(i % 80):
+                    wpu.g("ID")
+                a.set("CMD", CMD_HALT)
+            b.lent.clear()
+            g.call("lend", 64 + i % 61, 390 - i, 64 + i % 53, 40, meanwhile=halt)
+            by_host += len(b.lent)
+        dut._log.info(f"gates: the caller halted in 160 calls with lists: {g.served}, {by_host} copies by the host")
+        assert g.served["join"] > 100 and by_host > 100
+        g.served.clear(); b.lent.clear(); calls()
 
         # shut by any write; opened again by the host once it has served the call
         def falls(why, f, args, want, undo=lambda: None):
@@ -2113,7 +2326,7 @@ async def gates(dut):
             g.gate("a", 0, "b", "add", **kw)
             falls(why, "add", (7, 8), {"add": 1}, lambda: g.gate("a", 0, "b", "add"))
         a.set("GATES", 0)
-        falls("no gates", "add", (9, 10), {"add": 1}, lambda: a.set("GATES", 9))
+        falls("no gates", "add", (9, 10), {"add": 1}, lambda: a.set("GATES", 11))
         # OPEN is for a context that has nothing to do; LINK's tag for one that has not either
         g.p["b"].start("host", 3)
         assert t.wait_stop(1, 1.0) and b.state == S_HOSTCALL
@@ -2175,12 +2388,12 @@ async def gates(dut):
         g.m["a"].retired, g.m["b"].retired = a.retired, b.retired
 
         # a table's gates are read only where the context has them: 0 past the pool's end
-        assert a.reg("GATES") == 9
+        assert a.reg("GATES") == 11
         base = a.reg("TABLE_BASE")
         a.set("TABLE_BASE", wpu.g("TABLE_MAX") - 4)
         assert a.reg("GATES") == 0
-        a.set("GATES", 9)                       # (4 of them in the pool: import 4 has none)
-        a.set("TABLE_BASE", base); a.set("TABLE_LEN", 0); a.set("GATES", 9)
+        a.set("GATES", 11)                       # (4 of them in the pool: import 4 has none)
+        a.set("TABLE_BASE", base); a.set("TABLE_LEN", 0); a.set("GATES", 11)
         g.call("add", 1, 1)
 
         # beside others: a spinning program, a small quantum; both get their share
@@ -2244,9 +2457,10 @@ async def gates_random(dut):
                 rng = random.Random(100 * slots + k)
                 try:
                     for _ in range(rounds):
-                        f = rng.choice(["add", "sum", "calls", "calls", "mix", "mix", "host", "spin"])
+                        f = rng.choice(["add", "sum", "calls", "calls", "mix", "mix", "host", "spin", "join", "join", "join"])
                         x = {"add": lambda: (rng.getrandbits(64), rng.getrandbits(64)),
-                             "sum": lambda: (rng.getrandbits(64),), "spin": lambda: (rng.randrange(1, 300),)
+                             "sum": lambda: (rng.getrandbits(64),), "spin": lambda: (rng.randrange(1, 300),),
+                             "join": lambda: (rng.getrandbits(25),)
                              }.get(f, lambda: (rng.randrange(1, 9),))()
                         g.call(f, *x)
                 finally:
@@ -2288,7 +2502,8 @@ async def gates_random(dut):
         n, late = (await run_jobs([after]))[0]
         served = [dict(g.served) for g in groups]
         dut._log.info(f"gates_random: slots {'on' if slots else 'off'}: {n} calls by the core, {halts}, "
-                      f"{sum(g.halted for g in groups)} callees or callers resumed, served {served}, {late} late")
+                      f"{sum(g.halted for g in groups)} callees or callers resumed, served {served}, "
+                      f"{sum(len(g.p['b'].dev.lent) for g in groups)} copies by the host, {late} late")
         assert n > 100 and halts["caller"] > 0 and late == 0
 
 

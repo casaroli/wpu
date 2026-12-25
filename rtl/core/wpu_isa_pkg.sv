@@ -19,6 +19,7 @@ package wpu_isa_pkg;
   localparam logic [3:0] CLS_FCV    = 4'd8;
   localparam logic [3:0] CLS_ATOM   = 4'd9;
   localparam logic [3:0] CLS_RMW    = 4'd10;
+  localparam logic [3:0] CLS_BLK    = 4'd11;
 
   // Opcodes: bits [11:2] = {op, class}
   localparam logic [9:0] OPC_NOP              = 10'h000;
@@ -32,6 +33,7 @@ package wpu_isa_pkg;
   localparam logic [9:0] OPC_I32_TRUNC_F32_S  = 10'h008;
   localparam logic [9:0] OPC_I32_ATOMIC_LOAD8_U = 10'h009;
   localparam logic [9:0] OPC_I32_ATOMIC_RMW8_ADD_U = 10'h00a;
+  localparam logic [9:0] OPC_MEMORY_COPY      = 10'h00b;
   localparam logic [9:0] OPC_UNREACHABLE      = 10'h010;
   localparam logic [9:0] OPC_LOCAL_SET        = 10'h011;
   localparam logic [9:0] OPC_I32_LOAD16_U     = 10'h012;
@@ -43,6 +45,7 @@ package wpu_isa_pkg;
   localparam logic [9:0] OPC_I32_TRUNC_F32_U  = 10'h018;
   localparam logic [9:0] OPC_I32_ATOMIC_LOAD16_U = 10'h019;
   localparam logic [9:0] OPC_I32_ATOMIC_RMW16_ADD_U = 10'h01a;
+  localparam logic [9:0] OPC_MEMORY_FILL      = 10'h01b;
   localparam logic [9:0] OPC_BR               = 10'h020;
   localparam logic [9:0] OPC_LOCAL_TEE        = 10'h021;
   localparam logic [9:0] OPC_I32_LOAD         = 10'h022;
@@ -54,6 +57,7 @@ package wpu_isa_pkg;
   localparam logic [9:0] OPC_I32_TRUNC_F64_S  = 10'h028;
   localparam logic [9:0] OPC_I32_ATOMIC_LOAD  = 10'h029;
   localparam logic [9:0] OPC_I32_ATOMIC_RMW_ADD = 10'h02a;
+  localparam logic [9:0] OPC_LENT_COPY        = 10'h02b;
   localparam logic [9:0] OPC_BR_IF            = 10'h030;
   localparam logic [9:0] OPC_GLOBAL_GET       = 10'h031;
   localparam logic [9:0] OPC_I32_LT_S         = 10'h034;
@@ -302,6 +306,7 @@ package wpu_isa_pkg;
       OPC_I32_TRUNC_F32_S,
       OPC_I32_ATOMIC_LOAD8_U,
       OPC_I32_ATOMIC_RMW8_ADD_U,
+      OPC_MEMORY_COPY,
       OPC_UNREACHABLE,
       OPC_LOCAL_SET,
       OPC_I32_LOAD16_U,
@@ -313,6 +318,7 @@ package wpu_isa_pkg;
       OPC_I32_TRUNC_F32_U,
       OPC_I32_ATOMIC_LOAD16_U,
       OPC_I32_ATOMIC_RMW16_ADD_U,
+      OPC_MEMORY_FILL,
       OPC_BR,
       OPC_LOCAL_TEE,
       OPC_I32_LOAD,
@@ -324,6 +330,7 @@ package wpu_isa_pkg;
       OPC_I32_TRUNC_F64_S,
       OPC_I32_ATOMIC_LOAD,
       OPC_I32_ATOMIC_RMW_ADD,
+      OPC_LENT_COPY,
       OPC_BR_IF,
       OPC_GLOBAL_GET,
       OPC_I32_LT_S,
@@ -557,6 +564,7 @@ package wpu_isa_pkg;
       OPC_I32_TRUNC_F32_S: return "I32_TRUNC_F32_S";
       OPC_I32_ATOMIC_LOAD8_U: return "I32_ATOMIC_LOAD8_U";
       OPC_I32_ATOMIC_RMW8_ADD_U: return "I32_ATOMIC_RMW8_ADD_U";
+      OPC_MEMORY_COPY: return "MEMORY_COPY";
       OPC_UNREACHABLE: return "UNREACHABLE";
       OPC_LOCAL_SET: return "LOCAL_SET";
       OPC_I32_LOAD16_U: return "I32_LOAD16_U";
@@ -568,6 +576,7 @@ package wpu_isa_pkg;
       OPC_I32_TRUNC_F32_U: return "I32_TRUNC_F32_U";
       OPC_I32_ATOMIC_LOAD16_U: return "I32_ATOMIC_LOAD16_U";
       OPC_I32_ATOMIC_RMW16_ADD_U: return "I32_ATOMIC_RMW16_ADD_U";
+      OPC_MEMORY_FILL: return "MEMORY_FILL";
       OPC_BR: return "BR";
       OPC_LOCAL_TEE: return "LOCAL_TEE";
       OPC_I32_LOAD: return "I32_LOAD";
@@ -579,6 +588,7 @@ package wpu_isa_pkg;
       OPC_I32_TRUNC_F64_S: return "I32_TRUNC_F64_S";
       OPC_I32_ATOMIC_LOAD: return "I32_ATOMIC_LOAD";
       OPC_I32_ATOMIC_RMW_ADD: return "I32_ATOMIC_RMW_ADD";
+      OPC_LENT_COPY: return "LENT_COPY";
       OPC_BR_IF: return "BR_IF";
       OPC_GLOBAL_GET: return "GLOBAL_GET";
       OPC_I32_LT_S: return "I32_LT_S";

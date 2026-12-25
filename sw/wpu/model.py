@@ -475,6 +475,8 @@ class Context:
                 self._last_store = (ea, size, v & ((1 << 8 * size) - 1))
         elif cls in (isa.Cls.ATOM, isa.Cls.RMW):
             return self._atomic(i, pc, nxt)
+        elif cls == isa.Cls.BLK:
+            return self._block(op, pc, nxt, i.k)
         elif cls == isa.Cls.CONV:
             v = self._pop()
             r = (v & M32,                       # i32.wrap_i64
@@ -568,6 +570,43 @@ class Context:
             pass                                            # one core: already ordered
         else:
             self._trap(Trap.ILLEGAL_OP)
+        self.pc = nxt
+        return False
+
+    # LENT_COPY: window k that this call's caller lends, as (its memory, start, end); set by
+    # who runs both programs. `lent_whole`: the retired counts at which the manager did
+    # what was left of a copy, in one instruction (the caller did not wait in the core)
+    lender: Callable[[int], tuple[bytearray, int, int]] | None = None
+    lent_whole: frozenset | set = frozenset()
+
+    def _block(self, op: int, pc: int, nxt: int, k: int) -> bool:
+        """One piece of a memory.copy (0), memory.fill (1) or copy from the caller's
+        window k (2), at most a line of the destination (VERSION 15, D-106). Everything that is left is checked first, so the
+        first piece traps before anything is written. A copy to a higher address goes
+        from the end down; then only the length changes."""
+        n, s, d = self._pop() & M32, self._pop() & M32, self._pop() & M32
+        copy, src, at, end = op != 1, self.mem, 0, len(self.mem)
+        if op == 2:
+            src, at, end = self.lender(k) if self.lender and k < 2 else (b"", 0, 0)
+        if d + n > len(self.mem) or copy and at + s + n > end:
+            self._trap(Trap.OOB_MEMORY)
+        if op == 2 and self.retired in self.lent_whole:
+            self.mem[d:d + n] = src[at + s:at + s + n]
+        elif n:
+            line = isa.BLK_LINE
+            down = op == 0 and d > s
+            m = min(n, (d + n - 1) % line + 1 if down else line - d % line)
+            to, fro = (d + n - m, s + n - m) if down else (d, s)
+            self.mem[to:to + m] = src[at + fro:at + fro + m] if copy else bytes([s & 0xFF]) * m
+            if self.trace or self.sign:
+                self._last_store = (to, 0, 0)        # the commit log: where, no value
+            n -= m
+            if n:
+                if not down:
+                    d, s = d + m, s + m if copy else s
+                for v in (d, s, n):
+                    self._push(v)
+                nxt = pc
         self.pc = nxt
         return False
 

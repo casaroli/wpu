@@ -646,7 +646,6 @@ class FuncConverter:
         self.vals: list[int | None] = []
         self.ctrls: list[Ctrl] = []
         self.max_stack = 0
-        self.n_hidden = 0            # scratch locals after the declared ones (bulk memory)
 
     # -- validation helpers (spec appendix algorithm) ---------------------------
     def err(self, msg: str, off: int) -> InvalidModule:
@@ -838,6 +837,8 @@ class FuncConverter:
                 if self.live():
                     if f < m.n_imported_funcs:
                         self.c.call_import(f, t, off, self.fidx)
+                    elif f in self.c.lents:                   # (destination, offset, length)
+                        e.emit("LENT_COPY", off, k=self.c.lents[f])
                     else:
                         pc = e.emit("CALL", off, b=0)
                         self.c.call_fixups.append((pc, f))
@@ -1030,11 +1031,6 @@ class FuncConverter:
 
         if r.pos != self.body.end:
             raise self.err("function body has bytes after its final 'end'", r.pos)
-        if self.n_hidden:
-            n_locals += self.n_hidden
-            if n_params + n_locals > MAX_LOCALS:
-                raise Unsupported(f"function {self.fidx} has more than {MAX_LOCALS} locals")
-            e.patch_b(entry, n_locals)
         return Func(self.fidx, entry, self.c.canon_type(self.type), n_params, n_locals,
                     len(self.type.results), self.max_stack)
 
@@ -1215,106 +1211,10 @@ class FuncConverter:
         self.emit("HOSTCALL", off, b=BULK_IMPORT, a=n + 2, k=0)
 
     def bulk(self, sub: int, off: int) -> None:
-        """memory.copy (10) / memory.fill (11) as a loop of core instructions, 8 bytes
-        per iteration, then bytes. The whole range is checked first (Wasm 2.0)."""
-        if not self.live():
-            return
-        e = self.e
-        self.n_hidden = max(self.n_hidden, 3)
-        self.max_stack = max(self.max_stack, len(self.vals) + 6)
-        base = len(self.locals)
-        D, S, N = base, base + 1, base + 2           # fill: S holds the value
-
-        def em(name, **f):
-            return e.emit(name, off, **f)
-
-        def jump(name):                              # forward branch; patch later
-            return em(name, b=0)
-
-        def oob(a):                                  # trap unless a + N <= memory bytes
-            em("LOCAL_GET", b=a)
-            em("I64_EXTEND_I32_U")
-            em("LOCAL_GET", b=N)
-            em("I64_EXTEND_I32_U")
-            em("I64_ADD")
-            em("MEMORY_SIZE")
-            em("I64_EXTEND_I32_U")
-            em("I64_CONST", imm64=16)
-            em("I64_SHL")
-            em("I64_GT_U")
-            ok = jump("BR_UNLESS")
-            em("I32_CONST", b=0)
-            em("I32_LOAD", a=0, b=0xFFFF_FFFF)       # always out of bounds: OOB_MEMORY
-            em("DROP")
-            e.patch_b(ok, e.pc)
-
-        def step(loc, delta):                        # loc += delta (delta may be negative)
-            em("LOCAL_GET", b=loc)
-            em("I32_CONST", b=delta & 0xFFFF_FFFF)
-            em("I32_ADD")
-            em("LOCAL_SET", b=loc)
-
-        def loop(width, backward):
-            """while N >= width: move one unit; returns nothing."""
-            top = e.pc
-            em("LOCAL_GET", b=N)
-            em("I32_CONST", b=width)
-            em("I32_LT_U")
-            out = jump("BR_IF")
-            if backward:
-                step(D, -width)
-                if sub == 10:
-                    step(S, -width)
-            em("LOCAL_GET", b=D)
-            if sub == 10:
-                em("LOCAL_GET", b=S)
-                em("I64_LOAD" if width == 8 else "I32_LOAD8_U", a=0, b=0)
-            else:
-                em("LOCAL_GET", b=S)
-            em("I64_STORE" if width == 8 else "I32_STORE8", a=0, b=0)
-            if not backward:
-                step(D, width)
-                if sub == 10:
-                    step(S, width)
-            step(N, -width)
-            em("BR", b=top)
-            e.patch_b(out, e.pc)
-
-        em("LOCAL_SET", b=N)
-        em("LOCAL_SET", b=S)
-        em("LOCAL_SET", b=D)
-        oob(D)
-        if sub == 10:
-            oob(S)
-            em("LOCAL_GET", b=D)
-            em("LOCAL_GET", b=S)
-            em("I32_GT_U")
-            bwd = jump("BR_IF")
-            loop(8, False)
-            loop(1, False)
-            done = jump("BR")
-            e.patch_b(bwd, e.pc)
-            em("LOCAL_GET", b=D)                     # D += N, S += N
-            em("LOCAL_GET", b=N)
-            em("I32_ADD")
-            em("LOCAL_SET", b=D)
-            em("LOCAL_GET", b=S)
-            em("LOCAL_GET", b=N)
-            em("I32_ADD")
-            em("LOCAL_SET", b=S)
-            loop(8, True)
-            loop(1, True)
-            e.patch_b(done, e.pc)
-        else:
-            em("LOCAL_GET", b=S)                     # S = (value & 0xFF) * 0x0101...01
-            em("I32_CONST", b=0xFF)
-            em("I32_AND")
-            em("I64_EXTEND_I32_U")
-            em("I64_CONST", imm64=0x0101_0101_0101_0101)
-            em("I64_MUL")
-            em("LOCAL_SET", b=S)
-            loop(8, False)
-            loop(1, False)
+        """memory.copy (10) / memory.fill (11): one instruction of the core, which checks
+        the whole range first (Wasm 2.0) and moves a line at a time (VERSION 15, D-106)."""
+        if self.live():
+            self.emit("MEMORY_COPY" if sub == 10 else "MEMORY_FILL", off)
 
     def blocktype(self, r: Reader) -> tuple[tuple[int, ...], tuple[int, ...]]:
         """(params, results) of a block."""
@@ -1376,9 +1276,10 @@ class FuncConverter:
 class Converter:
     def __init__(self, data: bytes, debug: bool = False, permissive: bool = False,
                  floats: str = "unit", natives: dict[int, tuple[str, int]] | None = None,
-                 guards: dict[int, int] | None = None):
+                 guards: dict[int, int] | None = None, lents: dict[int, int] | None = None):
         # guards: import index -> the function every other one calls in its place (it
         # calls the import and checks what comes back, compose.py)
+        # lents: function -> k: a call of it is LENT_COPY from window k (D-110)
         # floats: "unit", the core's (D-064); "soft", routines added to the program (D-108);
         # "host", the manager's (D-063)
         assert floats in FLOATS, floats
@@ -1387,7 +1288,11 @@ class Converter:
         self.permissive = permissive
         self.m = parse(data, permissive)
         self.natives = self.native_globals(natives or {})
-        self.guards = guards or {}
+        self.guards, self.lents = guards or {}, lents or {}
+        for f, k in self.lents.items():
+            t = self.m.func_type(f)
+            if (tuple(t.params), tuple(t.results), k in (0, 1)) != ((I32,) * 3, (), True):
+                raise InvalidModule("a lent copy's type")
         self.e = Emitter()
         self.debug = debug
         self.type_ids: dict[tuple, int] = {}
@@ -1568,7 +1473,7 @@ class SoftFloat(Converter):
             cls._data = (Path(__file__).parent / "softfloat.wasm").read_bytes()
             cls._module = parse(cls._data)
         self.data, self.m, self.e = cls._data, cls._module, into.e
-        self.floats, self.permissive, self.natives, self.guards = "unit", False, {}, {}
+        self.floats, self.permissive, self.natives, self.guards, self.lents = "unit", False, {}, {}, {}
         self.call_fixups, self.ref_fixups = [], []
         self.canon_type = into.canon_type
 
