@@ -34,6 +34,7 @@ module wpu_mcache #(
     input  wire                 rst_n,
     // core
     input  wire                 a_en,
+    input  wire                 a_want,     // a_en before the core's fence (see a_stall)
     input  wire  [3:0]          a_we,
     input  wire  [MEM_AW-3:0]   a_addr,     // word address in the window
     input  wire  [31:0]         a_wdata,
@@ -181,7 +182,11 @@ module wpu_mcache #(
     wire acc_b    = run_free && !a_en && b_req && !b_taken;
     wire [WA-1:0] n_addr = acc_a ? a_addr : b_addr;
 
-    assign a_stall = (p_v && !p_host && !resolve) || (a_en && !acc_a);
+    // Whether the core must wait does not ask the fence's bounds check, only whether the
+    // cache takes a request now: every enable in the core waits for a_stall, and the check
+    // is the end of its longest path. A request that the fence blocks (never in a correct
+    // core) may wait, but is not taken.
+    assign a_stall = (p_v && !p_host && !resolve) || (a_want && !run_free);
     wire [31:0] p_rd = cap_v ? cap : rd_byp;
     logic [31:0] a_q;                       // the core's last word
     wire a_res = resolve && !p_host && !p_wr;

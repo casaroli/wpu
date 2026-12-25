@@ -637,7 +637,8 @@ module wpu_core
         .b_wdata(p_b_wdata[3]), .b_rdata(tb_b_rdata));
     // linear memory: the DDR window behind the cache (port b: host and fill engine)
     wpu_mcache #(.MEM_AW(MEM_AW), .CACHE_AW(CACHE_AW)) u_mem (.clk, .rst_n,
-        .a_en(mm_a_en), .a_we(ma_we), .a_addr(mm_phys[MEM_AW-1:2]), .a_wdata(ma_wdata),
+        .a_en(mm_a_en), .a_want(ma_req && !i_stall), .a_we(ma_we),
+        .a_addr(mm_phys[MEM_AW-1:2]), .a_wdata(ma_wdata),
         .a_rdata(mm_rdata), .a_stall(m_stall),
         .b_req(mm_b_en), .b_we(mm_b_we), .b_addr(mm_b_addr), .b_wdata(mm_b_wdata),
         .b_done(mm_b_done), .b_rdata(mm_b_rdata),
