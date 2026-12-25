@@ -24,9 +24,10 @@
  *                                64 KiB chunks for MS ms, and again: a sender
  *   cacheprobe phases [SEC]      copy 64 KiB again and again in the even seconds of the wall
  *                                clock, sleep in the odd ones: a victim for `trace`
- *   cacheprobe trace [SEC]       time batches of loads that miss and that hit: the median of
- *                                each second, and how far the odd ones are from the even
- *                                ones (r4.md §8)
+ *   cacheprobe trace [SEC]       time batches of loads that miss, that hit, and that hit for as
+ *                                long as the misses take (what shows there too is not
+ *                                the memory): the median of each second, and how far the
+ *                                odd ones are from the even ones (r4.md §8)
  *   cacheprobe writes [SEC [KIB]] write KIB KiB (64) to stdout over and over: a victim
  *                                that keeps the ARM side busy with host calls
  *
@@ -354,16 +355,26 @@ static void odd_even(const char *what, const double *v, const int *odd, unsigned
             else m += d, k++, up += d > 0;
         }
     if (k < 2) return;
-    printf("  %-6s odd - even: %+8.0f ns +- %.0f, above 0 in %u of %u\n", what, m / k,
+    printf("  %-9s odd - even: %+8.0f ns +- %.0f, above 0 in %u of %u\n", what, m / k,
            __builtin_sqrt(q / (k - 1) / k), up, k);
+}
+
+static unsigned long long hits_ns(unsigned passes) {
+    unsigned long long t0 = now_ns();
+    for (unsigned i = 0; i < passes; i++) all_sets(0);
+    return now_ns() - t0;
 }
 
 static void trace_mode(unsigned secs) {
     enum { MAXK = 4000, MAXS = 600 };
-    static unsigned long long h[MAXK], m[MAXK];
-    static double hs[MAXS], ms[MAXS];
+    static unsigned long long h[MAXK], m[MAXK], l[MAXK];
+    static double hs[MAXS], ms[MAXS], ls[MAXS];
     static int odd[MAXS];
     unsigned k = 0, n = 0;
+    all_sets(0);
+    unsigned long long hits20 = hits_ns(20);
+    all_sets(WAY);
+    unsigned reps = (unsigned)(20 * probe_ns() / hits20);   /* passes of hits as long as one of misses */
     unsigned long long end = now_ns() + secs * 1000000000ull, was = (unsigned long long)wall();
     printf("trace: %d loads that miss, the median of each second in us (/ even)\n ", SETS);
     while (now_ns() < end) {
@@ -374,6 +385,7 @@ static void trace_mode(unsigned secs) {
                 odd[n] = was % 2;
                 hs[n] = median(h, k);
                 ms[n] = median(m, k);
+                ls[n] = median(l, k);
                 printf("%s%.1f", odd[n] ? " " : " /", ms[n] / 1e3);
                 n++;
             }
@@ -381,16 +393,18 @@ static void trace_mode(unsigned secs) {
             k = 0;
         }
         all_sets(0);
-        unsigned long long hit = probe_ns();
+        unsigned long long hit = probe_ns(), lng = hits_ns(reps);
         all_sets(WAY);
         unsigned long long miss = probe_ns();
         if (w - s < 0.1 || w - s > 0.9 || k >= MAXK) continue;   /* (not at the edge of a second) */
         h[k] = hit;
+        l[k] = lng;
         m[k++] = miss;
     }
     printf("\n");
     odd_even("misses", ms, odd, n);
     odd_even("hits", hs, odd, n);
+    odd_even("long hits", ls, odd, n);
 }
 
 /* ---- writes: host calls that keep the ARM side busy */

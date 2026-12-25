@@ -263,7 +263,7 @@ with the paths the board no longer takes (memory through the mailbox).
   window is in its memory). It reads clients' `/proc/<pid>/stat`, which needs no
   privilege. Not started as root (the simulation), it stays as it is.
 - **Stop interrupt:** after resuming a context the daemon spins on its STATE for
-  100 µs (`--spin-us`), then enables the context's IRQ_EN bit and sleeps. One thread
+  100 µs (`--spin-us`; a longer time hides a small timing trace and costs ARM time, `r4.md` §8), then enables the context's IRQ_EN bit and sleeps. One thread
   takes the interrupt (the PYNQ image's `fabric` UIO device, GIC SPI 89) and wakes
   the contexts whose IRQ_PEND bits were set. A long computation costs no CPU.
 - **binfmt_misc** is not in the PYNQ kernel: `boards/ultra96v2/binfmt_misc` builds
@@ -316,7 +316,7 @@ with the paths the board no longer takes (memory through the mailbox).
 
   | Mode | What programs can learn of each other from timing | Cost |
   |---|---|---|
-  | `slots` (default) | on one core only a trace (a miss takes 0.5% longer or shorter); across two cores, clearly how much the other uses the memory (up to 13%) | a slot each in turn |
+  | `slots` (default) | on one core only a trace (0.5% on stretches over 100 µs, from the ARM's wake-up for a host call, [r4.md](r4.md) §8); across two cores, clearly how much the other uses the memory (up to 13%) | a slot each in turn |
   | `users` (D-113) | between programs of different Linux users only that trace, on all cores (0.1% at most across cores); between programs of one user as `slots` | a core idles when the user whose slot it is has no program on it |
   | `soft-slots`, `turns` | as `slots` on one core, kept by the manager and less exact (D-089, D-091) | more than `slots` |
   | `off` | which cache lines others use, and when they run | none |

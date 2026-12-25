@@ -433,3 +433,15 @@ process, with a memory for each and checks in the compiled code.
 - For components that trust each other only. D-098 (a context each) stands, and R4's call
   instruction makes the switch cheap without giving anything up.
 - Timing between the programs of one composition is not hidden: they share a slot.
+
+## A clock that the core reads itself (26 Dec 2026)
+
+**Observation:** a program reads the time with a host call, so the ARM's wake-up is in what it measures, and
+that wake-up tells a little about what other programs do ([r4.md](r4.md) §8, "What is left on one core").
+
+- **In the core:** the import `clock_gettime` answered from a counter in the core, as an instruction or a gate, needs no
+  ARM. It would also make reading the time some 100 times cheaper than the 14 µs of today.
+- **What to look at first:** a finer clock helps a spy with everything else it times. In its own slot a
+  program could count instructions anyway, so slots must hide what they hide against such a clock too.
+- Replay needs each value in the log, as with a host call.
+- To be decided with the next RTL change that touches host calls.
