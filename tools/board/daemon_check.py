@@ -57,6 +57,9 @@ OUT = ROOT / "build" / "board-daemon"
 # phase 7: ping-pong programs at once, each under RING_MAX_S of its own time (0.2 to
 # 0.8 s on VERSION 10 with D-086; 58 s when every waiting thread was parked at a tick)
 RINGS, RING_N, RING_MAX_S = 4, 20000, 5.0
+# (a ring's threads that do not all fit a core's contexts are swapped at every hop: two cores
+# on the Ultra96 have 2 contexts each, and take 19 s)
+RING_THREADS, RING_SWAPPED_MAX_S = 4, 40.0
 REMOTE = "/tmp/wpu-daemon-check"
 # phase 10: random component types, and compositions at once
 COMP_SEEDS, COMP_LANES = 40, 6
@@ -65,6 +68,7 @@ COMP_SEEDS, COMP_LANES = 40, 6
 ENV = {"HOME": "/tmp", "USER": "wpu-check", "LANG": "C", "PATH": "/usr/bin:/bin"}
 
 STOP_N = 1000000
+BIG = 5                      # phase 6: the programs that do not fit into memory together
 SMALL = b"to be or not to be that is the question whether tis nobler in the mind\n"
 
 
@@ -241,9 +245,9 @@ def board_script(cs, copies: int, nctx_hint: int, tcs, comps) -> str:
     for name, prog, args, *_, opts in tcs:
         lines.append(thr("thrmany", name, prog, args, opts) + " &")
     lines += ["bash one.sh thrmany primes primes 20000 &", "wait",
-              "# 6. memory: three programs asking for 1500 pages each, more than fits at once:",
-              "# the last waits for a buffer (D-070), then runs"]
-    for k in range(3):
+              f"# 6. memory: {BIG} programs asking for 1500 pages each, two fit at once:",
+              "# the others wait for a buffer (D-070), then run"]
+    for k in range(BIG):
         lines.append(f"{run} /usr/local/bin/wpu-run --pages 1500 ./primes.wasm {STOP_N} < /dev/null "
                      f"> res/mem{k}-primes.txt 2> res/mem{k}-primes.err &")
     lines += ["wait", f"# 7. rings (D-086): {RINGS} lockbench ping-pong programs of 4 threads at once"]
@@ -268,6 +272,7 @@ def board_script(cs, copies: int, nctx_hint: int, tcs, comps) -> str:
               f"for k in $(seq {COMP_LANES}); do ( for c in $comps; do comp $k $c; done ) & done"]
     lines += ["wait", "# 11. signals (D-102)", "python3 signals.py . > res/signals.txt 2>&1", "wait",
               'sudo journalctl -u wpu-mgrd --since "$since" --no-pager -o cat > res/daemon.log',
+              "sudo journalctl -u wpu-mgrd --no-pager -o cat | grep ' live programs, ' | tail -1 > res/build.txt",
               "systemctl is-active wpu-mgrd > res/active.txt"]
     out = []
     for x in lines:                               # when each phase began: res/phases.txt
@@ -383,7 +388,7 @@ def main() -> int:
             err = out.with_suffix(".err").read_text(errors="replace").strip()[-200:]
             bad.append(f"{out.stem}: output differs from primes {STOP_N} alone; {err}")
     if not any("waiting for memory" in ln for ln in log):
-        bad.append("memory: no program waited for a buffer (three of 1500 pages should not fit at once)")
+        bad.append(f"memory: no program waited for a buffer ({BIG} of 1500 pages should not fit at once)")
     for out in sorted(res.glob("stop*-primes.txt")):
         n += 1
         # the killed one: whatever it printed before the kill, a prefix
@@ -422,6 +427,8 @@ def main() -> int:
     if not said or not said[-1].endswith(" 0 bad"):
         bad += [f"signals: {x}" for x in said if not x.startswith("ok ")] or ["signals: nothing said"]
 
+    nctx = int(re.search(r"(\d+) contexts, ", (res / "build.txt").read_text())[1])       # (of a core)
+    ring_max = RING_MAX_S if nctx >= RING_THREADS else RING_SWAPPED_MAX_S
     rings = []
     for k in range(RINGS):
         n += 1
@@ -432,8 +439,8 @@ def main() -> int:
             bad.append(f"ring{k}: {out.strip()[-120:]} {err.strip()[-200:]}")
             continue
         rings.append(secs)
-        if secs > RING_MAX_S:
-            bad.append(f"ring{k}: {secs:.1f} s, more than {RING_MAX_S} s (a ring that holds fewer contexts "
+        if secs > ring_max:
+            bad.append(f"ring{k}: {secs:.1f} s, more than {ring_max} s (a ring that holds fewer contexts "
                        "than threads? D-086, D-087)")
 
     def has(pid: str, what: str) -> bool:

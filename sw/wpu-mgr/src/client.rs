@@ -246,8 +246,9 @@ pub fn main(a: Vec<String>) -> Result<u8, String> {
     }
     let f = Final::read(&mut s).map_err(|e| format!("the daemon ended the program without a result: {e}"))?;
     if stats {
-        eprintln!("[wpu-run] context {ctx}: {:.3} s, {} instructions, {} host calls ({:.1} us each in the daemon)",
-                  t0.elapsed().as_secs_f64(), f.retired, f.host_calls,
+        let core = if ctx >> 8 > 0 { format!("core {}, ", ctx >> 8) } else { String::new() };
+        eprintln!("[wpu-run] {core}context {}: {:.3} s, {} instructions, {} host calls ({:.1} us each in the daemon)",
+                  ctx & 0xFF, t0.elapsed().as_secs_f64(), f.retired, f.host_calls,
                   f.host_ns as f64 / 1e3 / f.host_calls.max(1) as f64);
     }
     match f.kind {

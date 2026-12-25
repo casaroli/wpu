@@ -3,7 +3,8 @@
 # root to open the WPU, then runs as the user wpu (install.sh creates it).
 # Options for the daemon (`wpu-mgr` without arguments lists them) go in /etc/default/wpu-mgrd as
 # WPU_MGRD_ARGS, e.g. WPU_MGRD_ARGS="--isolate off" (programs share the core; the
-# default is slots, D-089).
+# default is slots, D-089) or "--isolate users" (one Linux user's programs at a time on
+# all cores, D-113). docs/mgr.md has a table of the modes.
 [Unit]
 Description=WPU daemon (WebAssembly Processing Unit)
 After=local-fs.target

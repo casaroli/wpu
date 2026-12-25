@@ -31,6 +31,7 @@ import socket
 import struct
 import subprocess
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -40,14 +41,14 @@ sys.path[:0] = [str(ROOT / "sw"), str(ROOT / "tests"), str(Path(__file__).parent
 import cocotb  # noqa: E402
 from cocotb.handle import Immediate  # noqa: E402
 from cocotb.task import bridge, resume  # noqa: E402
-from cocotb.triggers import ClockCycles, FallingEdge  # noqa: E402
+from cocotb.triggers import FallingEdge, Timer  # noqa: E402
 
-from test_shell import BOARD, BUILD_ID, _setup  # noqa: E402
+from test_shell import BOARD, BUILD_ID, SMALL, _setup  # noqa: E402
 
 # WPU_FPU=0: a core without the float unit (D-107), built beside the other; the images
 # made in advance then have software floats
 FPU = os.environ.get("WPU_FPU", "1") != "0"
-BUILD = ROOT / "build" / "sim" / ("mgr" if FPU else "mgr-nofpu")
+BUILD = ROOT / "build" / "sim" / (("mgr" if FPU else "mgr-nofpu") + "-small" * SMALL)
 RUN = Path(os.environ.get("WPU_RUN_DIR", BUILD))    # one simulation's own files
 MGR_DIR = ROOT / "sw" / "wpu-mgr"
 MGR = MGR_DIR / "target" / "release" / "wpu-mgr"
@@ -85,10 +86,11 @@ class Stream:
 
 
 class Server:
-    """The manager's transport protocol, served from a bridge thread."""
+    """The manager's transport protocol, served from a bridge thread. While nobody asks for
+    anything it waits `wait` seconds, then runs the clock for `step` cycles."""
 
-    def __init__(self, dut, t):
-        self.dut, self.t = dut, t
+    def __init__(self, dut, t, wait: float = 0.002, step: int = 1000):
+        self.dut, self.t, self.wait, self.step = dut, t, wait, step
         self.mem = dut.u_ddr.mem
         self.sock = socket.create_server(("127.0.0.1", 0))
         self.port = self.sock.getsockname()[1]
@@ -110,16 +112,17 @@ class Server:
             self.mem[i].value = Immediate(int.from_bytes(raw[16 * k:16 * k + 16], "little"))
 
     async def _idle(self) -> None:
-        await ClockCycles(self.dut.clk, 1000)
+        await Timer(10 * self.step, unit="ns")    # (one wait: ClockCycles is Python at each edge)
         await FallingEdge(self.dut.clk)          # (where every request ends)
 
     def serve(self) -> None:
-        self.sock.settimeout(30)                 # the manager failed before connecting
-        try:
-            conn, _ = self.sock.accept()
-        except TimeoutError:
-            self.sock.close()
-            return
+        end = time.monotonic() + 30              # the manager failed before connecting
+        while not select.select([self.sock], [], [], self.wait)[0]:
+            if time.monotonic() > end:
+                self.sock.close()
+                return
+            resume(self._idle)()                 # (another core's server goes on meanwhile)
+        conn, _ = self.sock.accept()
         conn.settimeout(None)
         conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         f = Stream(conn)
@@ -137,7 +140,7 @@ class Server:
                 # The board's clock runs also while nobody asks for anything, and the
                 # daemon counts on it: with every program waiting for its slot, only the
                 # time that passes opens the next one.
-                while not select.select([conn], [], [], 0.002)[0]:
+                while not select.select([conn], [], [], self.wait)[0]:
                     resume(self._idle)()
                 op = f.read(1)
                 if not op:

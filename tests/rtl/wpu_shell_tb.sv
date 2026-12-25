@@ -4,6 +4,7 @@
 module wpu_shell_tb #(
     parameter int NCTX = 8, CODE_AW = 23, STACK_AW = 14, CSTACK_AW = 10, GLOBALS_AW = 10,
     parameter int TABLE_AW = 12, MEM_AW = 26,
+    parameter int CACHE_AW = 10, IC_AW = 10, NBP = 4, NWP = 2, NKW = 8,
     parameter bit FPU = 1,
     parameter logic [31:0] BUILD_ID = 32'h5157_0001
 ) (
@@ -44,6 +45,7 @@ module wpu_shell_tb #(
 
     axil_wpu #(.ADDR_W(28), .NCTX(NCTX), .CODE_AW(CODE_AW), .STACK_AW(STACK_AW), .CSTACK_AW(CSTACK_AW),
                .GLOBALS_AW(GLOBALS_AW), .TABLE_AW(TABLE_AW), .MEM_AW(MEM_AW),
+               .CACHE_AW(CACHE_AW), .IC_AW(IC_AW), .NBP(NBP), .NWP(NWP), .NKW(NKW),
                .FPU(FPU), .BUILD_ID(BUILD_ID)) u_shell (.*);
 
     wpu_ddr_sim #(.AW(MEM_AW)) u_ddr (.clk, .rst_n,

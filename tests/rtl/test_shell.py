@@ -10,7 +10,9 @@ Environment:
     WPU_CORPUS=<pkl>          recorded M1 contexts (default build/corpus/m1.pkl)
     WPU_SHELL_EVERY=<n>       replay every n-th record (default 6)
     WPU_SHELL_LIMIT=<n>       only the first n of those
-    WPU_TESTCASE=<name>       run one cocotb test
+    WPU_TESTCASE=<a>[,<b>]    run only these cocotb tests
+    WPU_JOBS=<n>              simulations side by side (default 3): the replay is cut into n parts
+    WPU_BOARD=small           the sizes of one core of two on the Ultra96 (R4 step C)
 """
 
 from __future__ import annotations
@@ -20,6 +22,7 @@ import os
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -32,13 +35,17 @@ from cocotb.utils import get_sim_time  # noqa: E402
 
 from wpu.device import Transport  # noqa: E402
 
-BUILD = ROOT / "build" / "sim" / "shell"
+SMALL = os.environ.get("WPU_BOARD") == "small"
+BUILD = ROOT / "build" / "sim" / ("shell-small" if SMALL else "shell")
 CORPUS = Path(os.environ.get("WPU_CORPUS", ROOT / "build" / "corpus" / "m1.pkl"))
 PART = 500                                      # calls of a record replayed in one context
 PAGES = 64                                      # memory a record may have (a page is read back in 40 s)
 BUILD_ID = 0x5157_0001
 BOARD = {"NCTX": 8, "CODE_AW": 23, "STACK_AW": 15, "CSTACK_AW": 12, "GLOBALS_AW": 10,   # D-088
          "TABLE_AW": 12, "MEM_AW": 26}
+if SMALL:                                       # boards/ultra96v2/wpu/build.tcl, two cores
+    BOARD = {"NCTX": 2, "CODE_AW": 23, "STACK_AW": 13, "CSTACK_AW": 10, "GLOBALS_AW": 9, "TABLE_AW": 11,
+             "MEM_AW": 26, "CACHE_AW": 9, "IC_AW": 9, "NBP": 1, "NWP": 1, "NKW": 4}
 
 
 class AxiSim(Transport):
@@ -158,7 +165,7 @@ async def shell_registers(dut):
             assert info[k] == 1 << BOARD[aw], (k, info[k])
         # linear memory is the window below the code area (D-067)
         assert info["MEM_MAX"] == (1 << BOARD["MEM_AW"]) - (1 << BOARD["CODE_AW"]), info
-        d0, d7 = wpu.contexts[0], wpu.contexts[7]
+        d0, d7 = wpu.contexts[0], wpu.contexts[-1]
         d0.set("ENTRY", 0x1234_5678)
         d7.set("ENTRY", 0x0BAD_F00D)
         t.write_strb(REG | CTX_REGS | R["ENTRY"], 0xFFFF_FFFF, 0x3)   # partial: dropped
@@ -211,6 +218,8 @@ async def shell_corpus(dut):
         n = len(rec.calls)
         whole = n <= PART or rec.host_log or Image.from_bytes(rec.image).start is not None
         parts += [rec] if whole else [dataclasses.replace(rec, calls=rec.calls[i:i + PART]) for i in range(0, n, PART)]
+    shard, shards = (int(x) for x in os.environ.get("WPU_SHELL_PART", "0/1").split("/"))
+    parts = parts[shard::shards]                # (the runner's other simulations do the rest)
     todo = iter(enumerate(parts))               # (a lane takes the next one when it is free)
     lock = threading.Lock()
     stats = [ReplayStats() for _ in devs]
@@ -254,8 +263,9 @@ async def debug_session(dut):
     t = await _setup(dut)
     img = convert(wasmtime.wat2wasm(WAT_DEBUG))
     n = 12
+    room = {"stack_slots": 4096, "call_depth": 256}          # (a small core's is 8,192 and 1,024)
     expect = {}
-    ctx = Context(img, imports={0: lambda a: [a[0] * 3 + 1]}, sign=True,
+    ctx = Context(img, imports={0: lambda a: [a[0] * 3 + 1]}, sign=True, **room,
                   trace=lambda line: expect.__setitem__(ctx.retired, (ctx.sp, ctx.signature)))
     result = ctx.invoke("run", [n])
     total = ctx.retired
@@ -267,7 +277,7 @@ async def debug_session(dut):
 
     def body():
         dev = Wpu(t).carve(1)[0]
-        dev.load(Context(img, imports={0: h}), 1, {0: h})
+        dev.load(Context(img, imports={0: h}, **room), 1, {0: h})
         f = img.func_by_wasm_index(img.export("run").index)
         s = Session(dev, f.entry_pc, [n], img.types[f.type_id].params, checkpoint_every=16)
         assert s.state == S_HALTED and s.retired == 0, (s.state, s.retired)
@@ -298,7 +308,7 @@ async def debug_session(dut):
 
 # ------------------------------------------------------------------ pytest runner
 def test_shell_verilator():
-    from cocotb_tools.runner import get_runner
+    from cocotb_tools.runner import get_results, get_runner
     sys.path.insert(0, str(Path(__file__).parent))
     from test_core import _ensure_corpus
 
@@ -320,11 +330,32 @@ def test_shell_verilator():
         always=True,
         waves=bool(os.environ.get("WAVES")),
     )
-    runner.test(
-        hdl_toplevel="wpu_shell_tb",
-        test_module="test_shell",
-        test_dir=Path(__file__).parent,
-        build_dir=BUILD,
-        testcase=os.environ.get("WPU_TESTCASE") or None,
-        waves=bool(os.environ.get("WAVES")),
-    )
+    every = ["shell_registers", "debug_session", "shell_corpus"]
+    names = [x for x in os.environ.get("WPU_TESTCASE", "").split(",") if x] or every
+    jobs = 1 if os.environ.get("WAVES") else int(os.environ.get("WPU_JOBS", min(3, max(1, (os.cpu_count() or 2) - 1))))
+    todo = [(n, f"{k}/{jobs}") for n in names for k in range(jobs if n == "shell_corpus" else 1)]
+
+    def one(job: tuple[str, str]) -> str | None:
+        name, part = job
+        run = BUILD / f"run-{name}-{part.replace('/', '-')}"
+        run.mkdir(exist_ok=True)
+        (run / "results.xml").unlink(missing_ok=True)
+        try:
+            get_runner("verilator").test(
+                hdl_toplevel="wpu_shell_tb", hdl_toplevel_lang="verilog", test_module="test_shell",
+                test_dir=Path(__file__).parent, build_dir=BUILD, test_filter=rf"\.{name}$",
+                extra_env={"WPU_SHELL_PART": part}, results_xml=str(run / "results.xml"),
+                log_file=run / "sim.log", waves=bool(os.environ.get("WAVES")))
+        except SystemExit:
+            log = (run / "sim.log").read_text(errors="replace").splitlines()
+            return f"{name} {part}:\n" + "\n".join([ln[:1000] for ln in log if "ERROR" in ln][:20] or log[-20:])
+        if get_results(run / "results.xml")[0] != 1:
+            return f"{name}: not one test ran"
+        for ln in (run / "sim.log").read_text(errors="replace").splitlines():
+            if "shell corpus:" in ln or "debug session:" in ln:
+                print(f"{part} {ln.strip()}")
+        return None
+
+    with ThreadPoolExecutor(jobs) as ex:
+        bad = [e for e in ex.map(one, todo) if e]
+    assert not bad, "\n".join(bad)

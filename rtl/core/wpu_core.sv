@@ -59,6 +59,7 @@ module wpu_core
     parameter int NBP        = 4,    // hardware breakpoints
     parameter int NWP        = 2,    // hardware watchpoints
     parameter int NKW        = 8,    // kept-wait addresses of the notify filter (R2, 1..16)
+    parameter int CORES      = 1,    // cores in the build (1..16), for FEATURES: each is alike
     parameter bit FPU        = 1,    // the float unit (0: FLT and FCV are illegal instructions)
     parameter logic [31:0] SL_TAIL = 32'd512, // the pad's last cycles, in which no DDR word starts
     parameter logic [31:0] BUILD_ID = 32'h0  // git hash of the build (BUILD register)
@@ -737,11 +738,13 @@ module wpu_core
         return (33'(v) > room) ? room : 33'(v);
     endfunction
 
-    // the gates of a table that ends at `at`: inside the pool
+    // the gates of a table that ends at `at`: inside the pool, none behind its end. (With the
+    // table's length as the bank has it: where `lim` shortens it, no gate fits either way,
+    // and this need not wait for `lim`: it was the longest path.)
     function automatic logic [5:0] gates_lim(input logic [5:0] v, input logic [32:0] at);
         logic [32:0] room;
         room = (33'd1 << TABLE_AW) - at;
-        return (33'(v) > room) ? 6'(room) : v;
+        return (at >= (33'd1 << TABLE_AW)) ? 6'd0 : (33'(v) > room) ? 6'(room) : v;
     endfunction
 
     // limit for a linear-memory region at `base`: inside the window, not into the code
@@ -766,7 +769,7 @@ module wpu_core
         y.cstack_limit = CSW'(lim(32'(x.cstack_limit), CSTACK_AW, 32'(x.cstack_base)));
         y.n_globals    = 32'(lim(x.n_globals, GLOBALS_AW, 32'(x.globals_base)));
         y.table_len    = 32'(lim(x.table_len, TABLE_AW, 32'(x.table_base)));
-        y.n_gates      = gates_lim(x.n_gates, 33'(x.table_base) + 33'(y.table_len));
+        y.n_gates      = gates_lim(x.n_gates, 33'(x.table_base) + 33'(x.table_len));
         y.mem_base     = {x.mem_base[MEM_AW-1:2], 2'b00};
         y.mem_bytes    = (x.mem_bytes > mem_lim(32'hFFFF_FFFF, 32'(y.mem_base)))
                          ? mem_lim(32'hFFFF_FFFF, 32'(y.mem_base)) : x.mem_bytes;
@@ -1221,7 +1224,7 @@ module wpu_core
             G_VERSION:     return 32'd15;  // copy and fill (D-106); 14: FEATURES (D-107); 13: calls through gates (D-105); 12: save engine, PORT_DOM (D-093)
             G_PORT_DOM:    return {23'd0, pd_miss, 4'd0, port_dom};
             G_CALLS:       return calls;
-            G_FEATURES:    return {31'd0, FPU};
+            G_FEATURES:    return {24'd0, 4'(CORES - 1), 3'd0, FPU};
             G_ENGINE:      return {e_cnt, 8'd0, 4'(e_ctx), 3'd0, e_on};
             // [2] (VERSION 12): a pad, its switch done (the save engine may take any
             // context's words)

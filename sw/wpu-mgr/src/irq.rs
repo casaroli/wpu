@@ -25,7 +25,6 @@ struct State {
 
 pub struct Irq {
     t: Arc<dyn Transport>,
-    fd: i32,
     st: Mutex<State>,
     cv: Condvar,
     spin: Duration,
@@ -51,26 +50,29 @@ fn open_uio(name: &str) -> Result<i32, String> {
 }
 
 impl Irq {
-    /// Take the interrupt of UIO device `name` and start the interrupt thread.
-    pub fn start(t: Arc<dyn Transport>, name: &str, spin: Duration) -> Result<Arc<Irq>, String> {
+    /// Take the interrupt of UIO device `name`, which the cores behind `ts` share, and
+    /// start the interrupt thread; an `Irq` for each core.
+    pub fn start(ts: Vec<Arc<dyn Transport>>, name: &str, spin: Duration) -> Result<Vec<Arc<Irq>>, String> {
         let fd = open_uio(name)?;
-        t.write(REG | g::IRQ_EN, 0);
-        t.write(REG | g::IRQ_PEND, u32::MAX);
-        let irq = Arc::new(Irq { t, fd, st: Mutex::new(State { en: 0, events: 0 }), cv: Condvar::new(), spin,
-                                 interrupts: 0.into() });
-        let me = irq.clone();
-        std::thread::Builder::new().name("wpu-irq".into()).spawn(move || me.run())
+        let irqs: Vec<Arc<Irq>> = ts.into_iter().map(|t| {
+            t.write(REG | g::IRQ_EN, 0);
+            t.write(REG | g::IRQ_PEND, u32::MAX);
+            Arc::new(Irq { t, st: Mutex::new(State { en: 0, events: 0 }), cv: Condvar::new(), spin,
+                           interrupts: 0.into() })
+        }).collect();
+        let all = irqs.clone();
+        std::thread::Builder::new().name("wpu-irq".into()).spawn(move || Irq::run(fd, &all))
             .map_err(|e| e.to_string())?;
-        Ok(irq)
+        Ok(irqs)
     }
 
-    fn run(&self) {
+    fn run(fd: i32, irqs: &[Arc<Irq>]) {
         loop {
             // unmask (generic-uio masks the line when it fires), then wait for it
             let one: u32 = 1;
-            unsafe { libc::write(self.fd, &one as *const u32 as *const _, 4) };
+            unsafe { libc::write(fd, &one as *const u32 as *const _, 4) };
             let mut n: u32 = 0;
-            let k = unsafe { libc::read(self.fd, &mut n as *mut u32 as *mut _, 4) };
+            let k = unsafe { libc::read(fd, &mut n as *mut u32 as *mut _, 4) };
             if k != 4 {
                 if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
                     continue;
@@ -79,14 +81,26 @@ impl Irq {
                 std::thread::sleep(Duration::from_millis(10));
                 continue;
             }
-            self.interrupts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let pend = self.t.read(REG | g::IRQ_PEND);
-            self.t.write(REG | g::IRQ_PEND, pend);
-            let mut st = self.st.lock().unwrap();
-            st.events |= pend & st.en;
-            drop(st);
-            self.cv.notify_all();
+            // the line stays up while any core has a bit pending and enabled: one that
+            // comes after its core was read raises it again
+            for i in irqs {
+                i.take();
+            }
         }
+    }
+
+    /// Take this core's stops and wake their waiters.
+    fn take(&self) {
+        let pend = self.t.read(REG | g::IRQ_PEND);
+        if pend == 0 {
+            return;
+        }
+        self.interrupts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.t.write(REG | g::IRQ_PEND, pend);
+        let mut st = self.st.lock().unwrap();
+        st.events |= pend & st.en;
+        drop(st);
+        self.cv.notify_all();
     }
 
     fn running(&self, ctx: u32) -> bool {

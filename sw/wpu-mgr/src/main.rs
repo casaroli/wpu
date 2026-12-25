@@ -36,6 +36,7 @@ mod regs;
 mod sched;
 mod sha256;
 mod signal;
+mod step;
 mod threads;
 mod transport;
 mod wasi;
@@ -62,19 +63,63 @@ static INPROC: AtomicBool = AtomicBool::new(false);
 /// through the broker
 static SIM: AtomicBool = AtomicBool::new(false);
 
-const WPU_PHYS: u64 = 0xA000_0000; // the Ultra96 build's AXI-Lite window (build.tcl)
+const WPU_PHYS: u64 = 0xA000_0000; // the first core's AXI-Lite window (build.tcl); the next one follows it
 const WPU_SPAN: usize = 0x1000_0000; // the whole window: registers, pools, linear memory
 const MEM_BYTES: usize = 128 << 20; // at most; the core's window and free CMA decide (D-069)
 
 fn open(sim: &Option<String>) -> Result<Arc<Wpu>, String> {
     let t: Arc<dyn Transport> = match sim {
-        Some(a) => Arc::new(transport::Sim::connect(a)?),
+        Some(a) => Arc::new(transport::Sim::connect(a.split(',').next().unwrap_or(a))?),
         #[cfg(target_os = "linux")]
-        None => Arc::new(transport::board::Board::open(WPU_PHYS, WPU_SPAN, MEM_BYTES)?),
+        None => Arc::new(transport::board::Board::open(WPU_PHYS, WPU_SPAN, MEM_BYTES, None)?),
         #[cfg(not(target_os = "linux"))]
         None => return Err("no board transport on this system; use --sim".into()),
     };
     Ok(Arc::new(Wpu::open(t)?))
+}
+
+/// Every core of the build (R4 step C): the first one says how many there are. `--sim`:
+/// an address for each, with commas between. Their programs' memory is in common, if
+/// each program has a buffer of its own (D-070).
+fn open_all(sim: &Option<String>) -> Result<Vec<Arc<Wpu>>, String> {
+    let cores = |t: &dyn Transport| 1 + (t.read(regs::REG | regs::g::FEATURES) >> 4 & 15);
+    let mut ts: Vec<Arc<dyn Transport>> = Vec::new();
+    match sim {
+        Some(a) => {
+            let first = transport::Sim::connect(a.split(',').next().unwrap_or(a))?;
+            let (n, window) = (cores(&first), first.ddr_window().1);
+            if n == 1 {
+                ts.push(Arc::new(first));
+            } else {
+                let code = 1u64 << first.read(regs::REG | regs::g::CODE_MAX).max(1).ilog2();
+                let pool = transport::SimPool::new(window, n, code);
+                ts.push(Arc::new(first.with_pool(pool.clone(), 0, code)));
+                for k in 1..n {
+                    let a = a.split(',').nth(k as usize).ok_or(format!("--sim: no address for core {k}"))?;
+                    ts.push(Arc::new(transport::Sim::connect(a)?.with_pool(pool.clone(), k, code)));
+                }
+            }
+        }
+        #[cfg(target_os = "linux")]
+        None => {
+            let first = transport::board::Board::open(WPU_PHYS, WPU_SPAN, MEM_BYTES, None)?;
+            let (n, mem) = (cores(&first), first.memory());
+            ts.push(Arc::new(first));
+            for k in 1..n as u64 {
+                ts.push(Arc::new(transport::board::Board::open(WPU_PHYS + k * WPU_SPAN as u64, WPU_SPAN, MEM_BYTES,
+                                                               Some(mem.clone()))?));
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        None => return Err("no board transport on this system; use --sim".into()),
+    }
+    let mut all: Vec<Arc<Wpu>> = Vec::new();
+    for (k, t) in ts.into_iter().enumerate() {
+        let mut w = Wpu::open(t)?;
+        w.beside(k as u32, all.first());
+        all.push(Arc::new(w));
+    }
+    Ok(all)
 }
 
 fn load_image(path: &str) -> Result<Image, String> {
@@ -523,7 +568,8 @@ fn main() -> ExitCode {
         match cmd.as_str() {
             "info" => {
                 let w = open(&sim)?;
-                println!("WPU build {:#x}, version {}, {} contexts", w.g(regs::g::BUILD), w.g(regs::g::VERSION), w.nctx);
+                println!("WPU build {:#x}, version {}, {} contexts, cores: {}", w.g(regs::g::BUILD), w.g(regs::g::VERSION),
+                         w.nctx, w.cores());
                 println!("pools: code {} B, stack {} slots, call stack {}, globals {}, table {}, memory {} B",
                          w.caps[0], w.caps[1], w.caps[2], w.caps[3], w.caps[4], w.caps[5]);
                 let (b, s) = w.t.ddr_window();
@@ -531,11 +577,11 @@ fn main() -> ExitCode {
                 Ok(0)
             }
             "run" => cmd_run(open(&sim)?, a),
-            "daemon" => daemon::main(open(&sim)?, a),
+            "daemon" => daemon::main(open_all(&sim)?, a),
             "demo" => cmd_demo(open(&sim)?, a),
             "bench" => cmd_bench(open(&sim)?, a.first().map(|s| s.as_str()).unwrap_or("wpu/bench")),
             _ => {
-                eprintln!("usage: wpu-mgr [--sim HOST:PORT] [--inproc] info | run [opts] PROG.wpu [ARGS] | demo DIR | bench DIR | daemon [--socket P] [--spin-us N] [--no-irq] [--contexts N] [--alive N] [--user U] [--isolate slots|turns|off]\n       wpu-mgr exec PROG [ARGS] (= wpu-run)");
+                eprintln!("usage: wpu-mgr [--sim HOST:PORT[,HOST:PORT]] [--inproc] info | run [opts] PROG.wpu [ARGS] | demo DIR | bench DIR | daemon [--socket P] [--spin-us N] [--no-irq] [--contexts N] [--alive N] [--user U] [--isolate slots|users|turns|soft-slots|off]\n       wpu-mgr exec PROG [ARGS] (= wpu-run)");
                 Ok(2)
             }
         }

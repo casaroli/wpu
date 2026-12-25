@@ -5,6 +5,18 @@
 // 4-beat INCR reads of a 64-byte line and single-beat writes, 16 bytes per beat.
 
 module wpu_top #(
+    // One core with 8 contexts; build.tcl sets smaller ones for two cores (R4 step C)
+    parameter        NCTX       = 8,
+    parameter        STACK_AW   = 15,         // D-088: 32 K slots, 4,096 a context
+    parameter        CSTACK_AW  = 12,         // D-088: 4,096 frames, 512 a context
+    parameter        GLOBALS_AW = 10,
+    parameter        TABLE_AW   = 12,
+    parameter        CACHE_AW   = 10,         // cache lines of 64 bytes: linear memory
+    parameter        IC_AW      = 10,         // and code
+    parameter        NBP        = 4,
+    parameter        NWP        = 2,
+    parameter        NKW        = 8,
+    parameter        CORES      = 1,          // in the build
     parameter        FPU      = 1,            // the float unit (D-107)
     parameter [31:0] BUILD_ID = 32'h0000_0000
 ) (
@@ -126,6 +138,8 @@ module wpu_top #(
     // 16 K stack slots, 1 K frames, 1 K globals, 4 K table entries. Linear memory: a
     // 256 MiB window in DDR: all of CMA (cma=256M, D-070/D-072; the host port shows 128 MiB of it
     // from PORT_BASE) (the manager sets its base), behind a 64 KiB cache.
+    wire [NCTX-1:0] run_c;
+    assign run = run_c;
     assign m_axi_arlen = 8'd3;    assign m_axi_arsize = 3'd4;  assign m_axi_arburst = 2'b01;
     assign m_axi_arcache = 4'b0011; assign m_axi_arprot = 3'b000;
     assign m_axi_awlen = 8'd0;    assign m_axi_awsize = 3'd4;  assign m_axi_awburst = 2'b01;
@@ -133,13 +147,19 @@ module wpu_top #(
     assign m_axi_wlast = 1'b1;
     axil_wpu #(
         .ADDR_W     (28),
-        .NCTX       (8),
+        .NCTX       (NCTX),
         .CODE_AW    (23),
-        .STACK_AW   (15),         // D-088: 32 K slots, 4,096 a context
-        .CSTACK_AW  (12),         // D-088: 4,096 frames, 512 a context
-        .GLOBALS_AW (10),
-        .TABLE_AW   (12),
+        .STACK_AW   (STACK_AW),
+        .CSTACK_AW  (CSTACK_AW),
+        .GLOBALS_AW (GLOBALS_AW),
+        .TABLE_AW   (TABLE_AW),
         .MEM_AW     (28),
+        .CACHE_AW   (CACHE_AW),
+        .IC_AW      (IC_AW),
+        .NBP        (NBP),
+        .NWP        (NWP),
+        .NKW        (NKW),
+        .CORES      (CORES),
         .FPU        (FPU != 0),
         .BUILD_ID   (BUILD_ID)
     ) u_wpu (
@@ -181,7 +201,7 @@ module wpu_top #(
         .m_axi_bvalid   (m_axi_bvalid),
         .m_axi_bready   (m_axi_bready),
         .o_running      (running),
-        .o_run          (run),
+        .o_run          (run_c),
         .o_irq          (irq)
     );
 endmodule

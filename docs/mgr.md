@@ -33,6 +33,7 @@ sudo ./wpu-mgr run [--env K=V] [--stdin F|-] [--pages N] [--fuel N] [--stats] pr
 | `src/main.rs` | `info`, `run`, `demo` (the R1 demo), `bench`, `daemon`, `exec`; `--inproc` keeps WASI in the manager |
 | `src/daemon.rs` | wpu-mgrd (D-069): the socket, the protocol, a program's threads |
 | `src/sched.rs` | which programs' threads hold the contexts: the queue, turns and handoffs (D-087); isolation between programs (`--isolate`, D-089; the slots' rotation and clock, D-091) |
+| `src/step.rs` | `--isolate users` (D-113): the slots of all cores in step, one user's programs at a time |
 | `src/client.rs` | wpu-run (D-069): conversion cache, the request, the sandbox, serving WASI |
 | `src/irq.rs` | the stop interrupt (UIO): spin, then sleep |
 
@@ -310,6 +311,18 @@ with the paths the board no longer takes (memory through the mailbox).
   waiting for stdin give their contexts away, and Ctrl-Z parks a program while
   others wait. With `WPU_SWAP_CHECK` set the daemon reads back every swap-in and
   logs any difference (the simulation test does).
+- **Isolation between programs: `wpu-mgrd --isolate MODE`.** The service reads its options from
+  `/etc/default/wpu-mgrd`, for example `WPU_MGRD_ARGS="--isolate users"`; then `systemctl restart wpu-mgrd`.
+
+  | Mode | What programs can learn of each other from timing | Cost |
+  |---|---|---|
+  | `slots` (default) | on one core only a trace (a miss takes 0.5% longer or shorter); across two cores, clearly how much the other uses the memory (up to 13%) | a slot each in turn |
+  | `users` (D-113) | between programs of different Linux users only that trace, on all cores (0.1% at most across cores); between programs of one user as `slots` | a core idles when the user whose slot it is has no program on it |
+  | `soft-slots`, `turns` | as `slots` on one core, kept by the manager and less exact (D-089, D-091) | more than `slots` |
+  | `off` | which cache lines others use, and when they run | none |
+
+  Memory, code and state are isolated by the hardware in every mode. `r4.md` §8 explains
+  `users`, with what it does not hide.
 - **Isolation in the core's slots (D-092, D-093; VERSION 11 and 12):** `--isolate
   slots`, the default. Each live program is a domain (1 to 15) in the core's own
   schedule; the core runs only the slot's domain, in slots of `--slot-len` cycles

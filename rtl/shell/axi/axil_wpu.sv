@@ -23,6 +23,12 @@ module axil_wpu #(
     parameter int GLOBALS_AW = 10,
     parameter int TABLE_AW   = 12,
     parameter int MEM_AW     = 26,     // linear-memory window in DDR
+    parameter int CACHE_AW   = 10,     // memory cache lines (64 bytes each)
+    parameter int IC_AW      = 10,     // instruction cache lines
+    parameter int NBP        = 4,      // breakpoints
+    parameter int NWP        = 2,      // watchpoints
+    parameter int NKW        = 8,      // kept-wait addresses of the notify filter
+    parameter int CORES      = 1,      // cores in the build, each behind a shell of its own
     parameter bit FPU        = 1,      // the float unit (D-107)
     parameter logic [31:0] BUILD_ID = 32'h0
 ) (
@@ -79,6 +85,7 @@ module axil_wpu #(
 
     wpu_core #(.NCTX(NCTX), .CODE_AW(CODE_AW), .STACK_AW(STACK_AW), .CSTACK_AW(CSTACK_AW),
                .GLOBALS_AW(GLOBALS_AW), .TABLE_AW(TABLE_AW), .MEM_AW(MEM_AW),
+               .CACHE_AW(CACHE_AW), .IC_AW(IC_AW), .NBP(NBP), .NWP(NWP), .NKW(NKW), .CORES(CORES),
                .FPU(FPU), .BUILD_ID(BUILD_ID)) u_core (
         .clk, .rst_n, .h_valid, .h_we, .h_addr, .h_wdata, .h_be, .h_ready, .h_rdata, .o_running, .o_run, .o_irq,
         .m_axi_araddr, .m_axi_arvalid, .m_axi_arready, .m_axi_rdata, .m_axi_rresp, .m_axi_rlast,

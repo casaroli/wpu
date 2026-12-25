@@ -101,7 +101,8 @@ pub struct Group {
     pub world: RwLock<()>,
     /// MEM, the memory's size in bytes, for every thread (changed under `world`)
     pub mem: AtomicU32,
-    wpu: Arc<Wpu>,
+    /// the core it runs on (it changes only while the program holds no context: `move_to`)
+    wpu: RwLock<Arc<Wpu>>,
     /// with isolation (D-089): the program's id in the scheduler, and its turns
     pub iso: std::sync::OnceLock<(u64, Arc<dyn crate::wpu::Turn>)>,
 }
@@ -112,11 +113,32 @@ impl Group {
         st.threads = vec![None; max_threads.max(1)];
         st.threads[0] = Some((0, None));
         Arc::new(Group { st: Mutex::new(st), cv: Condvar::new(), world: RwLock::new(()),
-                         mem: AtomicU32::new(mem), wpu, iso: std::sync::OnceLock::new() })
+                         mem: AtomicU32::new(mem), wpu: RwLock::new(wpu), iso: std::sync::OnceLock::new() })
     }
 
     pub fn lock(&self) -> MutexGuard<'_, State> {
         self.st.lock().unwrap()
+    }
+
+    pub fn wpu(&self) -> Arc<Wpu> {
+        self.wpu.read().unwrap().clone()
+    }
+
+    /// The program moves to core `to` (R4 step C), all its contexts given back: the waits
+    /// it keeps go from the old core's notify filter into the new one's.
+    /// `st` is its lock, taken before the one on where the program is (`daemon::Home`): in the
+    /// order in which a thread of it asks its scheduler something.
+    pub fn move_to(&self, st: &mut State, to: &Arc<Wpu>) {
+        let kept: Vec<usize> = (0..st.kept.len()).filter(|&i| st.kept[i].parked).collect();
+        for &i in &kept {
+            let (pa, kw) = (st.kept[i].pa, st.kept[i].kw);
+            self.filter_off(st, pa, kw);
+        }
+        *self.wpu.write().unwrap() = to.clone();
+        for &i in &kept {
+            let pa = st.kept[i].pa;
+            st.kept[i].kw = self.filter_on(st, pa);
+        }
     }
 
     /// Its addresses' tag in the notify filter: the program, with isolation.
@@ -125,11 +147,12 @@ impl Group {
     }
 
     fn swait(&self, ctx: u32, on: bool) {
-        let mut s = self.wpu.swait.lock().unwrap();
+        let w = self.wpu();
+        let mut s = w.swait.lock().unwrap();
         let v = if on { *s | 1 << ctx } else { *s & !(1 << ctx) };
         if v != *s {
             *s = v;
-            self.wpu.t.write(REG | g::SWAIT, v);
+            w.t.write(REG | g::SWAIT, v);
         }
     }
 
@@ -151,7 +174,7 @@ impl Group {
     /// with no room there, SWAIT for every context the program holds while any such
     /// wait is kept. True: in the filter.
     fn filter_on(&self, st: &mut State, pa: u32) -> bool {
-        if self.wpu.kw_add(pa, self.tag()) {
+        if self.wpu().kw_add(pa, self.tag()) {
             return true;
         }
         st.overflow += 1;
@@ -166,7 +189,7 @@ impl Group {
     /// `filter_on` undone (the wait is over, or it was not parked after all).
     fn filter_off(&self, st: &mut State, pa: u32, kw: bool) {
         if kw {
-            self.wpu.kw_remove(pa, self.tag());
+            self.wpu().kw_remove(pa, self.tag());
             return;
         }
         st.overflow -= 1;
@@ -297,7 +320,7 @@ impl Group {
     /// before this notify.
     pub fn notify(&self, pa: u32, n: u32) -> u32 {
         let mut st = self.lock();
-        let t = &self.wpu.t;
+        let t = &self.wpu().t.clone();
         for slot in 0..st.threads.len() {
             let Some((_, Some(c))) = st.threads[slot] else { continue };
             let b = REG | CTX_REGS | c << 8;
@@ -375,7 +398,7 @@ impl Group {
         if crate::wpu::trace() {
             eprintln!("[grow c{ctx}] mem {mem:#x}");
         }
-        self.wpu.t.write(REG | CTX_REGS | ctx << 8 | r::GROW, mem);
+        self.wpu().t.write(REG | CTX_REGS | ctx << 8 | r::GROW, mem);
         self.set_mem(mem);
         st.grows += 1;
     }
@@ -426,7 +449,7 @@ impl Drop for Group {
     fn drop(&mut self) {
         let kept = std::mem::take(&mut self.st.get_mut().unwrap().kept);
         for k in kept.iter().filter(|k| k.parked && k.kw) {
-            self.wpu.kw_remove(k.pa, self.tag());
+            self.wpu().kw_remove(k.pa, self.tag());
         }
     }
 }

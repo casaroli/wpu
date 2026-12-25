@@ -89,8 +89,6 @@ struct Shared {
     images_at: u32,
     /// code regions shared by contexts running the same code: code -> (base, users)
     code: HashMap<Arc<[u8]>, (u32, u32)>,
-    /// the tags of the programs that others may call through gates (D-105)
-    tags: BTreeSet<u16>,
 }
 
 /// Context swapping (D-072, D-087): a program gives its contexts to waiting ones when
@@ -177,6 +175,8 @@ pub const QUANTUM: u32 = 1024;
 
 pub struct Wpu {
     pub t: Arc<dyn Transport>,
+    /// which core of the build this is (R4 step C)
+    pub core: u32,
     pub nctx: u32,
     /// the core has the float unit (D-107)
     pub float_unit: bool,
@@ -198,6 +198,9 @@ pub struct Wpu {
     wakers: Mutex<Vec<usize>>,
     /// the save engine (VERSION 12, D-093): one copy at a time
     engine: Mutex<()>,
+    /// the tags of the programs that others may call through gates (D-105); of all
+    /// cores, as a program keeps its tag when it moves
+    tags: Arc<Mutex<BTreeSet<u16>>>,
 }
 
 /// The notify filter, kept by the manager: the addresses where it keeps waits, and
@@ -424,13 +427,60 @@ impl Wpu {
             .map(|(i, &s)| Pool { size: s, align: match i { P_CODE => 4, P_MEM => PAGE as u32, _ => 1 }, used: vec![] })
             .collect();
         let float_unit = g(g::FEATURES) & 1 != 0;
-        Ok(Wpu { nctx, caps, float_unit, t, sh: Mutex::new(Shared { pools, images: Pool { size: 0, align: PAGE as u32, used: vec![] },
-                                                     images_at: 0, code: HashMap::new(), tags: BTreeSet::new() }), irq: Default::default(),
+        Ok(Wpu { core: 0, nctx, caps, float_unit, t, sh: Mutex::new(Shared { pools, images: Pool { size: 0, align: PAGE as u32, used: vec![] },
+                                                     images_at: 0, code: HashMap::new() }), irq: Default::default(),
                  port: Mutex::new(()), swait: Mutex::new(0),
                  kw: Mutex::new(Kw { waits: Vec::new(), regs: vec![None; nkw as usize], shown: 0,
                                      quota: nkw as usize }),
                  pokes: Default::default(), wakers: Mutex::new(vec![0; nctx as usize]),
-                 engine: Mutex::new(()) })
+                 engine: Mutex::new(()), tags: Default::default() })
+    }
+
+    /// This is core `k` of the build, `first` the first one (R4 step C).
+    pub fn beside(&mut self, k: u32, first: Option<&Arc<Wpu>>) {
+        self.core = k;
+        if let Some(f) = first {
+            self.tags = f.tags.clone();
+        }
+    }
+
+    /// One user more of code `key` (`n` bytes of the code area) on this core: its base there.
+    /// Loaded unless it is there already.
+    pub fn hold_code(&self, key: &Arc<[u8]>, n: u32) -> Result<u32, String> {
+        let mut sh = self.sh.lock().unwrap();
+        if let Some(e) = sh.code.get_mut(key) {
+            e.1 += 1;
+            return Ok(e.0);
+        }
+        let b = sh.pools[P_CODE].alloc(n).ok_or(format!("no room for {n} in {} on core {}", POOLS[P_CODE], self.core))?;
+        // (under the lock: another thread of the program finds the code complete)
+        let words: Vec<u32> = key.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        self.t.write_block(POOL_REGS[P_CODE].0 + POOL_REGS[P_CODE].1 * b, &words);
+        sh.code.insert(key.clone(), (b, 1));
+        Ok(b)
+    }
+
+    /// One user fewer of it.
+    pub fn drop_code(&self, key: &Arc<[u8]>, n: u32) {
+        let mut sh = self.sh.lock().unwrap();
+        let e = sh.code.get_mut(key).unwrap();
+        e.1 -= 1;
+        if e.1 == 0 {
+            let b = e.0;
+            sh.code.remove(key);
+            sh.pools[P_CODE].free(b, n);
+        }
+    }
+
+    /// The core has written everything to DDR that its programs stored so far.
+    pub fn drain(&self) {
+        let c0 = self.t.read(REG | g::CYC_LO);
+        while self.t.read(REG | g::MCACHE) & 1 == 0 {
+            if self.t.read(REG | g::CYC_LO).wrapping_sub(c0) > DRAIN_CYCLES {
+                eprintln!("wpu-mgrd: core {}: the write buffer did not drain", self.core);
+                break;
+            }
+        }
     }
 
     /// Set aside `n` images of `IMAGE_RESERVE` bytes at the top of the memory pool,
@@ -589,24 +639,37 @@ impl Wpu {
 
     /// The schedule from the next slot on: `doms` in order, a slot each (at most 16).
     pub fn slots_sched(&self, doms: &[u8]) {
-        let t = &self.t;
-        let d: Vec<u8> = if doms.is_empty() { vec![0] } else { doms[..doms.len().min(16)].to_vec() };
-        let (mut lo, mut hi) = (0u32, 0u32);
-        for (i, &x) in d.iter().enumerate() {
-            if i < 8 {
-                lo |= (x as u32 & 15) << (4 * i);
-            } else {
-                hi |= (x as u32 & 15) << (4 * (i - 8));
-            }
-        }
-        t.write(REG | g::SCHED0, lo);
-        t.write(REG | g::SCHED1, hi);
-        t.write(REG | g::SCHED_N, d.len() as u32);
+        let mut d = [0u8; 16];
+        let n = doms.len().min(16);
+        d[..n].copy_from_slice(&doms[..n]);
+        self.slots_table(&d);
+        self.slots_n(n.max(1) as u32);
+    }
+
+    /// The schedule's table alone, and the slots in a round alone.
+    pub fn slots_table(&self, doms: &[u8; 16]) {
+        let half = |d: &[u8]| d.iter().rev().fold(0u32, |a, &x| a << 4 | (x as u32 & 15));
+        self.t.write(REG | g::SCHED0, half(&doms[..8]));
+        self.t.write(REG | g::SCHED1, half(&doms[8..]));
+    }
+    pub fn slots_n(&self, n: u32) {
+        self.t.write(REG | g::SCHED_N, n);
+    }
+
+    /// Slots of `len` cycles from the next one on.
+    pub fn slots_len(&self, len: u32) {
+        self.t.write(REG | g::SLOT_LEN, len);
     }
 
     /// The core's slot now: its domain, whether that domain runs (its run window,
     /// switch done), the CYCLES its grid started at, and CYCLES now.
     pub fn slot_now(&self) -> (u8, bool, u64, u64) {
+        let x = self.slot_look();
+        (x.dom, x.runs, x.at, x.now)
+    }
+
+    /// The same with the slot's index in the schedule.
+    pub fn slot_look(&self) -> crate::step::Look {
         let t = &self.t;
         let s = t.read(REG | g::SLOTS);
         let at = loop {
@@ -623,7 +686,7 @@ impl Wpu {
                 break (hi as u64) << 32 | lo as u64;
             }
         };
-        ((s >> 4 & 15) as u8, s & 3 == 3, at, now)
+        crate::step::Look { runs: s & 3 == 3, idx: (s >> 8 & 15) as usize, dom: (s >> 4 & 15) as u8, at, now }
     }
 
     /// Empty both caches (isolation, D-089): the write buffer drains, every line of
@@ -656,6 +719,16 @@ impl Wpu {
             self.t.write(REG | g::SWAIT, *s);
         }
         r
+    }
+
+    /// How many cores the build has.
+    pub fn cores(&self) -> u32 {
+        1 + (self.g(g::FEATURES) >> 4 & 15)
+    }
+
+    /// Context `ctx` as a client is told it: the core in the bits above.
+    pub fn place(&self, ctx: u32) -> u32 {
+        self.core << 8 | ctx
     }
 
     pub fn g(&self, a: u32) -> u32 {
@@ -1194,18 +1267,13 @@ impl Program {
         }
         let Some(key) = self.code_key.take() else { return };
         if let Some(t) = self.tag.take() {
-            self.wpu.sh.lock().unwrap().tags.remove(&t);
+            self.wpu.tags.lock().unwrap().remove(&t);
         }
         if self.parked.take().is_some() {
             // swapped out: its block-RAM regions are already free and the context is
             // someone else's; only code and memory remain
+            self.drop_code(&key);
             let mut sh = self.wpu.sh.lock().unwrap();
-            let e = sh.code.get_mut(&key).unwrap();
-            e.1 -= 1;
-            if e.1 == 0 {
-                sh.code.remove(&key);
-                sh.pools[P_CODE].free(self.bases[P_CODE], self.sizes[P_CODE]);
-            }
             if self.shared_mem {
                 // a thread: the memory is the main thread's
             } else if self.own_mem {
@@ -1372,6 +1440,9 @@ impl Program {
     /// Swap in (D-072) to context `ctx` (free, READY): new block-RAM regions, the
     /// saved registers and contents, the saved state (HOSTCALL: the pending call).
     pub fn unpark(&mut self, ctx: u32) -> Result<(), String> {
+        if self.is_parked() {
+            self.follow()?;
+        }
         let pk = self.parked.take().ok_or("not parked")?;
         {
             let mut sh = self.wpu.sh.lock().unwrap();
@@ -1451,6 +1522,37 @@ impl Program {
 
     pub fn is_parked(&self) -> bool {
         self.parked.is_some()
+    }
+
+    /// Swapped out: go with the program if it moved to another core since (R4 step C).
+    /// Its memory and its image stay; its code goes into that core's code area, unless it
+    /// is there. A program holds no context while it moves, so one that has a context for
+    /// this `Program` stays where it is until that is given back.
+    fn follow(&mut self) -> Result<(), String> {
+        let Some(g) = self.group.clone() else { return Ok(()) };
+        if let Some(d) = g.iso.get().and_then(|t| t.1.dom()) {
+            self.dom = d;
+        }
+        let to = g.wpu();
+        if Arc::ptr_eq(&to, &self.wpu) {
+            return Ok(());
+        }
+        let Some(key) = self.code_key.clone() else { return Ok(()) };
+        let base = to.hold_code(&key, self.sizes[P_CODE])?;
+        self.drop_code(&key);
+        self.tlog(format_args!("moved from core {} to {}", self.wpu.core, to.core));
+        self.wpu = to;
+        self.bases[P_CODE] = base;
+        Ok(())
+    }
+
+    fn drop_code(&self, key: &Arc<[u8]>) {
+        self.wpu.drop_code(key, self.sizes[P_CODE]);
+    }
+
+    /// Its code and the room that takes, for `Wpu::hold_code`.
+    pub fn code(&self) -> Option<(Arc<[u8]>, u32)> {
+        self.code_key.clone().map(|k| (k, self.sizes[P_CODE]))
     }
 
     /// Add the time since `t0` to stage `i` (WPU_PROFILE); returns now.
@@ -1622,10 +1724,10 @@ impl Program {
         if let Some(t) = self.tag {
             return Ok(t);
         }
-        let mut sh = self.wpu.sh.lock().unwrap();
-        let t = (1..=u16::MAX).find(|t| !sh.tags.contains(t)).ok_or("no tag left")?;
-        sh.tags.insert(t);
-        drop(sh);
+        let mut tags = self.wpu.tags.lock().unwrap();
+        let t = (1..=u16::MAX).find(|t| !tags.contains(t)).ok_or("no tag left")?;
+        tags.insert(t);
+        drop(tags);
         self.tag = Some(t);
         if !self.is_parked() {
             self.set(r::LINK, (t as u32) << 16);
@@ -2721,6 +2823,19 @@ pub struct Mem<'a> {
 const DRAIN_CYCLES: u32 = 200_000;
 
 impl<'a> Mem<'a> {
+    /// The program may have moved to another core while it is out of its context: act
+    /// on that one from now on. (A move empties the caches it moves to once the program's
+    /// contexts are all back, so what was written before it is seen there.)
+    fn follow(&mut self) {
+        if !self.p.is_parked() {
+            return;
+        }
+        if let Err(e) = self.p.follow() {
+            eprintln!("wpu-mgrd: {e}"); // (it fails again, and ends the program, as it goes back in)
+        }
+        self.hw = self.p.group.as_ref().and_then(|g| g.iso.get()).and_then(|t| t.1.dom());
+    }
+
     fn begin(p: &'a mut Program) -> Mem<'a> {
         let size = match &p.parked {
             Some(pk) => pk.regs.iter().find(|x| x.0 == r::MEM).map_or(0, |x| x.1),
@@ -2787,6 +2902,7 @@ impl<'a> Mem<'a> {
         // still buffered): wait for the next window (the pad is at most ~80 us). In
         // its own window, after its writes drain (only its contexts run), or until
         // the window ends
+        self.follow();
         if let Some(d) = self.hw {
             let t = &self.p.wpu.t;
             loop {
@@ -2890,7 +3006,7 @@ impl<'a> Mem<'a> {
         if n == 0 {
             return Ok(());
         }
-        if self.aside {
+        if self.aside || self.hw.is_some() && self.p.is_parked() {
             self.dirty = true;
             return Ok(());
         }
@@ -2925,7 +3041,11 @@ impl<'a> Mem<'a> {
 
     /// Make direct writes visible to the core: complete them, then invalidate the
     /// cache (it blocks new requests until it has started, so RESUME is safe).
-    fn end(self) {
+    fn end(mut self) {
+        if self.dirty {
+            self.p.wpu.t.barrier();
+            self.follow();
+        }
         if let (Some(d), true) = (self.hw, self.dirty) {
             // the core's slots: the cache is emptied now only if this is the
             // program's slot (the hardware decides, at the write); otherwise it holds

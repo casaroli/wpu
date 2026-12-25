@@ -22,6 +22,11 @@
  *   cacheprobe rate [SEC]        read the clock for SEC s; the reads in each 100 ms
  *   cacheprobe alt [MS [SEC]]    compute over every line for MS ms (1000), then write
  *                                64 KiB chunks for MS ms, and again: a sender
+ *   cacheprobe phases [SEC]      copy 64 KiB again and again in the even seconds of the wall
+ *                                clock, sleep in the odd ones: a victim for `trace`
+ *   cacheprobe trace [SEC]       time batches of loads that miss and that hit: the median of
+ *                                each second, and how far the odd ones are from the even
+ *                                ones (r4.md §8)
  *   cacheprobe writes [SEC [KIB]] write KIB KiB (64) to stdout over and over: a victim
  *                                that keeps the ARM side busy with host calls
  *
@@ -36,7 +41,9 @@
 #include <time.h>
 
 #define LINE 64
+#ifndef SETS                            /* (-DSETS=512: a core of two on the Ultra96) */
 #define SETS 1024
+#endif
 #define WAY (LINE * SETS)               /* lines this far apart share a set */
 
 static unsigned char *buf;              /* 2 * WAY bytes, WAY-aligned */
@@ -160,6 +167,7 @@ static void clock_mode(unsigned n, double *hit_ns, double *miss_ns) {
      * turns of 100 ms) would pull a mean far off */
     *hit_ns = (double)median(h, n);
     *miss_ns = ((double)median(ms, n) - *hit_ns) / SETS;
+    printf("  medians of a batch: hit %.0f ns, miss %.0f ns\n", *hit_ns, *hit_ns + *miss_ns * SETS);
     free(h);
     free(ms);
 }
@@ -311,6 +319,80 @@ static void rate_mode(unsigned secs) {
     free(b);
 }
 
+/* ---- phases: copies memory in the even seconds of the wall clock, sleeps in the odd ones;
+ *      trace: loads that miss, a batch at a time, by which kind of second it was */
+static double wall(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_REALTIME, &t);
+    return t.tv_sec + t.tv_nsec / 1e9;
+}
+
+static char from[65536], to[65536];
+static void phases_mode(unsigned secs) {
+    unsigned long long end = now_ns() + secs * 1000000000ull, copies = 0;
+    struct timespec nap = {0, 5000000};
+    while (now_ns() < end) {
+        if ((unsigned long long)wall() % 2) nanosleep(&nap, 0);
+        else {
+            memcpy(to, from, sizeof to);
+            sink += to[copies % sizeof to];
+            copies++;
+        }
+    }
+    printf("phases: %llu copies in %u s\n", copies, secs);
+}
+
+/* odd seconds against the mean of the even ones on both sides (that takes slow drift out) */
+static void odd_even(const char *what, const double *v, const int *odd, unsigned n) {
+    double m = 0, q = 0;
+    unsigned k = 0, up = 0;
+    for (int pass = 0; pass < 2; pass++)
+        for (unsigned i = 1; i + 1 < n; i++) {
+            if (!odd[i] || odd[i - 1] || odd[i + 1]) continue;
+            double d = v[i] - (v[i - 1] + v[i + 1]) / 2;
+            if (pass) q += (d - m / k) * (d - m / k);
+            else m += d, k++, up += d > 0;
+        }
+    if (k < 2) return;
+    printf("  %-6s odd - even: %+8.0f ns +- %.0f, above 0 in %u of %u\n", what, m / k,
+           __builtin_sqrt(q / (k - 1) / k), up, k);
+}
+
+static void trace_mode(unsigned secs) {
+    enum { MAXK = 4000, MAXS = 600 };
+    static unsigned long long h[MAXK], m[MAXK];
+    static double hs[MAXS], ms[MAXS];
+    static int odd[MAXS];
+    unsigned k = 0, n = 0;
+    unsigned long long end = now_ns() + secs * 1000000000ull, was = (unsigned long long)wall();
+    printf("trace: %d loads that miss, the median of each second in us (/ even)\n ", SETS);
+    while (now_ns() < end) {
+        double w = wall();
+        unsigned long long s = (unsigned long long)w;
+        if (s != was) {
+            if (k > 30 && n < MAXS) {
+                odd[n] = was % 2;
+                hs[n] = median(h, k);
+                ms[n] = median(m, k);
+                printf("%s%.1f", odd[n] ? " " : " /", ms[n] / 1e3);
+                n++;
+            }
+            was = s;
+            k = 0;
+        }
+        all_sets(0);
+        unsigned long long hit = probe_ns();
+        all_sets(WAY);
+        unsigned long long miss = probe_ns();
+        if (w - s < 0.1 || w - s > 0.9 || k >= MAXK) continue;   /* (not at the edge of a second) */
+        h[k] = hit;
+        m[k++] = miss;
+    }
+    printf("\n");
+    odd_even("misses", ms, odd, n);
+    odd_even("hits", hs, odd, n);
+}
+
 /* ---- writes: host calls that keep the ARM side busy */
 static void writes_mode(unsigned secs, unsigned kib) {
     unsigned long long end = now_ns() + secs * 1000000000ull, n = 0;
@@ -336,13 +418,15 @@ int main(int argc, char **argv) {
     else if (!strcmp(mode, "clock")) clock_mode(a ? a : 200, &h, &m);
     else if (!strcmp(mode, "spy")) spy_mode(a ? a : 200, b ? b : 1000);
     else if (!strcmp(mode, "victim")) victim_mode(argc > 2 ? a : SETS, b ? b : 10);
+    else if (!strcmp(mode, "phases")) phases_mode(a ? a : 20);
+    else if (!strcmp(mode, "trace")) trace_mode(a ? a : 20);
     else if (!strcmp(mode, "duty")) duty_mode(a, b, argc > 4 ? (unsigned)atoi(argv[4]) : 10);
     else if (!strcmp(mode, "turns")) turns_mode(a ? a : 20, b ? b : 3000);
     else if (!strcmp(mode, "writes")) writes_mode(a ? a : 10, b);
     else if (!strcmp(mode, "rate")) rate_mode(a ? a : 10);
     else if (!strcmp(mode, "alt")) alt_mode(a ? a : 1000, b ? b : 20);
     else {
-        fprintf(stderr, "usage: cacheprobe timer|clock|spy|victim|duty|turns|writes|rate|alt ...\n");
+        fprintf(stderr, "usage: cacheprobe timer|clock|spy|victim|duty|turns|writes|rate|alt|phases|trace ...\n");
         return 2;
     }
     return 0;

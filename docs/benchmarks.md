@@ -23,6 +23,7 @@ the A53 cores at 1.2 GHz.
 | Threads: pthreads, 4 workers on one mutex, 200,000 items | WPU 0.47 s using 0.03 s of CPU; WAMR 0.64 s using 2.14 s | [demo.md](demo.md) §5 |
 | Isolation: four 4-thread programs at once on 8 contexts, in the core's slots | 0.39 to 0.80 s each (37 s before the save engine) | [r2.md §10](r2.md), VERSION 12 |
 | Isolation: two busy programs at once, 10 s | 54,000 passes each in the core's slots, 10,000 without isolation (the cache thrashes), 107,000 alone | [r2.md §10](r2.md), VERSION 12 |
+| Isolation across two cores: what a spy's 512 misses take while the other core copies / sleeps | 359 / 321 µs by default; with `--isolate users` 0.0 to 0.4 µs apart | [r4.md §8](r4.md) |
 
 The speed comparisons run through the Python manager, which loads code into the
 core's on-chip code pool. With code in DDR behind the instruction cache (D-067, as

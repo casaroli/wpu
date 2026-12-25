@@ -5,7 +5,7 @@
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::regs::{CTX_REGS, REG, S_CALLING, S_RUNNING, S_WAITING, r};
@@ -101,6 +101,15 @@ pub trait Transport: Send + Sync {
     fn code_area(&self) -> Option<u64> {
         None
     }
+    /// The same buffers (`alloc_mem`) as `other`'s, at the same offsets: a program can move
+    /// from one's core to the other's (R4 step C).
+    fn shares_mem(&self, other: &dyn Transport) -> bool {
+        self.pool_id().is_some() && self.pool_id() == other.pool_id()
+    }
+    /// Which buffers those are; None: none of their own.
+    fn pool_id(&self) -> Option<usize> {
+        None
+    }
     /// A program with threads (R2) starts (true) or ends: the simulation keeps its
     /// stop waits short while any runs (`Sim::wait_stop`).
     fn threaded(&self, _on: bool) {}
@@ -143,13 +152,19 @@ pub mod board {
     pub struct Board {
         regs: *mut u32,
         regs_len: usize,
+        cma: Arc<Cma>,
+        code_off: Option<u64>,
+    }
+
+    /// The memory: every core of the build has the same (per program), or each a window of
+    /// its own (shared).
+    pub struct Cma {
         drm_fd: i32,
         /// the kernel's heap over the CMA area, or -1
         heap_fd: i32,
         win_phys: u64,
         win_len: u64,
         per_program: bool,
-        code_off: Option<u64>,
         bufs: Mutex<Vec<Buf>>,
     }
 
@@ -165,6 +180,8 @@ pub mod board {
     // store or a copy into a region only one thread uses (one context's memory).
     unsafe impl Send for Board {}
     unsafe impl Sync for Board {}
+    unsafe impl Send for Cma {}
+    unsafe impl Sync for Cma {}
 
     #[repr(C)]
     struct CreateBo {
@@ -265,8 +282,9 @@ pub mod board {
         /// program if CMA is pinned and fits the core's window (MEM_WIN); else one
         /// buffer, the largest power of two up to MEM_WIN and `max_bytes` that the
         /// free CMA holds, with the code area at its top (D-069). `WPU_SHARED_WINDOW`
-        /// forces the shared layout.
-        pub fn open(phys: u64, len: usize, max_bytes: usize) -> Result<Board, String> {
+        /// forces the shared layout. `first`: the build's first core, whose memory this
+        /// one uses too if it is per program.
+        pub fn open(phys: u64, len: usize, max_bytes: usize, first: Option<Arc<Cma>>) -> Result<Board, String> {
             unsafe {
                 let p = CString::new("/dev/mem").unwrap();
                 let fd = libc::open(p.as_ptr(), libc::O_RDWR | libc::O_SYNC);
@@ -279,17 +297,24 @@ pub mod board {
                 if regs == libc::MAP_FAILED {
                     return Err(err("mmap the WPU registers"));
                 }
+                let regs = regs as *mut u32;
+                let reg = |a: u32| ptr::read_volatile(regs.add((a / 4) as usize)) as u64;
+                let code = 1usize << reg(crate::regs::g::CODE_MAX).max(1).ilog2();
+                if let Some(cma) = first.filter(|c| c.per_program) {
+                    let code_off = Some(cma.alloc_bo(code)?);
+                    return Ok(Board { regs, regs_len: len, cma, code_off });
+                }
                 let p = CString::new("/dev/dri/renderD128").unwrap();
                 let drm_fd = libc::open(p.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC);
                 let p = CString::new("/dev/dma_heap/reserved").unwrap();
                 let heap_fd = if std::env::var_os("WPU_UNCACHED").is_some() { -1 }
                               else { libc::open(p.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
-                let mut b = Board { regs: regs as *mut u32, regs_len: len, drm_fd, heap_fd, win_phys: 0, win_len: 0,
-                                    per_program: false, code_off: None, bufs: Mutex::new(Vec::new()) };
+                let mut b = Cma { drm_fd, heap_fd, win_phys: 0, win_len: 0, per_program: false,
+                                  bufs: Mutex::new(Vec::new()) };
+                let mut code_off = None;
                 if drm_fd < 0 {
                     return Err(err("open /dev/dri/renderD128 (zocl)"));
                 }
-                let reg = |a: u32| ptr::read_volatile(b.regs.add((a / 4) as usize)) as u64;
                 let win = reg(crate::regs::g::MEM_WIN).max(1 << 20);
                 let pinned = std::fs::read_to_string("/proc/cmdline").ok().and_then(|c| cma_pinned(&c));
                 match pinned {
@@ -298,9 +323,7 @@ pub mod board {
                         b.win_phys = base;
                         b.win_len = size;
                         b.per_program = true;
-                        let code = 1u64 << reg(crate::regs::g::CODE_MAX).max(1).ilog2();
-                        let c = b.alloc_bo(code as usize)?;
-                        b.code_off = Some(c);
+                        code_off = Some(b.alloc_bo(code)?);
                     }
                     _ => {
                         let mut n = max_bytes.min(win as usize);
@@ -308,24 +331,28 @@ pub mod board {
                         while n > MIN_WINDOW && n + CMA_SPARE > free {
                             n /= 2;
                         }
-                        b.alloc_bo(n)?;
+                        let (phys, buf) = b.new_bo(n, false)?;
+                        (b.win_phys, b.win_len) = (phys, n as u64);
+                        b.bufs.get_mut().unwrap().push(buf);
                     }
                 }
-                Ok(b)
+                Ok(Board { regs, regs_len: len, cma: Arc::new(b), code_off })
             }
         }
 
-        /// Allocate and map a zocl CMA buffer; returns its offset in the window. In the
-        /// shared layout the first buffer is the window.
-        fn alloc_bo(&mut self, n: usize) -> Result<u64, String> {
-            let buf = unsafe { self.new_bo(n, false)? };
-            let (phys, buf) = buf;
-            if !self.per_program {
-                self.win_phys = phys;
-                self.win_len = n as u64;
-            }
+        /// Its memory, for the build's other cores.
+        pub fn memory(&self) -> Arc<Cma> {
+            self.cma.clone()
+        }
+    }
+
+    impl Cma {
+
+        /// Allocate and map a zocl CMA buffer; returns its offset in the window.
+        fn alloc_bo(&self, n: usize) -> Result<u64, String> {
+            let (_, buf) = unsafe { self.new_bo(n, false)? };
             let off = buf.off;
-            self.bufs.get_mut().unwrap().push(buf);
+            self.bufs.lock().unwrap().push(buf);
             Ok(off)
         }
 
@@ -421,7 +448,7 @@ pub mod board {
         }
     }
 
-    impl Drop for Board {
+    impl Drop for Cma {
         fn drop(&mut self) {
             for b in self.bufs.get_mut().unwrap().drain(..).collect::<Vec<_>>() {
                 self.drop_buf(&b);
@@ -433,8 +460,13 @@ pub mod board {
                 if self.heap_fd >= 0 {
                     libc::close(self.heap_fd);
                 }
-                libc::munmap(self.regs as *mut _, self.regs_len);
             }
+        }
+    }
+
+    impl Drop for Board {
+        fn drop(&mut self) {
+            unsafe { libc::munmap(self.regs as *mut _, self.regs_len) };
         }
     }
 
@@ -470,49 +502,52 @@ pub mod board {
             }
         }
         fn ddr_window(&self) -> (u64, u64) {
-            (self.win_phys, self.win_len)
+            (self.cma.win_phys, self.cma.win_len)
         }
         fn ddr_read(&self, off: u64, buf: &mut [u8]) {
-            let p = self.at(off, buf.len());
+            let p = self.cma.at(off, buf.len());
             unsafe { ptr::copy_nonoverlapping(p, buf.as_mut_ptr(), buf.len()) }
         }
         fn ddr_write(&self, off: u64, data: &[u8]) {
-            let p = self.at(off, data.len());
+            let p = self.cma.at(off, data.len());
             unsafe { ptr::copy_nonoverlapping(data.as_ptr(), p, data.len()) }
         }
         fn alloc_mem(&self, bytes: u64, cached: bool) -> Option<Result<u64, String>> {
-            if !self.per_program {
+            if !self.cma.per_program {
                 return None;
             }
             // at least a page: a program without memory still gets a (tiny) buffer
             let n = (bytes.max(4096) as usize).next_multiple_of(4096);
-            Some(unsafe { self.new_bo(n, cached) }.map(|(_, b)| {
+            Some(unsafe { self.cma.new_bo(n, cached) }.map(|(_, b)| {
                 let off = b.off;
-                self.bufs.lock().unwrap().push(b);
+                self.cma.bufs.lock().unwrap().push(b);
                 off
             }))
         }
         fn free_mem(&self, off: u64) {
             let b = {
-                let mut bufs = self.bufs.lock().unwrap();
+                let mut bufs = self.cma.bufs.lock().unwrap();
                 match bufs.iter().position(|b| b.off == off && Some(off) != self.code_off) {
                     Some(i) => bufs.swap_remove(i),
                     None => return,
                 }
             };
-            self.drop_buf(&b);
+            self.cma.drop_buf(&b);
         }
         fn export_mem(&self, off: u64) -> Option<std::os::fd::OwnedFd> {
             use std::os::fd::FromRawFd;
-            let h = self.bufs.lock().unwrap().iter().find(|b| b.off == off)?.handle;
+            let h = self.cma.bufs.lock().unwrap().iter().find(|b| b.off == off)?.handle;
             let mut p = PrimeHandle { handle: h, flags: (libc::O_CLOEXEC | libc::O_RDWR) as u32, fd: -1 };
-            if unsafe { libc::ioctl(self.drm_fd, PRIME_HANDLE_TO_FD as _, &mut p) } != 0 || p.fd < 0 {
+            if unsafe { libc::ioctl(self.cma.drm_fd, PRIME_HANDLE_TO_FD as _, &mut p) } != 0 || p.fd < 0 {
                 return None;
             }
             Some(unsafe { std::os::fd::OwnedFd::from_raw_fd(p.fd) })
         }
         fn code_area(&self) -> Option<u64> {
             self.code_off
+        }
+        fn pool_id(&self) -> Option<usize> {
+            self.cma.per_program.then(|| Arc::as_ptr(&self.cma) as usize)
         }
         fn barrier(&self) {
             // complete the buffer writes (non-cacheable normal memory) before the
@@ -541,13 +576,56 @@ pub struct Sim {
     /// programs with threads running (`threaded`)
     threads: std::sync::atomic::AtomicU32,
     slotted: std::sync::atomic::AtomicBool,
+    /// with several cores: the buffers in the memory they share, as on the board, and
+    /// this core's code area
+    pool: Option<(Arc<SimPool>, u64)>,
+}
+
+/// The simulated memory's buffers: (offset, bytes), in order, below `top`.
+pub struct SimPool {
+    top: u64,
+    used: Mutex<Vec<(u64, u64)>>,
+}
+
+impl SimPool {
+    /// `code` bytes at the window's end for each of `cores` code areas.
+    pub fn new(window: u64, cores: u32, code: u64) -> Arc<SimPool> {
+        Arc::new(SimPool { top: window - cores as u64 * code, used: Mutex::new(Vec::new()) })
+    }
+
+    fn alloc(&self, n: u64) -> Result<u64, String> {
+        let (n, mut used) = (n.max(1).next_multiple_of(1 << 16), self.used.lock().unwrap());
+        let mut at = 0;
+        let mut i = 0;
+        while i < used.len() && used[i].0 - at < n {
+            at = used[i].0 + used[i].1;
+            i += 1;
+        }
+        if at + n > self.top {
+            return Err(format!("no {n} bytes left in the simulated memory"));
+        }
+        used.insert(i, (at, n));
+        Ok(at)
+    }
+
+    fn free(&self, off: u64) {
+        self.used.lock().unwrap().retain(|b| b.0 != off);
+    }
 }
 
 impl Sim {
+    /// Core `k` of several: programs' buffers from `pool`, its code area above them.
+    pub fn with_pool(mut self, pool: Arc<SimPool>, k: u32, code: u64) -> Sim {
+        let at = pool.top + k as u64 * code;
+        self.pool = Some((pool, at));
+        self
+    }
+
     pub fn connect(addr: &str) -> Result<Sim, String> {
         let s = TcpStream::connect(addr).map_err(|e| format!("connect {addr}: {e}"))?;
         s.set_nodelay(true).ok();
-        let mut sim = Sim { s: Mutex::new(s), window: (0, 0), threads: Default::default(), slotted: Default::default() };
+        let mut sim = Sim { s: Mutex::new(s), window: (0, 0), threads: Default::default(), slotted: Default::default(),
+                            pool: None };
         let mut b = [0u8; 16];
         sim.req(b"I", &[], &mut b);
         sim.window = (u64::from_le_bytes(b[..8].try_into().unwrap()),
@@ -632,6 +710,20 @@ impl Transport for Sim {
         a.extend_from_slice(data);
         self.req(b"E", &a, &mut [0u8; 1]);
     }
+    fn alloc_mem(&self, bytes: u64, _cached: bool) -> Option<Result<u64, String>> {
+        self.pool.as_ref().map(|p| p.0.alloc(bytes))
+    }
+    fn free_mem(&self, off: u64) {
+        if let Some((p, _)) = &self.pool {
+            p.free(off);
+        }
+    }
+    fn code_area(&self) -> Option<u64> {
+        self.pool.as_ref().map(|p| p.1)
+    }
+    fn pool_id(&self) -> Option<usize> {
+        self.pool.as_ref().map(|p| Arc::as_ptr(&p.0) as usize)
+    }
     fn threaded(&self, on: bool) {
         use std::sync::atomic::Ordering::AcqRel;
         if on {
@@ -678,6 +770,22 @@ mod tests {
         assert_eq!(cma_pinned("cma=256M"), None);            // not pinned
         assert_eq!(cma_pinned("quiet"), None);
         assert_eq!(cma_pinned("cma=64M@0x1000 cma=128M@0x2000"), Some((0x2000, 128 << 20))); // the last wins
+    }
+}
+
+#[cfg(test)]
+mod sim_pool {
+    use super::SimPool;
+
+    #[test]
+    fn buffers_apart() {
+        let p = SimPool::new(8 << 16, 2, 1 << 16);
+        let a = [p.alloc(1), p.alloc(2 << 16), p.alloc(3 << 16)].map(|x| x.unwrap());
+        assert_eq!(a, [0, 1 << 16, 3 << 16]);
+        assert!(p.alloc(1).is_err());
+        p.free(1 << 16);
+        assert_eq!((p.alloc(1), p.alloc(1)), (Ok(1 << 16), Ok(2 << 16)));
+        assert!(p.alloc(1).is_err());
     }
 }
 

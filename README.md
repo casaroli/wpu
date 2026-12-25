@@ -42,7 +42,10 @@ This is a research prototype.
   empties both caches in a fixed pad between them; a save engine swaps contexts
   without the manager's timing showing. A cache-probing spy sees the same thing
   beside an idle program, one that fills the whole cache, and one that computes in
-  bursts ([r2.md](docs/r2.md) §10).
+  bursts ([r2.md](docs/r2.md) §10). Programs on two cores share the memory's
+  bandwidth, and a spy sees that (13%). `--isolate users` runs one user's programs at a
+  time on all cores and takes it to 0.1% or less. What is known to be left, on one core
+  too, is in [r4.md](docs/r4.md) §8.
 - **Debuggable like a CPU.** Halt, single-step, hardware breakpoints and
   watchpoints per context, while the other programs keep running; every outside
   input is a logged host call, so a run can be replayed and stepped backwards
@@ -66,8 +69,12 @@ This is a research prototype.
 **Built, the newest part: the component model (R3).** WASI 0.2 and 0.3 programs run, and
 so do components made of several programs, each in a hardware context of its own,
 that call each other's async functions, and SIGTERM ends a program cleanly
-([docs/r3.md](docs/r3.md)). Next come several cores (R4), a faster clock (R5) and
-the WPU on AWS F2 instances (R6). See [the roadmap](docs/roadmap.md).
+([docs/r3.md](docs/r3.md)).
+
+**Under way: several cores (R4).** Two smaller cores fit on the Ultra96, each program runs on
+one of them, and two programs take as long as one. Threads of one program across both cores
+come next ([docs/r4.md](docs/r4.md)). After that come a faster clock (R5) and the WPU on AWS F2
+instances (R6). See [the roadmap](docs/roadmap.md).
 
 ## Start here
 

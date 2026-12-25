@@ -319,7 +319,7 @@ port between two of the fill's words.
 | 0x0D0/0D4 | SCHED0/1: the schedule, a domain (4 bits) per slot, slot 0 in [3:0] of SCHED0 (rw; read at each slot's start) | | 0x0D8/0DC | SLOT_AT lo/hi: CYCLES at the slot's start |
 | 0x0E0 | SLOT_LATE: slots that started late, the switch not done when they were due (must stay 0; write clears) | | 0x0E4 | SW_MAX: the longest switch, in cycles from the pad's start to both caches idle (write clears) |
 | 0x0E8 | PORT_DOM (VERSION 12): [3:0] a domain (0 none, reset): with slots on, a host access to linear memory that would start outside that domain's run window is dropped (a read gives 0, a write is lost) and sets [8]; an access already in the cache ends; any write clears [8] | | 0x0EC | ENGINE (VERSION 12, read): [0] the save engine is busy, [7:4] its context, [31:16] copies finished (a command it ignored leaves them as they were) |
-| 0x0F0 | CALLS (VERSION 13, read): the calls the core made through gates | | 0x0F4 | FEATURES (VERSION 14, read): [0] the float unit is there |
+| 0x0F0 | CALLS (VERSION 13, read): the calls the core made through gates | | 0x0F4 | FEATURES (VERSION 14, read): [0] the float unit is there; [7:4] how many more cores the build has (`r4.md` §8) |
 | | DDR_BASE, DDR_SIZE, CODE_OFF ignore writes while a context is RUNNING or in the core, or a fill or the save engine runs | | | |
 | 0x100 + 16·i | breakpoint i: CTRL (bit 0 enable, [11:8] context), +4 PC | | 0x180 + 16·i | watchpoint i: CTRL (bit 0 loads, bit 1 stores, [11:8] context), +4 LO, +8 HI (inclusive bytes) |
 

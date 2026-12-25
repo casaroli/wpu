@@ -1,6 +1,6 @@
 # WPU roadmap: where we are, where we are going
 
-Updated 24 Dec 2026, with R3 built. The order of work is agreed in D-055 (DDR, then core
+Updated 25 Dec 2026, with R3 built and R4 under way. The order of work is agreed in D-055 (DDR, then core
 features, then parallel cores, then the clock) and cut into releases, each ending in
 something a user can run (D-061). Every decision is in [decisions.md](decisions.md).
 
@@ -55,7 +55,7 @@ timeline
 | **R2** | Threads on one core: atomics, wait/notify, wasi-threads (VERSION 9, 10) | **done** |
 | — | Isolation between programs on a shared core: slots in the core, the save engine (D-089 to D-093, VERSION 11, 12) | **done** (board; simulation, proof and 88 mutants, 24 Dec) |
 | R3 | Component model, WASI 0.2/0.3, signals | **built** (board and simulation, 24 Dec; D-095 to D-102): WASI 0.2 programs ([r3.md](r3.md) §4), compositions of several programs (§5) and WASI 0.3 programs (§6) run, with async calls between programs (§7); signals end a program cleanly (§8) |
-| R4 | Several cores | planned |
+| R4 | Several cores | **under way** ([r4.md](r4.md)): calls between programs in hardware, copies in the core and two cores on the Ultra96 are built and measured on the board (25 Dec; D-105 to D-113); next: threads across cores, then calls between cores |
 | R5 | Clock: 250–300 MHz | planned |
 | R6 | AWS EC2 F2 instances (D-094) | planned |
 
@@ -259,5 +259,6 @@ feature.
 - XMPU or SMMU as a second fence for the DDR window under PYNQ (D-016).
 - Timing side channels between programs through the shared caches: R2 threads can
   build a fine-grained timer; partition, flush or gang-schedule (`r2.md` §6,
-  `r1.md` §6.1).
+  `r1.md` §6.1). Answered on one core by the core's slots (`r2.md` §10), across cores
+  by one user's programs at a time (`--isolate users`, `r4.md` §8).
 - How many contexts per core (block RAM; swapping makes this less pressing).

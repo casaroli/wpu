@@ -80,11 +80,16 @@ impl Isolation {
 
 /// The core's slots (VERSION 11), for `Isolation::Hw`.
 pub trait HwSlots: Send + Sync {
-    /// The live programs' domains in the order of their slots, from the next slot on.
-    fn sched(&self, doms: &[u8]);
+    /// The live programs in the order of their slots, from the next slot on: the domain of
+    /// each and whose it is (`register`).
+    fn sched(&self, progs: &[(u8, u64)]);
     /// The domain of the slot now, whether it runs (its run window, the switch done),
     /// CYCLES at the slot's start, and CYCLES now.
     fn now(&self) -> (u8, bool, u64, u64);
+    /// The domain of the next slot that is somebody's; None: the rotation says it.
+    fn next(&self) -> Option<u8> {
+        None
+    }
 }
 
 /// The core's clock (cycles a second).
@@ -106,6 +111,8 @@ enum Ctx {
 struct Prog {
     /// not live yet: it counts against `max_alive` from its first context on
     new: bool,
+    /// whose it is
+    user: u64,
     /// contexts its threads hold, and those reserved for it
     held: usize,
     reserved: usize,
@@ -128,7 +135,18 @@ struct Prog {
     /// Hw: its domain (1 to 15) once live, and its slots that have ended (gates shut)
     dom: u8,
     ended: u64,
+    /// it goes to another core (`leave_for`): it gets no context here any more
+    leaving: bool,
 }
+
+/// A program on its way from one core's scheduler to another's (R4 step C).
+pub struct Moving {
+    prog: Prog,
+    gate: Option<Box<dyn Fn(bool) + Send>>,
+}
+
+/// `take`: the program is on another core by now, or on its way there.
+pub const MOVED: &str = "moved to another core";
 
 struct St {
     ctx: Vec<Ctx>,
@@ -161,9 +179,12 @@ pub struct Sched {
     max_alive: usize,
     /// programs holding a memory buffer of their own (D-070): one that finds none
     /// waits while any does
-    pub with_mem: AtomicUsize,
+    /// (one count for all cores, as their programs' buffers come from one place)
+    pub with_mem: Arc<AtomicUsize>,
     /// wake the thread that drives a context (`Wpu::poke`)
     poke: Box<dyn Fn(u32) + Send + Sync>,
+    /// from one program's id to the next one's
+    step: u64,
     slice: Duration,
     tick: Duration,
     iso: Isolation,
@@ -179,7 +200,7 @@ pub struct Sched {
 /// Contexts `p` should be given now: one for each thread that waits for one, and,
 /// while any does, one for each active thread without one (at most `nctx` in all).
 fn need(p: &Prog, nctx: usize) -> usize {
-    if p.want == 0 || p.releasing {
+    if p.want == 0 || p.releasing || p.leaving {
         return 0;
     }
     p.want.max(p.active.min(nctx).saturating_sub(p.held)).saturating_sub(p.reserved)
@@ -190,7 +211,7 @@ fn need(p: &Prog, nctx: usize) -> usize {
 /// have just parked their waits: at a given instant none may be asking, though every
 /// hop needs another context (D-093, "Later").
 fn lack(p: &Prog, nctx: usize) -> usize {
-    if p.releasing {
+    if p.releasing || p.leaving {
         return 0;
     }
     need(p, nctx).max(p.active.min(nctx).saturating_sub(p.held + p.reserved))
@@ -215,9 +236,36 @@ impl Sched {
                                 next: 1, alive: 0, owner: None, last: None, start_at: None, turn_end: None,
                                 ring: VecDeque::new(), gates: HashMap::new(), open: None,
                                 next_turn: None }),
-            cv: Condvar::new(), max_alive, with_mem: Default::default(), poke, slice, tick, iso, flush,
+            cv: Condvar::new(), max_alive, with_mem: Default::default(), poke, step: 1, slice, tick, iso, flush,
             pad: PAD, hw: None,
         }
+    }
+
+    /// One of several cores: `core` of `step`, for program ids that differ from the other
+    /// cores', and `with_mem` in common.
+    pub fn of_core(mut self, core: u64, step: u64, with_mem: Arc<AtomicUsize>) -> Sched {
+        self.st.get_mut().unwrap().next = 1 + core;
+        self.step = step;
+        self.with_mem = with_mem;
+        self
+    }
+
+    /// Programs here, those that wait for their first context too.
+    pub fn count(&self) -> usize {
+        self.lock().progs.len()
+    }
+
+    /// Of these, `user`'s.
+    pub fn count_of(&self, user: u64) -> usize {
+        self.lock().progs.values().filter(|p| p.user == user).count()
+    }
+
+    /// Whose programs are here, each user once.
+    pub fn users(&self) -> Vec<u64> {
+        let mut v: Vec<u64> = self.lock().progs.values().map(|p| p.user).collect();
+        v.sort_unstable();
+        v.dedup();
+        v
     }
 
     /// Hw: the core's slots, `len` cycles each, the last `pad` of each the switch
@@ -251,8 +299,8 @@ impl Sched {
     /// Hw: the rotation into the schedule table (from the next slot on).
     fn hw_sched(&self, g: &St) {
         if let Some((hw, ..)) = &self.hw {
-            let doms: Vec<u8> = g.ring.iter().filter_map(|q| g.progs.get(q)).map(|p| p.dom).collect();
-            hw.sched(&doms);
+            let progs: Vec<_> = g.ring.iter().filter_map(|q| g.progs.get(q)).map(|p| (p.dom, p.user)).collect();
+            hw.sched(&progs);
         }
     }
 
@@ -326,7 +374,9 @@ impl Sched {
     fn turn_over(&self, g: &mut St, a: u64) {
         let n = g.ring.len();
         let Some(i) = g.ring.iter().position(|&q| q == a) else { return };
-        let b = g.ring[(i + 1) % n];
+        let next = self.hw.as_ref().and_then(|(hw, ..)| hw.next());
+        let b = next.and_then(|d| g.ring.iter().copied().find(|q| g.progs.get(q).is_some_and(|p| p.dom == d)))
+            .unwrap_or(g.ring[(i + 1) % n]);
         g.next_turn = Some(b);
         if trace() {
             let st: Vec<String> = g.ring.iter().filter_map(|q| g.progs.get(q).map(|p| format!(
@@ -439,13 +489,13 @@ impl Sched {
         }
     }
 
-    /// A new program (not live until it gets a context); its threads count themselves
-    /// active (`active`).
-    pub fn register(&self) -> u64 {
+    /// A new program of `user` (not live until it gets a context); its threads count
+    /// themselves active (`active`).
+    pub fn register(&self, user: u64) -> u64 {
         let mut g = self.lock();
         let id = g.next;
-        g.next += 1;
-        g.progs.insert(id, Prog { new: true, ..Prog::default() });
+        g.next += self.step;
+        g.progs.insert(id, Prog { new: true, user, ..Prog::default() });
         id
     }
 
@@ -466,17 +516,23 @@ impl Sched {
     /// meanwhile (`sock`), or `stop` says to give up (the program ended).
     pub fn take(&self, id: u64, sock: Option<RawFd>, stop: &dyn Fn() -> bool) -> Result<Option<u32>, String> {
         let mut g = self.lock();
+        // (it was registered, or its caller would not ask)
+        if g.progs.get(&id).is_none_or(|p| p.leaving) {
+            return Err(MOVED.into());
+        }
         let new = g.progs.get(&id).is_some_and(|p| p.new);
         if new && g.queue.iter().filter(|q| g.progs.get(q).is_some_and(|p| p.new)).count() >= MAX_QUEUE {
             return Err(format!("{MAX_QUEUE} programs are already waiting for a context"));
         }
-        let Some(p) = g.progs.get_mut(&id) else { return Err("not a registered program".into()) };
-        p.want += 1;
+        g.progs.get_mut(&id).unwrap().want += 1;
         let (mut checked, mut again) = (Instant::now(), false);
         let r = loop {
+            if g.progs.get(&id).is_none_or(|p| p.leaving) {
+                break Err(MOVED.to_string());
+            }
             if let Some(c) = self.pick(&mut g, id) {
                 crate::mark::mark(crate::mark::M::Taken, id, c as u64);
-                break Some(c);
+                break Ok(Some(c));
             }
             if !g.queue.contains(&id) {
                 g.queue.push_back(id);
@@ -484,7 +540,7 @@ impl Sched {
             self.maintain(&mut g);
             if let Some(c) = self.pick(&mut g, id) {
                 crate::mark::mark(crate::mark::M::Taken, id, c as u64);
-                break Some(c);
+                break Ok(Some(c));
             }
             self.ask_handoff(&mut g, id, again);
             let now = Instant::now();
@@ -503,7 +559,7 @@ impl Sched {
                 let gone = sock.is_some_and(crate::daemon::peer_gone) || stop();
                 g = self.lock();
                 if gone {
-                    break None;
+                    break Ok(None);
                 }
                 checked = Instant::now();
             }
@@ -515,7 +571,7 @@ impl Sched {
         self.maintain(&mut g);
         drop(g);
         self.cv.notify_all();
-        Ok(r)
+        r
     }
 
     /// `take`, if a context is free for `id` now (a composition: the program holds
@@ -547,7 +603,7 @@ impl Sched {
     /// A context reserved for `id`, now held.
     fn pick(&self, g: &mut St, id: u64) -> Option<u32> {
         let p = g.progs.get_mut(&id)?;
-        if p.releasing || p.reserved == 0 {
+        if p.releasing || p.leaving || p.reserved == 0 {
             return None;
         }
         let c = g.ctx.iter().position(|x| matches!(*x, Ctx::Reserved { prog, .. } if prog == id))?;
@@ -826,9 +882,123 @@ impl Sched {
         g.queue.retain(|q| progs.get(q).is_some_and(|p| need(p, nctx) > 0));
     }
 
+    /// Hw: program `q` is live from now on: a domain of its own, a slot at the end of the
+    /// round (`share` next).
+    fn join(&self, g: &mut St, q: u64) {
+        // not the domain of the slot now, if a program that ended had it: `q` would run in the rest of
+        // that slot, before the caches are emptied (it has left the schedule: no later slot is its)
+        let now = self.hw.as_ref().map_or(0, |(hw, ..)| hw.now().0);
+        let free = |d: &u8| !g.ring.iter().any(|r| g.progs.get(r).is_some_and(|p| p.dom == *d));
+        let d = (1..=15u8).find(|d| *d != now && free(d)).expect("a domain for each live program");
+        let p = g.progs.get_mut(&q).unwrap();
+        p.new = false;
+        p.dom = d;
+        g.alive += 1;
+        g.ring.push_back(q);
+        crate::mark::mark(crate::mark::M::Owner, q, d as u64);
+        if trace() {
+            eprintln!("[sched] p{q}: domain {d}, {} live", g.ring.len());
+        }
+    }
+
+    /// Hw: programs joined: the schedule, and what each held above its new share back.
+    fn share(&self, g: &mut St) {
+        self.hw_sched(g);
+        let ring: Vec<u64> = g.ring.iter().copied().collect();
+        for id in ring {
+            let q = self.quota(g, id);
+            let Some(p) = g.progs.get(&id) else { continue };
+            if p.releasing || p.held + p.reserved <= q {
+                continue;
+            }
+            if p.held <= q {
+                // its reservations above the share go back
+                let mut extra = p.held + p.reserved - q;
+                for x in g.ctx.iter_mut() {
+                    if extra > 0 && matches!(*x, Ctx::Reserved { prog, .. } if prog == id) {
+                        *x = Ctx::Free;
+                        extra -= 1;
+                    }
+                }
+                let p = g.progs.get_mut(&id).unwrap();
+                p.reserved = q - p.held;
+            } else {
+                self.release(g, id);
+            }
+        }
+    }
+
+    // ------------------------------------------- programs that move (R4 step C, Hw)
+    /// Room for one more live program: its first context would not wait for one to end.
+    pub fn room(&self) -> bool {
+        let g = self.lock();
+        g.alive < self.max_alive.min(g.ctx.len()).min(14) && !g.progs.values().any(|p| p.new)
+    }
+
+    /// The program to move to a core with fewer: the last that waits to become live, else
+    /// the last in the rotation (it waits longest for its next slot). `user`: one of theirs.
+    pub fn spare(&self, user: Option<u64>) -> Option<u64> {
+        let g = self.lock();
+        let ok = |q: &u64, new: bool| g.progs.get(q)
+            .is_some_and(|p| !p.leaving && (p.new || !new) && user.is_none_or(|u| p.user == u));
+        g.queue.iter().rev().copied().find(|q| ok(q, true))
+            .or_else(|| g.ring.iter().rev().copied().find(|q| ok(q, false)))
+    }
+
+    /// Program `id` is to go (`on`) to another core: its threads are asked for its contexts,
+    /// and `take` gives none (`MOVED`). Or it stays after all.
+    pub fn leave_for(&self, id: u64, on: bool) {
+        let mut g = self.lock();
+        let Some(p) = g.progs.get_mut(&id) else { return };
+        p.leaving = on;
+        if on && !p.releasing {
+            self.release(&mut g, id);
+        }
+        self.maintain(&mut g);
+        drop(g);
+        self.cv.notify_all();
+    }
+
+    /// Program `id` out of this scheduler, if it has given everything back and no thread of
+    /// it waits here. Err: not yet; None: it is not here (it ended).
+    pub fn take_out(&self, id: u64) -> Result<Option<Moving>, ()> {
+        let mut g = self.lock();
+        match g.progs.get(&id) {
+            None => return Ok(None),
+            Some(p) if !p.leaving || p.releasing || p.held + p.reserved + p.want + p.claimed > 0 => return Err(()),
+            _ => {}
+        }
+        let (prog, gate) = self.remove(&mut g, id);
+        if let Some(f) = &gate {
+            f(false);
+        }
+        self.maintain(&mut g);
+        drop(g);
+        self.cv.notify_all();
+        Ok(prog.map(|prog| Moving { prog, gate }))
+    }
+
+    /// A program from another core's scheduler: live here at once if it was there.
+    pub fn put_in(&self, id: u64, m: Moving) {
+        let mut g = self.lock();
+        let live = !m.prog.new;
+        g.progs.insert(id, Prog { new: true, user: m.prog.user, active: m.prog.active, turns: m.prog.turns, ended: m.prog.ended,
+                                  ..Prog::default() });
+        if let Some(f) = m.gate {
+            g.gates.insert(id, f);
+        }
+        if live {
+            self.join(&mut g, id);
+            self.share(&mut g);
+        }
+        self.maintain(&mut g);
+        drop(g);
+        self.cv.notify_all();
+    }
+
     /// `dispatch` in Hw. The programs that wait for their first context join the
-    /// rotation while there is room (a context each at least: at most NCTX live, and
-    /// 15 domains), each a domain of its own, at the end of the round; the shares
+    /// rotation while there is room (a context each at least: at most NCTX live, and 14,
+    /// as one of the 15 domains may still have the slot now), each a domain of its own, at the end of the round; the shares
     /// change with them, and a program holding more than its new share gives its
     /// contexts back (`release`) and takes its share again. Then free contexts go to
     /// the programs that wait, the first first, each up to its share, but as many as
@@ -836,48 +1006,16 @@ impl Sched {
     /// before the next gate).
     fn dispatch_hw(&self, g: &mut St) {
         let nctx = g.ctx.len();
-        let cap = self.max_alive.min(nctx).min(15);
+        let cap = self.max_alive.min(nctx).min(14);
         let mut joined = false;
         while g.alive < cap {
             let Some(q) = g.queue.iter().copied()
                 .find(|q| g.progs.get(q).is_some_and(|p| p.new && need(p, nctx) > 0)) else { break };
-            let d = (1..=15u8).find(|d| !g.ring.iter().any(|r| g.progs.get(r).is_some_and(|p| p.dom == *d)))
-                .expect("a domain for each live program");
-            let p = g.progs.get_mut(&q).unwrap();
-            p.new = false;
-            p.dom = d;
-            g.alive += 1;
-            g.ring.push_back(q);
+            self.join(g, q);
             joined = true;
-            crate::mark::mark(crate::mark::M::Owner, q, d as u64);
-            if trace() {
-                eprintln!("[sched] p{q}: domain {d}, {} live", g.ring.len());
-            }
         }
         if joined {
-            self.hw_sched(g);
-            let ring: Vec<u64> = g.ring.iter().copied().collect();
-            for id in ring {
-                let q = self.quota(g, id);
-                let Some(p) = g.progs.get(&id) else { continue };
-                if p.releasing || p.held + p.reserved <= q {
-                    continue;
-                }
-                if p.held <= q {
-                    // its reservations above the share go back
-                    let mut extra = p.held + p.reserved - q;
-                    for x in g.ctx.iter_mut() {
-                        if extra > 0 && matches!(*x, Ctx::Reserved { prog, .. } if prog == id) {
-                            *x = Ctx::Free;
-                            extra -= 1;
-                        }
-                    }
-                    let p = g.progs.get_mut(&id).unwrap();
-                    p.reserved = q - p.held;
-                } else {
-                    self.release(g, id);
-                }
-            }
+            self.share(g);
         }
         let now = Instant::now();
         while let Some(c) = g.ctx.iter().position(|x| *x == Ctx::Free) {
@@ -1094,8 +1232,19 @@ impl Sched {
     /// if no program is live now (none can become live meanwhile).
     pub fn leave(&self, id: u64, idle: impl FnOnce()) {
         let mut g = self.lock();
-        if let Some(p) = g.progs.remove(&id)
-            && !p.new {
+        let gate = self.remove(&mut g, id).1;
+        if g.alive == 0 {
+            idle();
+        }
+        self.maintain(&mut g);
+        drop(g);
+        drop(gate);
+        self.cv.notify_all();
+    }
+
+    fn remove(&self, g: &mut St, id: u64) -> (Option<Prog>, Option<Box<dyn Fn(bool) + Send>>) {
+        let p = g.progs.remove(&id);
+        if p.as_ref().is_some_and(|p| !p.new) {
             g.alive -= 1;
         }
         for x in g.ctx.iter_mut() {
@@ -1107,7 +1256,7 @@ impl Sched {
         let in_ring = g.ring.contains(&id);
         g.ring.retain(|&q| q != id);
         if in_ring && self.iso == Isolation::Hw {
-            self.hw_sched(&g);
+            self.hw_sched(g);
         }
         if g.open == Some(id) {
             g.open = None;
@@ -1115,14 +1264,7 @@ impl Sched {
         if g.next_turn == Some(id) {
             g.next_turn = None;
         }
-        let gate = g.gates.remove(&id);
-        if g.alive == 0 {
-            idle();
-        }
-        self.maintain(&mut g);
-        drop(g);
-        drop(gate);
-        self.cv.notify_all();
+        (p, g.gates.remove(&id))
     }
 }
 
@@ -1171,8 +1313,8 @@ mod tests {
     struct FakeSlots(Mutex<Vec<Vec<u8>>>);
 
     impl HwSlots for FakeSlots {
-        fn sched(&self, doms: &[u8]) {
-            self.0.lock().unwrap().push(doms.to_vec());
+        fn sched(&self, progs: &[(u8, u64)]) {
+            self.0.lock().unwrap().push(progs.iter().map(|p| p.0).collect());
         }
         fn now(&self) -> (u8, bool, u64, u64) {
             (0, false, 0, 0)
@@ -1191,7 +1333,7 @@ mod tests {
         let s = Arc::new(Sched::with_times(4, 16, Box::new(move |c| {
             p.fetch_or(1 << c, Ordering::SeqCst);
         }), SLICE, TICK, Isolation::Hw, Box::new(|_| panic!("no flush in Hw"))).with_hw(fake.clone(), 1000, 100));
-        let (a, b) = (s.register(), s.register());
+        let (a, b) = (s.register(0), s.register(0));
         s.active(a, true);
         let a1 = take(&s, a);
         assert_eq!(s.dom(a), Some(1));
@@ -1244,7 +1386,7 @@ mod tests {
         let fake = Arc::new(FakeSlots(Mutex::new(Vec::new())));
         let s = Arc::new(Sched::with_times(4, 4, Box::new(|_| {}), SLICE, TICK, Isolation::Hw,
                                            Box::new(|_| panic!("no flush in Hw"))).with_hw(fake.clone(), 1000, 100));
-        let (a, b) = (s.register(), s.register());
+        let (a, b) = (s.register(0), s.register(0));
         for _ in 0..3 {
             s.active(a, true);
             s.active(b, true);
@@ -1275,7 +1417,7 @@ mod tests {
         let fake = Arc::new(FakeSlots(Mutex::new(Vec::new())));
         let s = Arc::new(Sched::with_times(4, 4, Box::new(|_| {}), SLICE, TICK, Isolation::Hw,
                                            Box::new(|_| panic!("no flush in Hw"))).with_hw(fake.clone(), 1000, 100));
-        let (a, b) = (s.register(), s.register());
+        let (a, b) = (s.register(0), s.register(0));
         for _ in 0..3 {
             s.active(b, true);
         }
@@ -1315,7 +1457,7 @@ mod tests {
         let fake = Arc::new(FakeSlots(Mutex::new(Vec::new())));
         let s = Arc::new(Sched::with_times(2, 4, Box::new(|_| {}), SLICE, TICK, Isolation::Hw,
                                            Box::new(|_| panic!("no flush in Hw"))).with_hw(fake.clone(), 1000, 100));
-        let ids: Vec<u64> = (0..4).map(|_| s.register()).collect();
+        let ids: Vec<u64> = (0..4).map(|_| s.register(0)).collect();
         for &i in &ids {
             s.active(i, true);
         }
@@ -1345,7 +1487,7 @@ mod tests {
     #[test]
     fn isolated_one_program_at_a_time() {
         let (s, pokes, flushed) = isolated(4, Isolation::Turns);
-        let (a, b) = (s.register(), s.register());
+        let (a, b) = (s.register(0), s.register(0));
         s.active(a, true);
         s.active(b, true);
         let t0 = Instant::now();
@@ -1385,7 +1527,7 @@ mod tests {
     fn isolated_idle_program() {
         for iso in [Isolation::Turns, Isolation::Slots] {
             let (s, _, _) = isolated(2, iso);
-            let (a, b) = (s.register(), s.register());
+            let (a, b) = (s.register(0), s.register(0));
             s.active(a, true);
             s.active(b, true);
             let t0 = Instant::now();
@@ -1412,7 +1554,7 @@ mod tests {
         let (s, _, _) = isolated(2, Isolation::Slots);
         let s2 = s.clone();
         std::thread::spawn(move || s2.clock());
-        let (a, b) = (s.register(), s.register());
+        let (a, b) = (s.register(0), s.register(0));
         s.active(a, true);
         s.active(b, true);
         let t0 = Instant::now();
@@ -1454,15 +1596,98 @@ mod tests {
 
     /// A program takes free contexts at once, one per thread; given back, they go to
     /// the next program.
+    /// A live program goes from one core's scheduler to another's: its thread gets a context
+    /// there, its gate goes along, and the program left behind has the first core alone.
+    #[test]
+    fn a_program_moves() {
+        let of = |k| {
+            let hw = Arc::new(FakeSlots(Mutex::new(Vec::new())));
+            let s = Sched::new(2, 4, Box::new(|_| {}), Isolation::Hw, Box::new(|_| {}))
+                .of_core(k, 2, Default::default()).with_hw(hw.clone(), 1000, 100);
+            (Arc::new(s), hw)
+        };
+        let ((a, ha), (b, hb)) = (of(0), of(1));
+        let (p, q) = (a.register(0), a.register(0));
+        assert!(b.room());
+        let (cp, cq) = (take(&a, p), take(&a, q));
+        assert_eq!((a.dom(p), a.dom(q), a.room()), (Some(1), Some(2), false));
+        assert_eq!(a.spare(None), Some(q));
+        let open = Arc::new(Mutex::new(Vec::new()));
+        let o = open.clone();
+        a.active(q, true);
+        a.set_gate(q, Box::new(move |on| o.lock().unwrap().push(on)));
+        a.leave_for(q, true);
+        assert!(a.releasing(q), "its threads are asked for its contexts");
+        assert!(a.take_out(q).is_err(), "it still holds one");
+        assert_eq!(a.take(q, None, &|| false), Err(MOVED.into()));
+        a.give_back(q, cq);
+        let m = a.take_out(q).unwrap().expect("it is there");
+        assert_eq!(ha.0.lock().unwrap().last(), Some(&vec![1]));
+        assert_eq!((a.count(), a.dom(q), b.dom(q)), (1, None, None));
+        b.put_in(q, m);
+        assert_eq!(hb.0.lock().unwrap().last(), Some(&vec![1]));
+        assert_eq!((b.count(), b.dom(q)), (1, Some(1)));
+        assert_eq!(a.take(q, None, &|| false), Err(MOVED.into()));
+        let c = take(&b, q);
+        assert!(b.turns_of(q) == 1 && !b.releasing(q));
+        b.give_back(q, c);
+        b.active(q, false);
+        b.leave(q, || {});
+        a.give_back(p, cp);
+        a.leave(p, || {});
+        assert_eq!(*open.lock().unwrap(), [false, false], "shut, and shut as it left");
+        assert_eq!((a.count(), b.count()), (0, 0));
+    }
+
+    /// One that waits for its first context goes first; one told to stay gets contexts again.
+    #[test]
+    fn a_waiting_program_moves_first() {
+        let hw = || Arc::new(FakeSlots(Mutex::new(Vec::new())));
+        let of = |k| Arc::new(Sched::new(1, 4, Box::new(|_| {}), Isolation::Hw, Box::new(|_| {}))
+            .of_core(k, 2, Default::default()).with_hw(hw(), 1000, 100));
+        let (a, b) = (of(0), of(1));
+        let (p, q) = (a.register(0), a.register(0));
+        let c = take(&a, p);
+        let s = a.clone();
+        let t = std::thread::spawn(move || s.take(q, None, &|| false));
+        while a.spare(None) != Some(q) {
+            std::thread::yield_now();
+        }
+        a.leave_for(q, true);
+        assert_eq!(t.join().unwrap(), Err(MOVED.into()));
+        let m = a.take_out(q).unwrap().unwrap();
+        b.put_in(q, m);
+        assert_eq!(b.dom(q), None, "not live before its first context");
+        take(&b, q);
+        assert_eq!(b.dom(q), Some(1));
+        a.leave_for(p, true);
+        a.give_back(p, c);
+        a.leave_for(p, false);
+        take(&a, p);
+    }
+
+    #[test]
+    fn cores_share_ids_and_memory() {
+        let mem: Arc<AtomicUsize> = Default::default();
+        let of = |k| Sched::new(2, 4, Box::new(|_| {}), Isolation::Off, Box::new(|_| {})).of_core(k, 2, mem.clone());
+        let (a, b) = (of(0), of(1));
+        assert_eq!([a.register(0), b.register(0), a.register(0), b.register(0)], [1, 2, 3, 4]);
+        assert_eq!((a.count(), b.count()), (2, 2));
+        a.leave(1, || {});
+        assert_eq!((a.count(), b.count()), (1, 2));
+        a.with_mem.fetch_add(1, Ordering::AcqRel);
+        assert_eq!(b.with_mem.load(Ordering::Acquire), 1);
+    }
+
     #[test]
     fn free_contexts_in_order() {
         let (s, _) = sched(2);
-        let a = s.register();
+        let a = s.register(0);
         s.active(a, true);
         s.active(a, true);
         let (c0, c1) = (take(&s, a), take(&s, a));
         assert_ne!(c0, c1);
-        let b = s.register();
+        let b = s.register(0);
         s.active(b, true);
         let s2 = s.clone();
         let h = std::thread::spawn(move || take(&s2, b));
@@ -1483,7 +1708,7 @@ mod tests {
         // a must give both contexts back, and its thread would wait for the first alone
         let slice = Duration::from_millis(1000);
         let (s, pokes) = sched_slice(2, slice);
-        let (a, b) = (s.register(), s.register());
+        let (a, b) = (s.register(0), s.register(0));
         for _ in 0..3 {
             s.active(a, true);
         }
@@ -1519,7 +1744,7 @@ mod tests {
     #[test]
     fn gang_comes_back_whole() {
         let (s, _) = sched(4);
-        let a = s.register();
+        let a = s.register(0);
         for _ in 0..4 {
             s.active(a, true);
         }
@@ -1538,7 +1763,7 @@ mod tests {
         }
         s.give_back(a, c);
         // a reservation nobody takes goes back after a tick
-        let b = s.register();
+        let b = s.register(0);
         s.active(b, true);
         s.active(b, true);
         let _ = take(&s, b);
@@ -1556,7 +1781,7 @@ mod tests {
     #[test]
     fn turns_whole_programs() {
         let (s, pokes) = sched(2);
-        let ids: Vec<u64> = (0..2).map(|_| s.register()).collect();
+        let ids: Vec<u64> = (0..2).map(|_| s.register(0)).collect();
         for &id in &ids {
             s.active(id, true);
             s.active(id, true);
@@ -1586,9 +1811,9 @@ mod tests {
     fn new_programs_wait_for_room() {
         let pokes = Box::new(|_| {});
         let s = Arc::new(Sched::with_times(4, 1, pokes, SLICE, TICK, Isolation::Off, Box::new(|_| {})));
-        let a = s.register();
+        let a = s.register(0);
         let c = s.take(a, None, &|| false).unwrap().unwrap();
-        let b = s.register();
+        let b = s.register(0);
         let s2 = s.clone();
         let h = std::thread::spawn(move || s2.take(b, None, &|| false).unwrap());
         std::thread::sleep(Duration::from_millis(30));
