@@ -72,9 +72,10 @@ that call each other's async functions, and SIGTERM ends a program cleanly
 ([docs/r3.md](docs/r3.md)).
 
 **Under way: several cores (R4).** Two smaller cores fit on the Ultra96, each program runs on
-one of them, and two programs take as long as one. Threads of one program across both cores
-come next ([docs/r4.md](docs/r4.md)). After that come a faster clock (R5) and the WPU on AWS F2
-instances (R6). See [the roadmap](docs/roadmap.md).
+one of them, and two programs take as long as one. A program with threads that is alone uses both
+cores: 1.4 to 2 times as fast as on one large core for programs that compute, no gain for a token that
+goes round ([docs/r4.md](docs/r4.md)). Calls between programs on different cores come next, then a
+faster clock (R5) and the WPU on AWS F2 instances (R6). See [the roadmap](docs/roadmap.md).
 
 ## Start here
 

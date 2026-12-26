@@ -46,6 +46,7 @@ module wpu_cores_tb #(
     logic [CORES-1:0][1:0]   m_rresp, m_bresp;
 
     logic [CORES-1:0] open;
+    logic [2*MEM_AW+75:0] link [CORES];          // from each core to the other
     always_ff @(posedge clk) o_both <= !rst_n ? '0 : o_both + 32'($countones(open) > 1);
 
     for (genvar k = 0; k < CORES; k++) begin : g_core
@@ -54,7 +55,8 @@ module wpu_cores_tb #(
         axil_wpu #(.ADDR_W(28), .NCTX(NCTX), .CODE_AW(CODE_AW), .STACK_AW(STACK_AW), .CSTACK_AW(CSTACK_AW),
                    .GLOBALS_AW(GLOBALS_AW), .TABLE_AW(TABLE_AW), .MEM_AW(MEM_AW), .CACHE_AW(CACHE_AW),
                    .IC_AW(IC_AW), .NBP(NBP), .NWP(NWP), .NKW(NKW), .CORES(CORES),
-                   .FPU(FPU), .BUILD_ID(BUILD_ID)) u_shell (.clk, .rst_n,
+                   .FPU(FPU), .LINK(CORES == 2), .LK_ID(k == 1), .BUILD_ID(BUILD_ID)) u_shell (.clk, .rst_n,
+            .o_link(link[k]), .i_link(link[CORES - 1 - k]),
             .s_axil_awaddr(s_axil_awaddr[k]), .s_axil_awvalid(s_axil_awvalid[k]), .s_axil_awready(s_axil_awready[k]),
             .s_axil_wdata(s_axil_wdata[k]), .s_axil_wstrb(s_axil_wstrb[k]), .s_axil_wvalid(s_axil_wvalid[k]),
             .s_axil_wready(s_axil_wready[k]), .s_axil_bresp(s_axil_bresp[k]), .s_axil_bvalid(s_axil_bvalid[k]),

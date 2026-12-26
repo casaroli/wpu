@@ -273,7 +273,7 @@ one-word loads and stores**, from 1.10 (fib_iter -O2) to 2.52 (fib_iter -O0). M4
 needed about 10.8. Fast calls and returns: **1.41**, fib_rec -O2 1.23 (from 1.66). Loads and stores
 continuing in the pipeline: **1.26**, sha256 -O2 1.06, sha256 -O0 1.22.
 
-## 3. Host port and register map (VERSION 13)
+## 3. Host port and register map (VERSION 16)
 
 A 32-bit request/acknowledge bus. The host holds `h_valid` until `h_ready`; on the
 board the AXI-Lite shell wraps it (M3). Address bits [27:24] select the region:
@@ -301,7 +301,7 @@ port between two of the fill's words.
 | Offset | Register | | Offset | Register |
 |---|---|---|---|---|
 | 0x000 | ID `0x57505531` ("WPU1") | | 0x030 | QUANTUM (instructions per slice, rw) |
-| 0x004 | VERSION (15 = copy, fill and lent lists, D-106, D-110; 14 = FEATURES, D-107; 13 = calls through gates, D-105; 12 = the save engine and PORT_DOM, D-093; 11 = domains and the core's slots, D-089, D-092; 10 = R2 complete: PARK, grow by region, the notify filter, D-081; 9 = atomics, WAITING, wait/notify, D-075, D-076; 8 = R1) | | 0x034 | CUR (context in the core) |
+| 0x004 | VERSION (16 = the link between two cores, D-114; 15 = copy, fill and lent lists, D-106, D-110; 14 = FEATURES, D-107; 13 = calls through gates, D-105; 12 = the save engine and PORT_DOM, D-093; 11 = domains and the core's slots, D-089, D-092; 10 = R2 complete: PARK, grow by region, the notify filter, D-081; 9 = atomics, WAITING, wait/notify, D-075, D-076; 8 = R1) | | 0x034 | CUR (context in the core) |
 | 0x008 | NCTX | | 0x038/03C | STATES0/1: 4 bits per context |
 | 0x00C | BUILD (git hash of the bitstream) | | 0x040 | FENCE (accesses the fence blocked; must stay 0) |
 | 0x010–0x024 | CODE/STACK/CSTACK/GLOBALS/TABLE/MEM_MAX (pool sizes; MEM_MAX: DDR window below the code area) | | 0x044 | SWITCHES |
@@ -319,7 +319,8 @@ port between two of the fill's words.
 | 0x0D0/0D4 | SCHED0/1: the schedule, a domain (4 bits) per slot, slot 0 in [3:0] of SCHED0 (rw; read at each slot's start) | | 0x0D8/0DC | SLOT_AT lo/hi: CYCLES at the slot's start |
 | 0x0E0 | SLOT_LATE: slots that started late, the switch not done when they were due (must stay 0; write clears) | | 0x0E4 | SW_MAX: the longest switch, in cycles from the pad's start to both caches idle (write clears) |
 | 0x0E8 | PORT_DOM (VERSION 12): [3:0] a domain (0 none, reset): with slots on, a host access to linear memory that would start outside that domain's run window is dropped (a read gives 0, a write is lost) and sets [8]; an access already in the cache ends; any write clears [8] | | 0x0EC | ENGINE (VERSION 12, read): [0] the save engine is busy, [7:4] its context, [31:16] copies finished (a command it ignored leaves them as they were) |
-| 0x0F0 | CALLS (VERSION 13, read): the calls the core made through gates | | 0x0F4 | FEATURES (VERSION 14, read): [0] the float unit is there; [7:4] how many more cores the build has (`r4.md` §8) |
+| 0x0F0 | CALLS (VERSION 13, read): the calls the core made through gates | | 0x0F4 | FEATURES (VERSION 14, read): [0] the float unit is there; [1] (VERSION 16) the core can be linked to another; [7:4] how many more cores the build has (`r4.md` §8) |
+| 0x0F8 | XLINK (VERSION 16): [0] the link to the other core on (rw, reset 0); read [1] it is on: the bit is set in either core | | | |
 | | DDR_BASE, DDR_SIZE, CODE_OFF ignore writes while a context is RUNNING or in the core, or a fill or the save engine runs | | | |
 | 0x100 + 16·i | breakpoint i: CTRL (bit 0 enable, [11:8] context), +4 PC | | 0x180 + 16·i | watchpoint i: CTRL (bit 0 loads, bit 1 stores, [11:8] context), +4 LO, +8 HI (inclusive bytes) |
 
@@ -349,6 +350,7 @@ port between two of the fill's words.
 | | | | 0x0EC | IMG (VERSION 12): the context's image for the save engine, a window offset (8-byte aligned; reset 0); written as DOM |
 | | | | 0x0F0 | GATES (VERSION 13): how many gates follow the context's table in the table pool, 6 bits, one for each import from import 0 on; clamped to the pool, cleared by a TABLE_BASE write |
 | | | | 0x0F4 | LINK (VERSION 13): [31:16] the context's tag (rw), which gates name it by; read [0] open, [1] entered through a gate and not returned to its caller, [11:8] that caller's context |
+| | | | 0x0F8 | GROUP (VERSION 16): the program's number while its threads run on both cores, 4 bits (reset 0: on one core); written as DOM. Without the link always 0 |
 
 Writes to a context's registers (and commands other than HALT) are ignored while
 it is RUNNING or in the core, or (VERSION 12) while the save engine copies it, but GROW, which the core takes in any state (it waits
@@ -415,6 +417,21 @@ table pool's entry TABLE_BASE + TABLE_LEN + *i*, which only the host writes:
 - The two share one quantum, so programs that call each other get no more of the core than
   one program. A CALLING context's registers are the core's, as a RUNNING one's.
 - The global register CALLS (0x0F0) counts the calls the core made.
+
+**Two linked cores** (VERSION 16, D-114; the build option `LINK`; the design is `r4.md` §9). With
+XLINK on, each core writes to memory in its own cycles of two, and the other one takes the bytes over into its
+cache two cycles later. For a context with a GROUP:
+
+- **Its writes reach DDR in one order with those of the other core,** and a miss first waits for the writes of
+  the other core that were under way when it began.
+- **An atomic write and `atomic.fence`** end once the other core has every write before them. A read-modify-write, a
+  compare-exchange, a wait, a notify, and an atomic load or store of 8 bytes hold the link: the other core's writes
+  for the same GROUP wait meanwhile.
+- **A notify** wakes waiters of both cores, up to its count. If either core has some that the manager keeps, the rest
+  goes to the host, as on one core.
+
+The host's writes to linear memory, FILL and the save engine go over the link too while it is on. Before the
+manager turns it on for a program, or off, the program is in no context of either core and its writes are drained.
 
 **Domains and slots** (VERSION 11, D-089, D-092). Each context has a domain (DOM).
 With SLOTS off every RUNNING context may be loaded, as before. With it on, time is cut
@@ -667,7 +684,11 @@ of its own, up to three at once (`WPU_JOBS`), with its log in
    immediate HALT, a slot switch, the engine saving and loading, and PORT_DOM dropping
    an access are reachable (the proof is not vacuous); `cover_r2` (two contexts) reaches a
    notify that wakes a waiter, 24 cycles from reset. The covers use Bitwuzla, the
-   proof Yices.
+   proof Yices. `prove_link` proves all of it again for a core with the link to another one
+   (VERSION 16), which may send anything in any cycle: its notify wakes only a context that
+   waits, without a timeout, at the address it gives (P13); `cover_link` reaches such a wake-up.
+   What the two caches make of each other's writes is a proof of its own
+   (`formal/wpu_link.sby`, r4.md §9).
 
 Results: see `prototype-plan.md` §5.
 

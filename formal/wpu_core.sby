@@ -5,10 +5,14 @@
 # the sizes (every width is a parameter). cover_r2 reaches a notify that wakes a
 # waiter (R2): one context's wait, then another's notify, deeper than the other
 # covers, so on two contexts and its own solver.
+# prove_link and cover_link: the same with the link to another core (D-114), which may
+# send anything in any cycle (LK_ID 1: its turn too follows what the other sends).
 [tasks]
 prove
 cover
 cover_r2
+prove_link
+cover_link
 
 [options]
 prove: mode prove
@@ -17,16 +21,24 @@ cover: mode cover
 cover: depth 40
 cover_r2: mode cover
 cover_r2: depth 30
+prove_link: mode prove
+prove_link: depth 4
+cover_link: mode cover
+cover_link: depth 40
 
 [engines]
 prove: smtbmc yices
 cover: smtbmc bitwuzla
 cover_r2: smtbmc bitwuzla
+prove_link: smtbmc yices
+cover_link: smtbmc bitwuzla
 
 [script]
 prove: read_slang -DFORMAL --top wpu_core -G NCTX=3 -G CODE_AW=8 -G STACK_AW=5 -G CSTACK_AW=3 -G GLOBALS_AW=3 -G TABLE_AW=3 -G MEM_AW=9 -G CACHE_AW=1 -G IC_AW=1 -G NBP=1 -G NWP=1 -G NKW=1 -G SL_TAIL=4 wpu_isa_pkg.sv wpu_ram2_any.sv wpu_mcache.sv wpu_icache.sv wpu_fpu_stub.sv wpu_core.sv
 cover: read_slang -DFORMAL --top wpu_core -G NCTX=3 -G CODE_AW=8 -G STACK_AW=5 -G CSTACK_AW=3 -G GLOBALS_AW=3 -G TABLE_AW=3 -G MEM_AW=9 -G CACHE_AW=1 -G IC_AW=1 -G NBP=1 -G NWP=1 -G NKW=1 -G SL_TAIL=4 wpu_isa_pkg.sv wpu_ram2_any.sv wpu_mcache.sv wpu_icache.sv wpu_fpu_stub.sv wpu_core.sv
 cover_r2: read_slang -DFORMAL -DCOVER_R2 --top wpu_core -G NCTX=2 -G CODE_AW=8 -G STACK_AW=5 -G CSTACK_AW=3 -G GLOBALS_AW=3 -G TABLE_AW=3 -G MEM_AW=9 -G CACHE_AW=1 -G IC_AW=1 -G NBP=1 -G NWP=1 -G NKW=1 -G SL_TAIL=4 wpu_isa_pkg.sv wpu_ram2_any.sv wpu_mcache.sv wpu_icache.sv wpu_fpu_stub.sv wpu_core.sv
+prove_link: read_slang -DFORMAL --top wpu_core -G LINK=1 -G LK_ID=1 -G NCTX=3 -G CODE_AW=8 -G STACK_AW=5 -G CSTACK_AW=3 -G GLOBALS_AW=3 -G TABLE_AW=3 -G MEM_AW=9 -G CACHE_AW=1 -G IC_AW=1 -G NBP=1 -G NWP=1 -G NKW=1 -G SL_TAIL=4 wpu_isa_pkg.sv wpu_ram2_any.sv wpu_mcache.sv wpu_icache.sv wpu_fpu_stub.sv wpu_core.sv
+cover_link: read_slang -DFORMAL -DCOVER_LK --top wpu_core -G LINK=1 -G LK_ID=1 -G NCTX=2 -G CODE_AW=8 -G STACK_AW=5 -G CSTACK_AW=3 -G GLOBALS_AW=3 -G TABLE_AW=3 -G MEM_AW=9 -G CACHE_AW=1 -G IC_AW=1 -G NBP=1 -G NWP=1 -G NKW=1 -G SL_TAIL=4 wpu_isa_pkg.sv wpu_ram2_any.sv wpu_mcache.sv wpu_icache.sv wpu_fpu_stub.sv wpu_core.sv
 prep -top wpu_core
 memory_map
 opt -fast

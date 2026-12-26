@@ -816,7 +816,7 @@ async def daemon_threads(dut):
                 # WPU_THREADS_ONLY=a,b: only those (pthreads among them), each alone
                 only = [x for x in os.environ.get("WPU_THREADS_ONLY", "").split(",") if x]
                 order = ["t_timed", "t_return", "t_exit", "t_exit_parked", "t_trap", "t_timed_notify",
-                         "t_wake", "t_grow", "t_many"]
+                         "t_wake", "t_grow", "t_many", "t_spin_notify"]
                 for name in order:
                     if only and name not in only:
                         continue

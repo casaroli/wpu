@@ -61,6 +61,8 @@ module wpu_core
     parameter int NKW        = 8,    // kept-wait addresses of the notify filter (R2, 1..16)
     parameter int CORES      = 1,    // cores in the build (1..16), for FEATURES: each is alike
     parameter bit FPU        = 1,    // the float unit (0: FLT and FCV are illegal instructions)
+    parameter bit LINK       = 0,    // the link to another core (D-114, docs/r4.md §9)
+    parameter bit LK_ID      = 0,    // which of the two this one is
     parameter logic [31:0] SL_TAIL = 32'd512, // the pad's last cycles, in which no DDR word starts
     parameter logic [31:0] BUILD_ID = 32'h0  // git hash of the build (BUILD register)
 ) (
@@ -97,7 +99,11 @@ module wpu_core
     input  wire              m_axi_wready,
     input  wire  [1:0]       m_axi_bresp,
     input  wire              m_axi_bvalid,
-    output logic             m_axi_bready
+    output logic             m_axi_bready,
+
+    // the link: to and from the other core, registers on both sides (link_t)
+    output logic [2*MEM_AW+75:0] o_link,
+    input  wire  [2*MEM_AW+75:0] i_link
 );
     localparam int SW  = STACK_AW + 1;      // width of sp/fp/nloc (can equal the size)
     localparam int CSW = CSTACK_AW + 1;
@@ -166,7 +172,11 @@ module wpu_core
     // VERSION 13 (D-105): the calls the core made through gates (read)
     localparam logic [11:0] G_CALLS = 12'h0F0;
     // what this core has (read): [0] the float unit
+    // [1] (VERSION 16) the link to another core
     localparam logic [11:0] G_FEATURES = 12'h0F4;
+    // VERSION 16 (D-114): XLINK [0] the link on (rw; it is on if either core's bit is set);
+    // read: [1] it is on
+    localparam logic [11:0] G_XLINK = 12'h0F8;
     // the notify filter (VERSION 10): kept-wait address i at 0x080 + 4*i (bit 0 valid,
     // [MEM_AW-1:2] a physical address in the window, as WAIT_PA)
     localparam logic [11:0] G_KW = 12'h080;
@@ -213,7 +223,10 @@ module wpu_core
         // the next one is its length, in units of 1 << [58:56] bytes. LINK: [31:16]
         // the context's tag (rw); read: [0] open, [1] entered through a gate and not
         // returned to its caller, [11:8] that caller
-        R_GATES = 8'hF0, R_LINK = 8'hF4;
+        R_GATES = 8'hF0, R_LINK = 8'hF4,
+        // VERSION 16 (D-114): GROUP [3:0]: the program's number if its threads may run on
+        // both cores (alike on both), 0: a program on this core only
+        R_GROUP = 8'hF8;
     // Commands (CMD register of a context; bits [31:16] = GEN for RESUME and WAKE):
     //   INVOKE: call ENTRY with the arguments the host placed on the stack.
     //   RESUME: continue after HALTED / PREEMPTED, or complete a host call.
@@ -384,6 +397,7 @@ module wpu_core
     logic [15:0]    e_cnt;              // copies finished
     // slots (VERSION 11, D-089)
     logic [3:0]     dom_b [NCTX];   // each context's domain (DOM)
+    logic [3:0]     grp_b [NCTX];   // each context's program on both cores (GROUP), 0: none
     logic           sl_on;          // SLOTS[0]
     logic [31:0]    sl_len_r, sl_pad_r;   // as written
     logic [31:0]    sl_len, sl_runw;      // the current slot's: its length, its run window
@@ -418,6 +432,9 @@ module wpu_core
         U_BT1, U_BT2, U_MVR, U_MVW, U_MVDONE, U_RETPOP, U_RETW,
         U_CI, U_CIW, U_CF0, U_CF1, U_CZ, U_RET1, U_RET2, U_HCR,
         U_AA, U_NTF, U_APUSH,               // atomics (R2): address, notify, push
+        // a program on both cores (VERSION 16): take the link (LK), the writes are at the
+        // other core (LQ)
+        U_LK, U_LQ,
         // calls through a gate (VERSION 13): read the gate (G0, G1), match its tag (G2),
         // take the arguments (G0 .. GA), enter the callee (GC), put them on its stack
         // (GW); GR: back to the caller. GL: the windows it lends
@@ -620,6 +637,12 @@ module wpu_core
     logic [31:0]     ddr_base;          // DDR window (manager; second barrier)
     logic [32:0]     ddr_size;
     logic [32:0]     win_top;           // win_of(ddr_size)
+    // what of the window the caches may address: all of it, or nothing if it passes 4 GiB.
+    // A register, written with the two above: it begins the caches' longest paths
+    logic [32:0]     win_size;
+    function automatic logic [32:0] fit_of(input logic [31:0] base, input logic [32:0] size);
+        return 34'(base) + 34'(size) <= 34'h1_0000_0000 ? size : 33'd0;
+    endfunction
     logic [32:0]     code_off;          // the code area's offset in the window
     // the host port's linear-memory region (128 MiB) shows the window from here
     // (D-072: the window may be 256 MiB, MEM_AW 28)
@@ -663,7 +686,7 @@ module wpu_core
         .rdata(code_rdata), .stall(i_stall),
         .drained(mc_drained), .inv_all(mc_inv), .inv_req(ic_inv_req),
         .inv_line(hq_addr[CODE_AW-1:6]), .inv_ack(ic_inv_ack),
-        .ddr_base, .ddr_size, .code_off(code_off), .idle(ic_idle), .axi_err(ic_err), .fills(ic_fills),
+        .ddr_base, .win_size, .code_off(code_off), .idle(ic_idle), .axi_err(ic_err), .fills(ic_fills),
         .m_araddr(ic_araddr), .m_arvalid(ic_arvalid), .m_arready(ic_arready),
         .m_rdata(m_axi_rdata), .m_rresp(m_axi_rresp), .m_rlast(m_axi_rlast),
         .m_rvalid(ic_rvalid), .m_rready(ic_rready));
@@ -691,14 +714,69 @@ module wpu_core
         .a_en(tb_a_en), .a_we(8'b0), .a_addr(tb_phys), .a_wdata(64'b0),
         .a_rdata(tb_rdata), .b_en(tb_b_en), .b_we(tb_b_we), .b_addr(tb_b_addr),
         .b_wdata(p_b_wdata[3]), .b_rdata(tb_b_rdata));
+    // the link (D-114): all of it from registers of the core that sends it
+    typedef struct packed {
+        // the cache: a write; the answer to one of the other's; the counts of writes
+        logic v; logic [MEM_AW-3:0] addr; logic [31:0] data; logic [3:0] be;
+        logic clash; logic [4:0] snap, in, done;
+        logic ph, on;                       // this cycle is the sender's; its XLINK bit
+        logic hold; logic [3:0] grp;        // it holds the link, for this program
+        logic sl_on; logic [3:0] sl_dom;    // its slots
+        // a notify for the other core's waiters, and the answer to one
+        logic nreq; logic [MEM_AW-1:0] npa; logic [4:0] nleft;
+        logic nack; logic [4:0] ncnt; logic nneed;
+    } link_t;
+    link_t lo, li;
+    assign o_link = lo;
+    assign li     = LINK ? i_link : '0;
+    logic        lk_set, lk_on, lk_all, lk_ph, lk_same, lk_off, lk_quiet;
+    logic [3:0]  lk_dly;                    // on for so long on both sides
+    logic        hold, lk_w;
+    logic [3:0]  a_grp;                     // the loaded context's GROUP
+    wire         lk_ctx = LINK && lk_on && a_grp != 0;
+    logic        nr_req, nr_done, nr_need, nr_first;            // a notify's part at the other core
+    // which core's waiters come first: a step a notify through a sequence of 127. (In strict turn,
+    // a program that notifies two addresses one after the other would ask the same core first for each, always.)
+    logic [6:0]  nr_seq;
+    logic        rn_on, rn_ack, rn_need, rn_kw;                 // the other core's notify here
+    logic [4:0]  rn_cnt, rn_left;
+    logic [NCTX-1:0] rn_m;                  // waiters at its address
+    if (LINK) begin : g_lk
+        assign {lo.ph, lo.on, lo.hold, lo.grp} = {lk_ph, lk_set, hold, a_grp};
+        assign {lo.sl_on, lo.sl_dom} = {sl_on, sl_dom};
+        assign {lo.nreq, lo.npa, lo.nleft} = {nr_req, n_pa, n_left > 32'd31 ? 5'd31 : n_left[4:0]};
+        assign {lo.nack, lo.ncnt, lo.nneed} = {rn_ack, rn_cnt, rn_need};
+        always_ff @(posedge clk) begin
+            // the cycles are taken in turn: core 1 follows core 0, whenever it left reset
+            lk_ph   <= rst_n && (LK_ID ? li.ph : !lk_ph);
+            lk_on   <= rst_n && (lk_set || li.on);
+            // both cores keep to their cycles before the first write goes over the link
+            lk_dly  <= {lk_dly[2:0], lk_on && rst_n};
+            lk_all  <= &lk_dly && lk_on && rst_n;
+            // with slots a write under way is of the slot's domain (each switch ends with
+            // DDR current): only that domain's own requests wait for it
+            lk_same <= !sl_on || !li.sl_on || sl_dom == li.sl_dom;
+            lk_off  <= rst_n && li.hold && li.grp == a_grp;
+        end
+    end else begin : g_lk
+        assign {lo.ph, lo.on, lo.hold, lo.grp, lo.sl_on, lo.sl_dom, lo.nreq, lo.npa, lo.nleft,
+                lo.nack, lo.ncnt, lo.nneed} = '0;
+        assign {lk_ph, lk_on, lk_dly, lk_all, lk_same, lk_off} = '0;
+    end
     // linear memory: the DDR window behind the cache (port b: host and fill engine)
-    wpu_mcache #(.MEM_AW(MEM_AW), .CACHE_AW(CACHE_AW)) u_mem (.clk, .rst_n,
+    wpu_mcache #(.MEM_AW(MEM_AW), .CACHE_AW(CACHE_AW), .LINK(LINK)) u_mem (.clk, .rst_n,
+        .a_lk(lk_ctx), .b_lk(lk_all),
+        .link_on(lk_on), .link_ph(lk_ph), .lk_same, .lk_off, .lk_quiet,
+        .x_v(lo.v), .x_addr(lo.addr), .x_data(lo.data), .x_be(lo.be), .x_clash(lo.clash),
+        .x_snap(lo.snap), .x_in(lo.in), .x_done(lo.done),
+        .y_v(li.v), .y_addr(li.addr), .y_data(li.data), .y_be(li.be), .y_clash(li.clash),
+        .y_snap(li.snap), .y_in(li.in), .y_done(li.done),
         .a_en(mm_a_en), .a_want(ma_req && !i_stall), .a_we(ma_we),
         .a_addr(mm_phys[MEM_AW-1:2]), .a_wdata(ma_wdata),
         .a_rdata(mm_rdata), .a_stall(m_stall),
         .b_req(mm_b_en), .b_we(mm_b_we), .b_addr(mm_b_addr), .b_wdata(mm_b_wdata),
         .b_done(mm_b_done), .b_rdata(mm_b_rdata),
-        .ddr_base, .ddr_size, .inv_req(mc_inv), .idle(mc_idle), .drained(mc_drained),
+        .ddr_base, .win_size, .inv_req(mc_inv), .idle(mc_idle), .drained(mc_drained),
         .axi_err(mc_err),
         .m_araddr(mc_araddr), .m_arvalid(mc_arvalid), .m_arready(mc_arready),
         .m_rdata(m_axi_rdata), .m_rresp(m_axi_rresp), .m_rlast(m_axi_rlast),
@@ -1203,6 +1281,7 @@ module wpu_core
             R_DBG:          return {24'd0, x.dbg};
             R_GEN:          return {16'd0, gen_b[c]};
             R_DOM:          return {28'd0, dom_b[c]};
+            R_GROUP:        return {28'd0, grp_b[c]};
             R_FILL_LEFT:    return fx_len[c];
             R_IMG:          return 32'(img_b[c]);
             R_GATES:        return {26'd0, y.n_gates};
@@ -1221,10 +1300,11 @@ module wpu_core
         for (int c = 0; c < NCTX; c++) states[4*c +: 4] = st_b[c];
         case (o)
             G_ID:          return 32'h5750_5531;          // "WPU1"
-            G_VERSION:     return 32'd15;  // copy and fill (D-106); 14: FEATURES (D-107); 13: calls through gates (D-105); 12: save engine, PORT_DOM (D-093)
+            G_VERSION:     return 32'd16;  // the link, GROUP (D-114); 15: copy and fill (D-106); 14: FEATURES (D-107); 13: calls through gates (D-105); 12: save engine, PORT_DOM (D-093)
             G_PORT_DOM:    return {23'd0, pd_miss, 4'd0, port_dom};
             G_CALLS:       return calls;
-            G_FEATURES:    return {24'd0, 4'(CORES - 1), 3'd0, FPU};
+            G_FEATURES:    return {24'd0, 4'(CORES - 1), 2'd0, LINK, FPU};
+            G_XLINK:       return {30'd0, lk_on, lk_set};
             G_ENGINE:      return {e_cnt, 8'd0, 4'(e_ctx), 3'd0, e_on};
             // [2] (VERSION 12): a pad, its switch done (the save engine may take any
             // context's words)
@@ -1332,6 +1412,8 @@ module wpu_core
     logic [NCTX-1:0] n_m, n_tm;
     logic [CW-1:0]   n_oi;                  // the oldest of n_m
     logic            n_hold;
+    // of the two cores' waiters, the notifier's own come first or second (nr_seq)
+    wire n_here = !LINK || nr_done || !nr_first;
     always_comb begin
         n_hold = 0;
         for (int c = 0; c < NCTX; c++) begin
@@ -1349,13 +1431,35 @@ module wpu_core
             if (n_m[c] && !older) n_oi = CW'(c);
         end
     end
-    wire n_wake = loaded && us == U_NTF && !stall && !n_hold && n_left != 0 && n_m != '0;
+    wire n_wake = loaded && us == U_NTF && !stall && !n_hold && n_here && n_left != 0 && n_m != '0;
     // the notify's address is one the manager keeps waits on (the filter, VERSION 10)
     logic n_kw;
     always_comb begin
         n_kw = 0;
         for (int i = 0; i < NKW; i++) if (kw_v[i] && kw_pa[i] == n_pa) n_kw = 1;
     end
+
+    // The other core's notify (VERSION 16): its waiters here, the oldest first, one a cycle,
+    // apart from this core's own notify, which so takes as long as without it. The notifier
+    // holds the link, so none of its program begins to wait meanwhile.
+    logic [NCTX-1:0] rn_c;
+    logic [CW-1:0]   rn_i;
+    logic            rn_hold;
+    always_comb begin
+        rn_hold = u_sw;
+        for (int c = 0; c < NCTX; c++) begin
+            rn_c[c] = LINK && rn_m[c] && st_b[c] == S_WAITING && !wt_tm[c];
+            if (rn_c[c] && h_new && h_we && h_isctx && h_ctx_ok && hctx == CW'(c)) rn_hold = 1;
+        end
+        rn_i = '0;
+        for (int c = NCTX - 1; c >= 0; c--) begin
+            logic older;
+            older = 0;
+            for (int j = 0; j < NCTX; j++) if (j != c && rn_c[j] && w_old[j][c]) older = 1;
+            if (rn_c[c] && !older) rn_i = CW'(c);
+        end
+    end
+    wire rn_wake = LINK && rn_on && !rn_hold && rn_left != 0 && rn_c != '0;
 
     // HALT of a RUNNING context out of the core (VERSION 11): it stops at once, where it
     // left the core (a context of another domain may not be loaded for a while). One
@@ -1397,6 +1501,10 @@ module wpu_core
     always_ff @(posedge clk)
         if (!rst_n) for (int c = 0; c < NCTX; c++) dom_b[c] <= '0;
         else if (h_ctx_wr && h_off == R_DOM) dom_b[hctx] <= h_wdata[3:0];
+    // GROUP (VERSION 16): as DOM; without the link it stays 0
+    always_ff @(posedge clk)
+        if (!rst_n || !LINK) for (int c = 0; c < NCTX; c++) grp_b[c] <= '0;
+        else if (h_ctx_wr && h_off == R_GROUP) grp_b[hctx] <= h_wdata[3:0];
     // IMG (VERSION 12): as DOM; 8-byte aligned
     always_ff @(posedge clk)
         if (!rst_n) for (int c = 0; c < NCTX; c++) img_b[c] <= '0;
@@ -1463,13 +1571,13 @@ module wpu_core
             end
             CLS_LOAD:  x_pops = 1;
             CLS_STORE: x_pops = 2;
-            // atomics: slow path through U_AA; fence does nothing on one core
+            // atomics: slow path through U_AA; fence only waits for the link
             CLS_ATOM:
                 case (iop[5:3])
                     AK_LOAD:              x_pops = 1;
                     AK_STORE, AK_NOTIFY:  x_pops = 2;
                     AK_CMPXCHG, AK_WAIT:  x_pops = 2'd3;
-                    AK_FENCE:             x_simple = 1;
+                    AK_FENCE:             x_simple = !lk_ctx;
                     default: ;
                 endcase
             CLS_RMW:   x_pops = 2;
@@ -2154,6 +2262,7 @@ module wpu_core
         a        <= abank[n];
         d        <= sanitize(bank(n));
         cur      <= n;
+        a_grp    <= grp_b[n];
         loaded   <= 1;
         q_cnt    <= '0;
         skip_bp  <= 0;
@@ -2207,6 +2316,9 @@ module wpu_core
             end
             f_sel <= '0; f_hold <= 0; hm_on <= 0;
             port_dom <= '0; pd_miss <= 0;
+            lk_set <= 0; hold <= 0; lk_w <= 0; a_grp <= '0;
+            {nr_req, nr_done, nr_need, nr_first} <= '0; nr_seq <= 7'(LINK);
+            {rn_on, rn_ack, rn_need, rn_kw, rn_cnt, rn_left} <= '0; rn_m <= '0;
             e_on <= 0; e_ld <= 0; e_ctx <= '0; e_st <= E_NEXT; e_pool <= '0; e_i <= '0;
             for (int i = 0; i < 4; i++) e_n[i] <= '0;
             e_sb <= '0; e_cb <= '0; e_gb <= '0; e_tb <= '0; e_addr <= '0;
@@ -2216,7 +2328,7 @@ module wpu_core
             sl_run <= 0; sl_due <= 0; sl_tq <= 0; sl_first <= 0; sl_inv <= 0; sl_flushed <= 0;
             sl_late <= '0; sw_t <= '0; sw_max <= '0;
             for (int i = 0; i < 16; i++) sched[i] <= '0;
-            ddr_base <= '0; ddr_size <= '0; win_top <= '0; code_off <= '0; mc_inv <= 0;
+            ddr_base <= '0; ddr_size <= '0; win_size <= '0; win_top <= '0; code_off <= '0; mc_inv <= 0;
             port_base <= '0;
             next_pc <= '0;
             us <= U_IDLE; hs <= '0; h_ready <= 0; h_rdata <= '0;
@@ -2323,9 +2435,13 @@ module wpu_core
                         // write 1s to clear; a stop in this very cycle stays pending
                         if (h_addr[11:0] == G_IRQ_PEND)
                             irq_pend <= (irq_pend & ~NCTX'(h_wdata)) | run_fell;
-                        if (h_addr[11:0] == G_DDR_BASE && layout_ok) ddr_base <= {h_wdata[31:6], 6'd0};
+                        if (h_addr[11:0] == G_DDR_BASE && layout_ok) begin
+                            ddr_base <= {h_wdata[31:6], 6'd0};
+                            win_size <= fit_of({h_wdata[31:6], 6'd0}, ddr_size);
+                        end
                         if (h_addr[11:0] == G_DDR_SIZE && layout_ok) begin
                             ddr_size <= {1'b0, h_wdata[31:6], 6'd0};
+                            win_size <= fit_of(ddr_base, {1'b0, h_wdata[31:6], 6'd0});
                             win_top  <= win_of({1'b0, h_wdata[31:6], 6'd0});
                             code_off <= top_of({1'b0, h_wdata[31:6], 6'd0});
                         end
@@ -2344,6 +2460,7 @@ module wpu_core
                         if (h_addr[11:0] == G_PORT_BASE) port_base <= {h_wdata[MEM_AW-1:6], 6'd0};
                         if (h_addr[11:0] == G_PORT_DOM) begin port_dom <= h_wdata[3:0]; pd_miss <= 0; end
                         if (h_addr[11:0] == G_SWAIT) swait <= NCTX'(h_wdata);
+                        if (h_addr[11:0] == G_XLINK) lk_set <= LINK && h_wdata[0];
                         // slots (VERSION 11): switched on, the first slot starts after
                         // a switch (whatever was in the core leaves, the caches are
                         // emptied) with the schedule's first domain
@@ -2547,6 +2664,28 @@ module wpu_core
                 g_qi <= g_i;
                 if (g_take) g_i <= g_i + 1'b1;
             end
+            // the link is free again once the atomic that took it has ended, however it did
+            if (LINK && hold && us != U_LK && us != U_MR && us != U_MW && us != U_LQ &&
+                us != U_NTF && us != U_APUSH) hold <= 0;
+            // the other core's notify
+            if (LINK) begin
+                // (a context that has left its wait is no longer meant, should it wait again)
+                if (rn_on) for (int c = 0; c < NCTX; c++) if (st_b[c] != S_WAITING) rn_m[c] <= 0;
+                if (!li.nreq) rn_ack <= 0;
+                else if (!rn_on && !rn_ack) begin
+                    rn_on <= 1; rn_cnt <= '0; rn_left <= li.nleft;
+                    for (int c = 0; c < NCTX; c++) rn_m[c] <= st_b[c] == S_WAITING && wt_pa[c] == li.npa;
+                    rn_kw <= 0;
+                    for (int i = 0; i < NKW; i++) if (kw_v[i] && kw_pa[i] == li.npa) rn_kw <= 1;
+                end else if (rn_wake) begin
+                    st_b[rn_i] <= S_RUNNING; rs_b[rn_i] <= RS_F0;
+                    rn_left <= rn_left - 1'b1; rn_cnt <= rn_cnt + 1'b1;
+                end else if (rn_on && (!rn_hold || rn_c == '0 || rn_left == 0)) begin
+                    rn_on <= 0; rn_ack <= 1; rn_need <= rn_kw;
+                    for (int c = 0; c < NCTX; c++)
+                        if (rn_m[c] && st_b[c] == S_WAITING && wt_tm[c]) rn_need <= 1;
+                end
+            end
             // a cache holds the core: the cycle repeats (its requests too)
             if (!stall) case (us)
                 U_IDLE: if (nxt_v) load();
@@ -2713,7 +2852,11 @@ module wpu_core
                                 end else
                                     us <= (icls == CLS_LOAD) ? U_MR : U_MW;
                             end
-                            CLS_ATOM, CLS_RMW: us <= U_AA;  // (fence is simple)
+                            // (fence is simple, but for a program on both cores)
+                            CLS_ATOM, CLS_RMW: begin
+                                at_push <= 0;
+                                us <= lk_ctx && icls == CLS_ATOM && iop[5:3] == AK_FENCE ? U_LQ : U_AA;
+                            end
                             CLS_BLK: us <= U_B0;
                             default: begin   // CLS_CTRL
                                 case (opc)
@@ -2820,7 +2963,8 @@ module wpu_core
                 U_MW: begin
                     if (mi + 1'b1 == mw_n) begin
                         st_valid <= 1;
-                        if (at_push) us <= U_APUSH;      // an atomic: push the old value
+                        if (lk_ctx && is_atom) us <= U_LQ;
+                        else if (at_push) us <= U_APUSH; // an atomic: push the old value
                         else begin tr_ret <= 1; us <= U_TR; end
                     end else mi <= mi + 1'b1;
                 end
@@ -2863,26 +3007,53 @@ module wpu_core
                         ms_d    <= 96'(p0) << {e[1:0], 3'b000};
                         ms_be   <= 12'((16'd1 << sz) - 16'd1) << e[1:0];
                         at_push <= 0;
-                        us      <= U_MW;
+                        us      <= lk_ctx && sz == 4'd8 ? U_LK : U_MW;
                     end else if (icls == CLS_ATOM && akind == AK_NOTIFY) begin
                         n_left  <= p0[31:0];
                         n_woken <= '0;
-                        us      <= U_NTF;
-                    end else
-                        us <= U_MR;                     // load, rmw, cmpxchg, wait
+                        nr_done <= !lk_ctx; nr_need <= 0;
+                        nr_first <= LINK && nr_seq[0];
+                        if (LINK) nr_seq <= {nr_seq[5:0], nr_seq[6] ^ nr_seq[5]};
+                        us      <= lk_ctx ? U_LK : U_NTF;
+                    end else                            // load, rmw, cmpxchg, wait
+                        us <= lk_ctx && !(a_ld && sz != 4'd8) ? U_LK : U_MR;
+                end
+                // (atomic loads and stores of 8 bytes, two words, hold it too: or the other core
+                // could see one word of a store)
+                // U_LK: hold the link: taken in this core's own cycle, while the other does
+                // not hold it for this program. The other's last write resolves in the next
+                // cycle and is in this cache two cycles later.
+                U_LK: begin
+                    lk_w <= hold;
+                    if (!hold) hold <= lk_ph && !(li.hold && li.grp == a_grp);
+                    else if (lk_w) us <= icls != CLS_ATOM ? U_MR : akind == AK_NOTIFY ? U_NTF :
+                                         akind == AK_STORE ? U_MW : U_MR;
+                end
+                // U_LQ: every write of this core has reached the other's cache
+                U_LQ: if (lk_quiet) begin
+                    if (at_push) us <= U_APUSH;
+                    else begin tr_ret <= 1; us <= U_TR; end
                 end
                 // U_NTF: wake the oldest untimed waiter on n_pa, one per cycle, up to
                 // the count. The rest goes to the manager (a host call, HC_NOTIFY) if
                 // it may have waiters there: a timed waiter, a kept wait's address in
                 // the filter, or the notifier's SWAIT bit (any address).
                 U_NTF: begin
-                    if (n_hold) begin
+                    if (n_here && n_hold) begin
+                    end else if (n_left != 0 && !nr_done && (nr_first || n_m == '0)) begin
+                        // the other core's waiters
+                        if (!nr_req) nr_req <= !li.nack;
+                        else if (li.nack) begin
+                            nr_req  <= 0; nr_done <= 1; nr_need <= li.nneed;
+                            n_left  <= n_left - 32'(li.ncnt);
+                            n_woken <= n_woken + li.ncnt;
+                        end
                     end else if (n_wake) begin
                         st_b[n_oi] <= S_RUNNING;
                         rs_b[n_oi] <= RS_F0;
                         n_left     <= n_left - 1;
                         n_woken    <= n_woken + 1'b1;
-                    end else if (n_left != 0 && (swait[cur] || n_tm != '0 || n_kw)) begin
+                    end else if (n_left != 0 && (swait[cur] || n_tm != '0 || n_kw || nr_need)) begin
                         // the address and count stay at stack[sp], stack[sp + 1]
                         a.hc_kind  <= HC_NOTIFY;
                         a.hc_idx   <= '0;
@@ -3242,6 +3413,7 @@ module wpu_core
         // "@<woken> WAKE host" for the host's CMD_WAKE; in order with the commits, so a
         // replay on the model can switch threads at the same points
         if (n_wake) $fwrite(trace_fd, "@%0d WAKE %0d\n", n_oi, cur);
+        if (rn_wake) $fwrite(trace_fd, "@%0d WAKE link\n", rn_i);
         if (h_wake) $fwrite(trace_fd, "@%0d WAKE host\n", hctx);
         // a grow by region (VERSION 10): "@<ctx> GROW <bytes>", the size every thread of
         // the program has from here on (the replay grows the model's memory here)
@@ -3260,6 +3432,30 @@ module wpu_core
         $error("ESCAPE: fence blocked an access (ctx %0d, us %0d: code %0b/%0h/%0b stack %0b/%0h cstack %0b/%0h globals %0b/%0h table %0b/%0h mem %0b/%0h)",
                cur, us, ca0_req, ca0_off, ca1_req, sa_req, sa_off, ka_req, ka_off, ga_req, ga_off,
                ta_req, ta_off, ma_req, ma_off);
+
+    // ------------------------------------------------------------ the link's rules (D-114)
+    // Checked here one by one: what a program could see of a break is mostly hidden by the
+    // cycles that the next instruction takes anyway.
+    if (LINK) begin : g_lkchk
+        logic       lc, lq;                 // linked since this instruction began; its writes have arrived
+        logic       w_st, w_stall;          // the last cycle's: a write or a fence that others must see
+        always_ff @(posedge clk) begin
+            w_stall <= stall;
+            w_st <= icls == CLS_RMW || (icls == CLS_ATOM && (iop[5:3] == AK_STORE || iop[5:3] == AK_FENCE));
+            lc   <= rst_n && lk_ctx && (cr_v || lc);
+            lq   <= us == U_LQ && lk_quiet || (lq && !cr_v);
+            if (rst_n && lc) begin
+                if (cr_v && w_st && !w_stall && !lq)
+                    $error("LINK: an atomic write or a fence ended before the other core has the writes");
+                if ((us == U_MW || us == U_LQ) && at_push && !hold)
+                    $error("LINK: a read-modify-write lets go before the other core has its write");
+                if (us == U_NTF && !hold)
+                    $error("LINK: a notify without the link: a wait may be about to sleep");
+                if (us == U_APUSH && wt_go && !hold)
+                    $error("LINK: a wait goes to sleep without the link");
+            end
+        end
+    end
 `endif
 `endif
 

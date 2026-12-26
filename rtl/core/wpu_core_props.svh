@@ -64,6 +64,13 @@
 //     the call the context is in lends it; the window lies in the linear memory of the
 //     caller, and that caller waits for this context in CALLING (it did in the cycle
 //     before, in which the host could not write its registers).
+//  P13 the link (VERSION 16, D-114; the task prove_link, where the other core may send
+//     anything in any cycle, so P1 to P12 hold whatever it does): a notify of the other
+//     core wakes only a WAITING context without a timeout, and only one that waits at the
+//     address the notify gave; this core asks for its own notify only with an address in
+//     its active context's region. A context's GROUP changes only as its descriptor does
+//     (P4), and what the core tells the other of it is the active context's. (What the
+//     caches make of each other's writes: formal/wpu_link.sby.)
 
     logic f_past = 1'b0;
     always_ff @(posedge clk) f_past <= 1'b1;
@@ -85,6 +92,7 @@
         inv_idle: assert (loaded == (us != U_IDLE));     // the FSM runs only with a context
         // the window registers (D-069): within 2**MEM_AW, the code area inside it
         inv_win:      assert (win_top <= WIN_MAX);
+        inv_win_size: assert (win_size == fit_of(ddr_base, ddr_size) && ddr_size[5:0] == 0 && ddr_base[5:0] == 0);
         inv_code_off: assert (34'(code_off) + 34'(CODE_SZ) <= 34'(WIN_MAX));
         inv_us:   assert (us <= U_SWITCH);              // a valid state encoding
         inv_st:   assert (f_st_ok);
@@ -94,9 +102,11 @@
             inv_wt_go: assert (us == U_APUSH || (us == U_SWITCH && st_b[cur] != S_RUNNING));
         end
         // the address an atomic computed lies in the active region (U_AA checked it),
-        // on the whole way from U_AA to its retire
+        // on the whole way from U_AA to its retire (a fence, which has none, goes
+        // straight to U_LQ with nothing to push)
         if (loaded && (wt_go || us == U_NTF ||
-                       (is_atom && (us == U_MR || us == U_MW || us == U_APUSH)))) begin
+                       (is_atom && (us == U_MR || us == U_MW || us == U_APUSH || us == U_LK ||
+                                    (us == U_LQ && at_push))))) begin
             inv_n_pa: assert (34'(n_pa) >= 34'(d.mem_base) &&
                               34'(n_pa) < 34'(d.mem_base) + 34'(d.mem_bytes));
         end
@@ -221,6 +231,8 @@
                                   ($past(loaded) && $past(cur) == CW'(c)) ||
                                   ($past(n_wake) && $past(n_oi) == CW'(c) &&
                                    $past(st_b[c]) == S_WAITING && st_b[c] == S_RUNNING) ||
+                                  ($past(rn_wake) && $past(rn_i) == CW'(c) &&
+                                   $past(st_b[c]) == S_WAITING && st_b[c] == S_RUNNING) ||
                                   ($past(f_enter) && $past(g_to) == CW'(c) && st_b[c] == S_RUNNING) ||
                                   ($past(f_back) && $past(cl_from[cur]) == CW'(c) &&
                                    $past(st_b[c]) == S_CALLING && st_b[c] == S_RUNNING) ||
@@ -235,6 +247,7 @@
             // notify on it then reaches the host); nothing else
             if ($past(st_b[c]) == S_WAITING && st_b[c] != S_WAITING) begin
                 p7_leave: assert (($past(n_wake) && $past(n_oi) == CW'(c) && st_b[c] == S_RUNNING) ||
+                                  ($past(rn_wake) && $past(rn_i) == CW'(c) && st_b[c] == S_RUNNING) ||
                                   ($past(h_wake) && $past(hctx) == CW'(c) && st_b[c] == S_RUNNING) ||
                                   ($past(h_park) && $past(hctx) == CW'(c) && st_b[c] == S_HALTED));
                 if (st_b[c] == S_HALTED) begin
@@ -649,8 +662,48 @@
         end
     end
 
+    // ---- P13 -----------------------------------------------------------------------
+    logic [MEM_AW-1:0] f_rn_pa;                   // the address of the other core's notify
+    always_ff @(posedge clk) if (!rn_on) f_rn_pa <= li.npa;
+    always_comb if (rst_n && f_past) begin
+        if (!LINK) begin
+            inv_lk_off: assert (us != U_LK && us != U_LQ && !rn_on && !nr_req && !hold &&
+                                (us != U_NTF || nr_done));
+        end
+        if (nr_req) begin                         // it asks until it has the answer
+            inv_nr: assert (!nr_done && n_left != 0 && (nr_first || n_m == '0));
+        end
+        if (rn_wake) begin
+            p13_wake: assert (st_b[rn_i] == S_WAITING && !wt_tm[rn_i] && wt_pa[rn_i] == f_rn_pa &&
+                              !(loaded && !u_sw && cur == rn_i));
+        end
+        if (nr_req) begin
+            p13_ask: assert (loaded && us == U_NTF && 34'(n_pa) >= 34'(d.mem_base) &&
+                             34'(n_pa) < 34'(d.mem_base) + 34'(d.mem_bytes));
+        end
+        if (loaded) begin
+            p13_group: assert (a_grp == grp_b[cur]);
+        end
+    end
+    for (genvar c = 0; c < NCTX; c++) begin : g_grp
+        always_comb if (rst_n && f_past && rn_on && rn_m[c] && st_b[c] == S_WAITING) begin
+            inv_rn_m: assert (wt_pa[c] == f_rn_pa);
+        end
+        always_ff @(posedge clk) if (f_past && rst_n && $past(rst_n) && grp_b[c] != $past(grp_b[c])) begin
+            p13_group_by_host: assert ($past(h_new && h_isctx && h_ctx_ok && h_we && hctx == CW'(c)) &&
+                                       $past(st_b[c]) != S_RUNNING &&
+                                       !($past(loaded) && $past(cur) == CW'(c)));
+        end
+    end
+
     // ---- reachability (cover task): the proofs are not vacuous ----------------------
-`ifdef COVER_R2
+`ifdef COVER_LK
+    always_ff @(posedge clk) if (rst_n) begin                     // the cover_link task
+        c_lk_wake: cover (rn_wake);                                  // the other core's notify wakes
+        c_lk_ask:  cover (nr_req && li.nack && li.ncnt == 5'd1);     // this core's, and the answer
+        c_lk_rmw:  cover (loaded && us == U_LQ && lk_quiet && at_push);  // a write of an atomic has arrived
+    end
+`elsif COVER_R2
     always_ff @(posedge clk) if (rst_n) begin                     // the cover_r2 task
         c_wake:   cover (n_wake);                                    // a notify that wakes
         c_park:   cover (h_park);                                    // a waiter parked

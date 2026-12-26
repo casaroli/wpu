@@ -59,6 +59,8 @@ pub mod g {
     pub const ENGINE: u32 = 0x0ec;
     pub const CALLS: u32 = 0x0f0;
     pub const FEATURES: u32 = 0x0f4;
+    /// the link between two cores (D-114): [0] this core wants it, [1] it is on
+    pub const XLINK: u32 = 0x0f8;
 }
 
 pub const CTX_REGS: u32 = 0x1000;
@@ -118,6 +120,8 @@ pub mod r {
     pub const IMG: u32 = 0xec;
     pub const GATES: u32 = 0xf0;
     pub const LINK: u32 = 0xf4;
+    /// the program's number while it is on both cores (D-114), else 0
+    pub const GROUP: u32 = 0xf8;
 }
 
 pub const CMD_INVOKE: u32 = 1;
@@ -147,7 +151,7 @@ pub const CTRL_FUEL: u32 = 2;
 pub const CTRL_STOP: u32 = 4;
 pub const CTRL_YIELD: u32 = 8;
 pub const CORE_ID: u32 = 0x57505531;
-pub const VERSION: u32 = 15;
+pub const VERSION: u32 = 16;
 
 /// trap codes (sw/wpu/isa.py Trap)
 pub mod trap {

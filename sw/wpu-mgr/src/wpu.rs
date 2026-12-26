@@ -444,6 +444,23 @@ impl Wpu {
         }
     }
 
+    /// The link to the other core (XLINK, D-114) on or off, as far as this core says.
+    pub fn link(&self, on: bool) {
+        self.t.write(REG | g::XLINK, on as u32);
+        self.t.read(REG | g::XLINK);
+    }
+
+    /// The link is on: every write of either core goes over it from now on.
+    pub fn linked(&self) -> bool {
+        // (on in both a few cycles after the first register says so; a read takes longer)
+        (0..3).all(|_| self.t.read(REG | g::XLINK) & 2 != 0)
+    }
+
+    /// Can it be linked to another core?
+    pub fn has_link(&self) -> bool {
+        self.t.read(REG | g::FEATURES) & 2 != 0
+    }
+
     /// One user more of code `key` (`n` bytes of the code area) on this core: its base there.
     /// Loaded unless it is there already.
     pub fn hold_code(&self, key: &Arc<[u8]>, n: u32) -> Result<u32, String> {
@@ -569,9 +586,9 @@ impl Wpu {
         true
     }
 
-    /// Addresses in the notify filter, every program's.
-    pub fn kw_in_use(&self) -> usize {
-        self.kw.lock().unwrap().waits.len()
+    /// Addresses in the notify filter with this tag: a program's (0: every one, without isolation).
+    pub fn kw_of(&self, tag: u64) -> usize {
+        self.kw.lock().unwrap().waits.iter().filter(|e| e.2 == tag).count()
     }
 
     /// One wait fewer kept on `pa`; the filter drops the address with the last.
@@ -637,6 +654,13 @@ impl Wpu {
         t.write(REG | g::SLOTS, 1);
     }
 
+    /// The first slot of the schedule at once, after a switch (the hardware empties the caches),
+    /// rather than on the grid: for a core on which no program is live.
+    pub fn slots_restart(&self) {
+        self.t.write(REG | g::SLOTS, 0);
+        self.t.write(REG | g::SLOTS, 1);
+    }
+
     /// The schedule from the next slot on: `doms` in order, a slot each (at most 16).
     pub fn slots_sched(&self, doms: &[u8]) {
         let mut d = [0u8; 16];
@@ -699,7 +723,9 @@ impl Wpu {
         let c0 = t.read(REG | g::CYC_LO);
         while t.read(REG | g::MCACHE) & 1 == 0 || t.read(REG | g::ICACHE) & 1 == 0 {
             if t.read(REG | g::CYC_LO).wrapping_sub(c0) > DRAIN_CYCLES {
-                eprintln!("wpu-mgrd: the caches did not come back idle after the invalidation");
+                // Another program keeps this core's caches busy, so they are not seen idle. The walk is over
+                // long ago: it begins once the request under way ends and takes a cycle a line. (For the
+                // next RTL change, r4.md §9: say when it is over.)
                 break;
             }
         }
@@ -845,6 +871,8 @@ pub struct Program {
     image: Option<(u64, bool)>,
     /// when it got its context
     since: Instant,
+    /// when a host call last looked whether the owner is gone (once a TICK)
+    looked: Instant,
     pub swaps: u64,
     mem_max_pages: u32,
     generation: u32,
@@ -1080,7 +1108,8 @@ impl Program {
         }
         let rbase = REG | CTX_REGS | ctx << 8;
         let mut p = Program { wpu: wpu.clone(), img, ctx, rbase, bases: [0; 6], sizes, code_key: None, own_mem: false,
-                              parked: None, spare: None, image: None, since: Instant::now(), swaps: 0,
+                              parked: None, spare: None, image: None, since: Instant::now(),
+                              looked: Instant::now(), swaps: 0,
                               mem_max_pages: max_pages, generation: 0, granted: 0, more: Vec::new(), dropped: Vec::new(), edropped: Vec::new(), rtypes: HashMap::new(), ptypes: HashMap::new(),
                               host_calls: 0, host_ns: 0, port_fallbacks: 0,
                               prof: std::env::var_os("WPU_PROFILE").map(|_| Box::new([(0, 0); PROF_N])),
@@ -1109,6 +1138,7 @@ impl Program {
         let write_code = p.allocate(code.clone(), mem_base)?;
         p.stop_and_ready();
         p.set(r::DOM, p.dom as u32);
+        p.set(r::GROUP, p.group().place().link);
         for (i, &(_, _, breg)) in POOL_REGS.iter().enumerate() {
             p.set(breg, p.bases[i]); // also clears the region's limit
         }
@@ -1326,6 +1356,7 @@ impl Program {
         self.set(r::CAP_HI, 0);
         self.set(r::DEBUG, 0);
         self.set(r::LINK, 0);
+        self.set(r::GROUP, 0);
     }
 
     /// The context ready for a new holder: a poke of it was for the last one (a
@@ -1473,6 +1504,7 @@ impl Program {
         self.set(r::DOM, self.dom as u32);
         if let Some(g) = &self.group {
             g.hold(self.slot, Some(ctx));
+            self.set(r::GROUP, g.place().link);
         }
         for (i, &(_, _, breg)) in POOL_REGS.iter().enumerate() {
             self.set(breg, self.bases[i]); // also clears the region's limit
@@ -1524,7 +1556,7 @@ impl Program {
         self.parked.is_some()
     }
 
-    /// Swapped out: go with the program if it moved to another core since (R4 step C).
+    /// Swapped out: go to the thread's core if that is another one by now (R4 steps C and E).
     /// Its memory and its image stay; its code goes into that core's code area, unless it
     /// is there. A program holds no context while it moves, so one that has a context for
     /// this `Program` stays where it is until that is given back.
@@ -1533,7 +1565,7 @@ impl Program {
         if let Some(d) = g.iso.get().and_then(|t| t.1.dom()) {
             self.dom = d;
         }
-        let to = g.wpu();
+        let to = g.wpu(self.slot);
         if Arc::ptr_eq(&to, &self.wpu) {
             return Ok(());
         }
@@ -2186,6 +2218,24 @@ impl Program {
                 }
                 S_HOSTCALL => match self.hostcall(host)? {
                     None => {
+                        // the program's turn ended during the call, or this thread has had the
+                        // context for SLICE and a sibling waits: out of it now, as RUNNING
+                        // would be (a program that calls the host over and over is seldom
+                        // RUNNING when its turn ends). Here for every kind of call: a notify
+                        // the host finishes and memory.grow too. The owner's end
+                        // likewise, once a TICK
+                        if self.looked.elapsed() >= TICK {
+                            self.looked = Instant::now();
+                            if host.cancelled() {
+                                return Ok(Some(Outcome::Halted));
+                            }
+                        }
+                        if host.releasing() || self.since.elapsed() >= SLICE && host.siblings_wait() {
+                            self.park_out(host, false)?;
+                            if !self.park_in(host)? {
+                                return Ok(Some(Outcome::Halted));
+                            }
+                        }
                         if self.prof.is_some() {
                             self.cyc_go = self.reg(r::CYC_LO);
                         }
@@ -2564,7 +2614,7 @@ impl Program {
                     // (the zero fill ends before anyone sees the new pages: a host
                     // call of another thread may write them next)
                     self.fill_zero(mem, new - mem);
-                    g.grow(self.ctx, new);
+                    g.grow(self.slot, self.ctx, self.bases[P_MEM], new);
                 }
                 pages
             } else {
@@ -2686,14 +2736,8 @@ impl Program {
                 self.host_ns += t0.elapsed().as_nanos() as u64;
                 return Ok(Some(Outcome::Left));
             }
-            // the program's turn ended during the call, or this thread has had the context
-            // for SLICE and a sibling waits: out of it now, as RUNNING would be (a program
-            // that calls the host over and over is seldom RUNNING when its turn ends)
-            if !self.is_parked() && (host.releasing() || self.since.elapsed() >= SLICE && host.siblings_wait()) {
-                self.park_out(host, false)?;
-            }
-            // parked while the call blocked (D-072), or just now: back into a context for
-            // the results
+            // parked while the call blocked (D-072): back into a context for the results
+            // (`run` sees whether the context is to be given back after the call)
             if self.is_parked() && !self.park_in(host)? {
                 return Ok(Some(Outcome::Halted));
             }
@@ -2903,19 +2947,22 @@ impl<'a> Mem<'a> {
         // its own window, after its writes drain (only its contexts run), or until
         // the window ends
         self.follow();
+        // (a program on two cores: so on each)
         if let Some(d) = self.hw {
-            let t = &self.p.wpu.t;
-            loop {
-                let s = t.read(REG | g::SLOTS);
-                if s & 3 != 3 {
-                    continue; // a switch
-                }
-                if (s >> 4 & 15) as u8 != d {
-                    self.aside = true;
-                    break;
-                }
-                if t.read(REG | g::MCACHE) & 1 == 1 {
-                    break;
+            for w in &self.p.group().place().cores {
+                let t = &w.t;
+                loop {
+                    let s = t.read(REG | g::SLOTS);
+                    if s & 3 != 3 {
+                        continue; // a switch
+                    }
+                    if (s >> 4 & 15) as u8 != d {
+                        self.aside |= Arc::ptr_eq(w, &self.p.wpu);
+                        break;
+                    }
+                    if t.read(REG | g::MCACHE) & 1 == 1 {
+                        break;
+                    }
                 }
             }
             self.direct = Some(true);
@@ -3049,10 +3096,16 @@ impl<'a> Mem<'a> {
         if let (Some(d), true) = (self.hw, self.dirty) {
             // the core's slots: the cache is emptied now only if this is the
             // program's slot (the hardware decides, at the write); otherwise it holds
-            // none of its lines, and the switch to its next slot empties it anyway
-            let t = &self.p.wpu.t;
-            t.barrier();
-            t.write(REG | g::MCACHE, 1 | 2 | (d as u32) << 4);
+            // none of its lines, and the switch to its next slot empties it anyway.
+            // On two cores: both, and the other one's has begun before this thread can tell the
+            // threads there (the read back: it is another port)
+            self.p.wpu.t.barrier();
+            for w in &self.p.group().place().cores {
+                w.t.write(REG | g::MCACHE, 1 | 2 | (d as u32) << 4);
+                if !Arc::ptr_eq(w, &self.p.wpu) {
+                    w.t.read(REG | g::MCACHE);
+                }
+            }
             return;
         }
         if self.dirty && self.aside && self.p.group().iso.get().is_some_and(|t| t.1.defer_flush()) {

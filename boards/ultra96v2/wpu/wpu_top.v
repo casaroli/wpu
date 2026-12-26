@@ -18,6 +18,8 @@ module wpu_top #(
     parameter        NKW        = 8,
     parameter        CORES      = 1,          // in the build
     parameter        FPU      = 1,            // the float unit (D-107)
+    parameter        LINK     = 0,            // the link between two cores (D-114),
+    parameter        LK_ID    = 0,            // and which of them this is
     parameter [31:0] BUILD_ID = 32'h0000_0000
 ) (
     (* X_INTERFACE_INFO = "xilinx.com:signal:clock:1.0 clk CLK" *)
@@ -127,6 +129,9 @@ module wpu_top #(
     (* X_INTERFACE_INFO = "xilinx.com:interface:aximm:1.0 m_axi BREADY" *)
     output wire          m_axi_bready,
 
+    output wire [131:0] o_link,         // to the other core, and from it
+    input  wire [131:0] i_link,
+
     output wire        running,        // some context is in the core
     output wire [7:0]  run,            // context c is RUNNING (LEDs / ILA)
     // a context stopped (D-069): to the PS (pl_ps_irq0), a UIO interrupt for the manager
@@ -161,6 +166,8 @@ module wpu_top #(
         .NKW        (NKW),
         .CORES      (CORES),
         .FPU        (FPU != 0),
+        .LINK       (LINK != 0),
+        .LK_ID      (LK_ID != 0),
         .BUILD_ID   (BUILD_ID)
     ) u_wpu (
         .clk            (clk),
@@ -200,6 +207,8 @@ module wpu_top #(
         .m_axi_bresp    (m_axi_bresp),
         .m_axi_bvalid   (m_axi_bvalid),
         .m_axi_bready   (m_axi_bready),
+        .o_link         (o_link),
+        .i_link         (i_link),
         .o_running      (running),
         .o_run          (run_c),
         .o_irq          (irq)

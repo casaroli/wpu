@@ -29,7 +29,7 @@
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -38,13 +38,15 @@ use crate::compose::{self, CompHost, Composition, Direct};
 use crate::image::Image;
 use crate::mbox::{self, Shared};
 use crate::sched::Sched;
-use crate::threads::{End, Group, MAX_THREADS, THREAD_START};
+use crate::threads::{End, Group, Homes, MAX_THREADS, Place, THREAD_START};
 use crate::wasi::Wasi;
 use crate::regs::{REG, g};
 use crate::wpu::{Gate, Host, HostResult, Limits, MAX_GATES, Mem, Outcome, Program, Seed, Wpu};
 
 pub const SOCKET: &str = "/run/wpu/wpu.sock";
 /// 2: threads (R2), a mailbox slot per thread
+/// In a request, beside the number of threads: all of them on one core.
+pub const ONE_CORE: u32 = 1 << 8;
 pub const VERSION: u32 = 3;
 pub const MAX_IMAGE: usize = 64 << 20;
 
@@ -167,6 +169,7 @@ const MEM_GRACE: Duration = Duration::from_secs(3);
 /// A client's program: what its threads share (R2).
 struct Prog {
     home: Arc<Home>,
+
     group: Arc<Group>,
     img: Arc<Image>,
     grants: Vec<u32>,
@@ -203,7 +206,7 @@ impl Drop for ClientHost {
     /// The thread ended.
     fn drop(&mut self) {
         if !self.idle {
-            self.prog.home.sched(|s, id| s.active(id, false));
+            self.prog.home.set_active(self.slot, false);
         }
     }
 }
@@ -223,7 +226,7 @@ fn end_of(o: &Result<Outcome, String>) -> End {
 impl Prog {
     /// A thread's host, the thread active from now on (`ClientHost::idle`).
     fn host(self: &Arc<Self>, slot: usize) -> ClientHost {
-        self.home.sched(|s, id| s.active(id, true));
+        self.home.set_active(slot, true);
         ClientHost { prog: self.clone(), mb: self.mb.slot(slot), slot, memops: 0, stopped: false, seen: None,
                      idle: false }
     }
@@ -265,9 +268,10 @@ impl Prog {
     fn thread(self: Arc<Self>, slot: usize, tid: u32, arg: u32, seed: Seed) {
         let mut host = self.host(slot);
         let me = self.clone();
-        let o = match self.home.take(Some(self.sock), &|| me.group.ended()) {
+        self.home.bell.ring();                 // (it may go on both cores now)
+        let o = match self.home.take(slot, Some(self.sock), &|| me.group.ended()) {
             Ok(Some(ctx)) => {
-                let (o, held) = match Program::new_thread(self.home.wpu(), self.img.clone(), ctx, &self.grants,
+                let (o, held) = match Program::new_thread(self.home.wpu_of(slot), self.img.clone(), ctx, &self.grants,
                                                           self.home.limits(self.lim), seed, self.group.clone(), slot) {
                     Ok(mut p) => {
                         let o = p.run_start(&mut host)
@@ -280,7 +284,7 @@ impl Prog {
                     Err(e) => (Err(format!("thread {tid}: {e}")), Some(ctx)),
                 };
                 if let Some(c) = held {
-                    self.home.sched(|s, id| s.give_back(id, c));
+                    self.home.on(slot, |s, id| s.give_back(id, c));
                 }
                 o
             }
@@ -401,7 +405,7 @@ impl ClientHost {
         let c = self.prog.home.sched(|s, id| s.take_now(id))?;
         if self.idle {
             self.idle = false;
-            self.prog.home.sched(|s, id| s.active(id, true));
+            self.prog.home.set_active(self.slot, true);
         }
         Some(c)
     }
@@ -411,7 +415,7 @@ impl ClientHost {
     pub fn ask_with(&mut self, req: Req, mem: &mut Mem, others: &mut Others,
                     rest: &mut dyn FnMut(&mut dyn FnMut(u32))) -> Answer {
         let (prog, t0) = (self.prog.clone(), std::time::Instant::now());
-        let idle_now = &mut self.idle;
+        let (idle_now, slot) = (&mut self.idle, self.slot);
         let mut idle = |m: &mut Mem| {
             let h = &prog.home;
             if !h.sched(|s, id| s.releasing(id) || t0.elapsed() >= crate::wpu::BLOCKED && s.contended(id)) {
@@ -420,7 +424,7 @@ impl ClientHost {
             let mut give = |c| {
                 if !*idle_now {
                     *idle_now = true;
-                    h.sched(|s, id| s.active(id, false));
+                    h.set_active(slot, false);
                 }
                 h.sched(|s, id| s.give_back(id, c));
             };
@@ -443,17 +447,17 @@ impl ClientHost {
         // program or thread (D-072), and to its program's next turn when its turn
         // ends meanwhile (D-087); the thread is idle from then on
         let (prog, t0) = (self.prog.clone(), std::time::Instant::now());
-        let idle_now = &mut self.idle;
+        let (idle_now, slot) = (&mut self.idle, self.slot);
         let mut idle = |m: &mut Mem| {
             let h = &prog.home;
             if !m.is_parked()
-                && h.sched(|s, id| s.releasing(id) || t0.elapsed() >= crate::wpu::BLOCKED && s.contended(id))
+                && h.on(slot, |s, id| s.releasing(id) || t0.elapsed() >= crate::wpu::BLOCKED && s.contended(id))
                 && let Ok(c) = m.park() {
                 if !*idle_now {
                     *idle_now = true;
-                    h.sched(|s, id| s.active(id, false));
+                    h.set_active(slot, false);
                 }
-                h.sched(|s, id| s.give_back(id, c));
+                h.on(slot, |s, id| s.give_back(id, c));
             }
         };
         mem.waker(Some(self.mb.state_addr()));
@@ -474,41 +478,41 @@ impl Host for ClientHost {
         self.prog.gone()
     }
     fn contended(&mut self) -> bool {
-        self.prog.home.sched(|s, id| s.contended(id))
+        self.prog.home.on(self.slot, |s, id| s.contended(id))
     }
     fn give_back(&mut self, ctx: u32, idle: bool) {
         if idle {
             self.went_idle();
         }
-        self.prog.home.sched(|s, id| s.give_back(id, ctx));
+        self.prog.home.on(self.slot, |s, id| s.give_back(id, ctx));
     }
     fn take(&mut self) -> Option<u32> {
         if self.idle {
             self.idle = false;
-            self.prog.home.sched(|s, id| s.active(id, true));
+            self.prog.home.set_active(self.slot, true);
         }
         let g = self.prog.group.clone();
-        self.prog.home.take(Some(self.prog.sock), &|| g.ended()).ok().flatten()
+        self.prog.home.take(self.slot, Some(self.prog.sock), &|| g.ended()).ok().flatten()
     }
     fn releasing(&mut self) -> bool {
-        self.prog.home.sched(|s, id| s.releasing(id))
+        self.prog.home.on(self.slot, |s, id| s.releasing(id))
     }
     fn claim(&mut self) -> bool {
-        self.prog.home.sched(|s, id| s.claim(id))
+        self.prog.home.on(self.slot, |s, id| s.claim(id))
     }
     fn unclaim(&mut self) {
-        self.prog.home.sched(|s, id| s.unclaim(id))
+        self.prog.home.on(self.slot, |s, id| s.unclaim(id))
     }
     fn siblings_wait(&mut self) -> bool {
-        self.prog.home.sched(|s, id| s.siblings_wait(id))
+        self.prog.home.on(self.slot, |s, id| s.siblings_wait(id))
     }
     fn turns_ended(&mut self) -> Option<u64> {
-        self.prog.home.sched(|s, id| s.turns_ended(id))
+        self.prog.home.on(self.slot, |s, id| s.turns_ended(id))
     }
     fn went_idle(&mut self) {
         if !self.idle {
             self.idle = true;
-            self.prog.home.sched(|s, id| s.active(id, false));
+            self.prog.home.set_active(self.slot, false);
         }
     }
     fn paused(&mut self) -> bool {
@@ -540,29 +544,83 @@ struct Core {
     sched: Arc<Sched>,
 }
 
+/// A program or a thread came or went: is each where it should be? (`Cores::balance` waits for it.)
+#[derive(Default)]
+struct Bell {
+    rung: Mutex<bool>,
+    cv: std::sync::Condvar,
+}
+
+impl Bell {
+    fn ring(&self) {
+        *self.rung.lock().unwrap() = true;
+        self.cv.notify_all();
+    }
+
+    /// Until it rings, or `again` has passed.
+    fn wait(&self, again: Option<Duration>) {
+        let mut r = self.rung.lock().unwrap();
+        while !*r {
+            match again {
+                Some(d) => {
+                    r = self.cv.wait_timeout(r, d).unwrap().0;
+                    break;
+                }
+                None => r = self.cv.wait(r).unwrap(),
+            }
+        }
+        *r = false;
+    }
+}
+
 /// The build's cores, and the programs on them.
 struct Cores {
     all: Vec<Core>,
     homes: Mutex<Vec<std::sync::Weak<Home>>>,
-    /// a program left: the cores may be out of balance (`balance`)
-    left: Mutex<bool>,
-    cv: std::sync::Condvar,
+    bell: Arc<Bell>,
     /// one user's programs at a time on all cores (`--isolate users`, `step.rs`)
     by_user: bool,
+    link: Link,
 }
 
-/// Where a program is (R4 step C). It changes core only while it holds no context
-/// (`move_to`): who has one for a thread of it may use `wpu` until that is given back.
+/// Where a program is: on one core, or its threads on two that are linked (R4 steps C and E). That
+/// changes only while it holds no context (`go_to`): who has one for a thread of it may use that
+/// thread's `wpu` until it is given back.
 struct Home {
     /// its number in every scheduler
     id: u64,
     float_unit: bool,
-    /// read: something is asked of its scheduler; written: it moves
-    at: std::sync::RwLock<Core>,
+    /// read: something is asked of its schedulers; written: it moves
+    at: std::sync::RwLock<Vec<Core>>,
     /// its programs, once they are loaded
     progs: Mutex<Vec<Unit>>,
+    /// a program that may start threads: which core each of them is on (not the group: that ends with
+    /// the program, and takes the waits it still keeps with it)
+    threads: std::sync::OnceLock<Arc<Homes>>,
+    /// which of its threads are active (`Sched::active` has the count of those on its core)
+    active: [AtomicBool; MAX_THREADS],
+    gate: std::sync::OnceLock<Arc<Gates>>,
+    bell: Arc<Bell>,
+    /// how often in a row its active threads were seen uneven on its cores, and until when it is
+    /// left where it is, as it did not give its contexts back
+    uneven: std::sync::atomic::AtomicU32,
+    rest: Mutex<Option<std::time::Instant>>,
     /// (tests: the slots it had had at its last move)
     moved_at: std::sync::atomic::AtomicU64,
+}
+
+/// A client's gate (D-091): open while the program has its slot on any of its cores.
+struct Gates {
+    gate: mbox::Gate,
+    open: Mutex<u32>,
+}
+
+impl Gates {
+    fn set(&self, core: u32, open: bool) {
+        let mut o = self.open.lock().unwrap();
+        *o = if open { *o | 1 << core } else { *o & !(1 << core) };
+        self.gate.set(*o != 0);
+    }
 }
 
 /// A program of a `Home`: its thread group, and its code with the room that takes. The home is
@@ -573,6 +631,11 @@ struct Unit {
     code: Option<(Arc<[u8]>, u32)>,
 }
 
+/// How often programs with threads are looked at, and how many looks in a row their active threads
+/// must be uneven on two cores before some of them move.
+const LOOK: Duration = Duration::from_millis(50);
+const UNEVEN: u32 = 4;
+
 /// A program that does not give its contexts back for so long (it is being loaded, or its
 /// client is stopped) does not move now. WPU_MOVE_WAIT=S: a simulated core needs longer.
 fn move_wait() -> Duration {
@@ -581,29 +644,77 @@ fn move_wait() -> Duration {
 }
 
 impl Home {
+    /// Thread `slot`'s core among `at`.
+    fn core<'a>(&self, at: &'a [Core], slot: usize) -> &'a Core {
+        &at[self.threads.get().map_or(0, |g| g.of(slot))]
+    }
+
+    /// The core of its main thread.
     fn wpu(&self) -> Arc<Wpu> {
-        self.at.read().unwrap().wpu.clone()
+        self.wpu_of(0)
     }
 
-    /// Ask its scheduler something; not `take`, which waits.
+    fn wpu_of(&self, slot: usize) -> Arc<Wpu> {
+        self.core(&self.at.read().unwrap(), slot).wpu.clone()
+    }
+
+    /// Ask the scheduler of its main thread's core something about the program; not `take`, which waits.
     fn sched<R>(&self, f: impl FnOnce(&Sched, u64) -> R) -> R {
-        f(&self.at.read().unwrap().sched, self.id)
+        self.on(0, f)
     }
 
-    /// `Sched::take`, on the core where the program is by then.
-    fn take(&self, sock: Option<RawFd>, stop: &dyn Fn() -> bool) -> Result<Option<u32>, String> {
+    /// The same of thread `slot`'s core: about its contexts.
+    fn on<R>(&self, slot: usize, f: impl FnOnce(&Sched, u64) -> R) -> R {
+        f(&self.core(&self.at.read().unwrap(), slot).sched, self.id)
+    }
+
+    /// Thread `slot` became active, or idle (`Sched::active`).
+    fn set_active(&self, slot: usize, up: bool) {
+        let at = self.at.read().unwrap();
+        self.active[slot].store(up, Ordering::Release);
+        self.core(&at, slot).sched.active(self.id, up);
+    }
+
+    /// `Sched::take` for thread `slot`, on the core where it is by then.
+    fn take(&self, slot: usize, sock: Option<RawFd>, stop: &dyn Fn() -> bool) -> Result<Option<u32>, String> {
         loop {
-            let s = self.at.read().unwrap().sched.clone();
+            let s = self.core(&self.at.read().unwrap(), slot).sched.clone();
             match s.take(self.id, sock, stop) {
-                Err(e) if e == crate::sched::MOVED => std::thread::sleep(Duration::from_micros(100)),
+                // (its program ended meanwhile: the main thread keeps its context until this one
+                // is gone, and the move waits for that context)
+                Err(e) if e == crate::sched::MOVED => {
+                    if stop() || sock.is_some_and(peer_gone) {
+                        return Ok(None);
+                    }
+                    std::thread::sleep(Duration::from_micros(100));
+                }
+                // (it may have gone to other cores between the two lines above, and `s` be one of
+                // them again, but not this thread's; with a context held it stays)
+                Ok(Some(c)) if !Arc::ptr_eq(&s, &self.core(&self.at.read().unwrap(), slot).sched) => s.give_back(self.id, c),
                 r => return r,
             }
         }
     }
 
+    /// With the slots its client's gate opens and shuts with them.
+    fn set_gate(&self, gate: mbox::Gate) {
+        let at = self.at.read().unwrap();
+        let _ = self.gate.set(Arc::new(Gates { gate, open: Mutex::new(0) }));
+        for c in at.iter() {
+            if let Some(f) = self.gate_on(c) {
+                c.sched.set_gate(self.id, f);
+            }
+        }
+    }
+
+    fn gate_on(&self, c: &Core) -> Option<crate::sched::Gate> {
+        let (g, k) = (self.gate.get()?.clone(), c.wpu.core);
+        Some(Box::new(move |open| g.set(k, open)))
+    }
+
     /// Programs of any core that hold memory buffers of their own.
     fn with_mem(&self) -> Arc<std::sync::atomic::AtomicUsize> {
-        self.at.read().unwrap().sched.with_mem.clone()
+        self.sched(|s, _| s.with_mem.clone())
     }
     fn others_have_mem(&self) -> bool {
         self.with_mem().load(Ordering::Acquire) > 0
@@ -636,58 +747,174 @@ impl Home {
         }
     }
 
-    /// To core `to`, once every context of it is given back; false: it stays.
-    fn move_to(&self, to: &Core) -> bool {
+    /// To the cores `to`, one or two, once every context of it is given back; false: it stays.
+    /// Its threads are spread over two by `homes`.
+    fn go_to(&self, to: &[Core], link: &Link) -> bool {
         let from = self.at.read().unwrap().clone();
+        let same = from.len() == to.len() && from.iter().zip(to).all(|(a, b)| a.wpu.core == b.wpu.core);
         // its code first: without room for that it stays
         let progs = self.progs.lock().unwrap();
-        for (i, p) in progs.iter().enumerate() {
-            if let Some(Err(e)) = p.code.as_ref().map(|(k, n)| to.wpu.hold_code(k, *n)) {
-                eprintln!("wpu-mgrd: p{}: does not move: {e}", self.id);
-                Home::drop_code(&progs[..i], &to.wpu);
-                return false;
+        let drop_code = |on: &[Core]| on.iter().for_each(|c| Home::drop_code(&progs, &c.wpu));
+        for (k, c) in to.iter().enumerate() {
+            for (i, p) in progs.iter().enumerate() {
+                if let Some(Err(e)) = p.code.as_ref().map(|(k, n)| c.wpu.hold_code(k, *n)) {
+                    eprintln!("wpu-mgrd: p{}: does not move: {e}", self.id);
+                    Home::drop_code(&progs[..i], &c.wpu);
+                    drop_code(&to[..k]);
+                    return false;
+                }
             }
         }
         // (not loaded yet: it moves only if it waits for its first context)
         let wait = if progs.is_empty() { Duration::from_millis(5) } else { move_wait() };
         let t0 = std::time::Instant::now();
-        from.sched.leave_for(self.id, true);
+        for c in &from {
+            c.sched.leave_for(self.id, true);
+        }
         loop {
             {
                 // (the groups first: a thread asks its scheduler with its group locked)
                 let mut still: Vec<_> = progs.iter().map(|p| p.group.lock()).collect();
                 let mut at = self.at.write().unwrap();
-                match from.sched.take_out(self.id) {
-                    Ok(None) => {                    // it ended
-                        Home::drop_code(&progs, &to.wpu);
+                match from.iter().map(|c| c.sched.is_out(self.id)).collect::<Option<Vec<bool>>>() {
+                    None => {                        // it ended
+                        drop_code(to);
                         return false;
                     }
-                    Ok(Some(m)) => {
-                        // what it stored is in DDR, and no line of its memory from an
-                        // earlier stay in the caches it comes to
-                        from.wpu.drain();
-                        to.wpu.flush_caches();
-                        for (p, st) in progs.iter().zip(&mut still) {
-                            p.group.move_to(st, &to.wpu);
+                    Some(out) if out.iter().all(|&o| o) => {
+                        let m: Vec<_> = from.iter().filter_map(|c| c.sched.take_out(self.id)).collect();
+                        let m = crate::sched::Moving::merged(&m);
+                        let old = self.threads.get().map(|g| (0..MAX_THREADS).map(|s| g.of(s)).collect::<Vec<_>>());
+                        let live: Vec<bool> = (0..MAX_THREADS).map(|s| still.first().is_some_and(|st| st.threads.get(s).is_some_and(|t| t.is_some()))).collect();
+                        let active: Vec<bool> = self.active.iter().map(|a| a.load(Ordering::Acquire)).collect();
+                        let was = progs.first().map_or(0, |p| p.group.place().link);
+                        if !same {
+                            // what it stored is in DDR
+                            from.iter().for_each(|c| c.wpu.drain());
+                            if was != 0 {
+                                link.off(was);
+                            }
                         }
-                        to.sched.put_in(self.id, m);
-                        *at = to.clone();
+                        let mut now = if same { was } else if to.len() > 1 { link.on() } else { 0 };
+                        let mut to = to[..if now != 0 { 2 } else { 1 }].to_vec();
+                        let homes = loop {
+                            if !same {
+                                // and no line of its memory from an earlier stay is in the caches it comes to
+                                to.iter().for_each(|c| c.wpu.flush_caches());
+                            }
+                            let homes = homes(to.len(), old.as_deref().filter(|_| from.len() == to.len()), &live, &active);
+                            let of = |k: usize| (0..MAX_THREADS).filter(|&s| active[s] && homes[s] == k).count();
+                            let there = to.iter().enumerate().map(|(k, c)| (&*c.sched, of(k), self.gate_on(c))).collect();
+                            if Sched::put_in(there, self.id, &m) {
+                                break homes;
+                            }
+                            // (no domain is free on both)
+                            link.off(now);
+                            now = 0;
+                            Home::drop_code(&progs, &to.pop().unwrap().wpu);
+                        };
+                        let place = || Place { cores: to.iter().map(|c| c.wpu.clone()).collect(), link: now };
+                        for (p, st) in progs.iter().zip(&mut still) {
+                            p.group.move_to(st, place(), &|s| homes[s]);
+                        }
+                        if self.threads.get().is_some() {
+                            from.iter().for_each(|c| c.wpu.t.threaded(false));
+                            to.iter().for_each(|c| c.wpu.t.threaded(true));
+                        }
+                        *at = to;
                         drop(at);
-                        Home::drop_code(&progs, &from.wpu);
+                        drop_code(&from);
                         return true;
                     }
-                    Err(()) => {}
+                    Some(_) => {}
                 }
             }
             if t0.elapsed() > wait {
-                from.sched.leave_for(self.id, false);
-                Home::drop_code(&progs, &to.wpu);
+                for c in &from {
+                    c.sched.leave_for(self.id, false);
+                }
+                drop_code(to);
                 if !progs.is_empty() {
-                    eprintln!("wpu-mgrd: p{}: did not give its contexts back: it stays on core {}", self.id, from.wpu.core);
+                    let still: Vec<String> = from.iter().map(|c| c.sched.still(self.id)).collect();
+                    eprintln!("wpu-mgrd: p{}: did not give its contexts back: it stays on {} ({})", self.id, names(&from),
+                              still.join("; "));
                 }
                 return false;
             }
             std::thread::sleep(Duration::from_micros(200));
+        }
+    }
+
+    /// Its active threads on each of its cores.
+    fn loads(&self) -> Vec<usize> {
+        let at = self.at.read().unwrap();
+        let mut n = vec![0; at.len()];
+        for s in (0..MAX_THREADS).filter(|&s| self.active[s].load(Ordering::Acquire)) {
+            n[self.threads.get().map_or(0, |g| g.of(s))] += 1;
+        }
+        n
+    }
+}
+
+/// "core 0", "cores 0 and 1"
+fn names(cores: &[Core]) -> String {
+    let n: Vec<String> = cores.iter().map(|c| c.wpu.core.to_string()).collect();
+    format!("core{} {}", if n.len() > 1 { "s" } else { "" }, n.join(" and "))
+}
+
+/// Which of `n` cores each thread slot goes to. `old`: where they are, if they stay on the same
+/// cores: then only as many move as it takes to have the active ones even. Else they are dealt out, the
+/// active ones first.
+fn homes(n: usize, old: Option<&[usize]>, live: &[bool], active: &[bool]) -> Vec<usize> {
+    if n == 1 {
+        return vec![0; live.len()];
+    }
+    let mut h = old.map_or_else(|| vec![0; live.len()], |o| o.to_vec());
+    if old.is_none() {
+        let (first, then) = (0..live.len()).partition::<Vec<_>, _>(|&s| active[s]);
+        for (i, s) in first.into_iter().chain(then.into_iter().filter(|&s| live[s])).enumerate() {
+            h[s] = i % n;
+        }
+        return h;
+    }
+    loop {
+        let on = |k: usize| (0..h.len()).filter(|&s| active[s] && h[s] == k).collect::<Vec<_>>();
+        let (most, least) = ((0..n).max_by_key(|&k| on(k).len()).unwrap(), (0..n).min_by_key(|&k| on(k).len()).unwrap());
+        if on(most).len() < on(least).len() + 2 {
+            return h;
+        }
+        let s = *on(most).last().unwrap();
+        h[s] = least;
+    }
+}
+
+/// The link between the two cores (D-114): on while any program is on both. Each such program has a
+/// number (GROUP).
+struct Link {
+    cores: Vec<Core>,
+    used: Mutex<u16>,
+}
+
+impl Link {
+    /// One program more on both cores: its number; 0: there is none left, or no link.
+    fn on(&self) -> u32 {
+        let mut used = self.used.lock().unwrap();
+        let Some(n) = (1..=15).find(|n| *used >> n & 1 == 0).filter(|_| self.cores.len() == 2) else { return 0 };
+        if *used == 0 {
+            self.cores.iter().for_each(|c| c.wpu.link(true));
+            while !self.cores.iter().all(|c| c.wpu.linked()) {}
+        }
+        *used |= 1 << n;
+        n
+    }
+
+    /// Program `n` is on one core again, or ended.
+    fn off(&self, n: u32) {
+        let mut used = self.used.lock().unwrap();
+        *used &= !(1 << n);
+        if *used == 0 {
+            self.cores.iter().for_each(|c| c.wpu.drain());
+            self.cores.iter().for_each(|c| c.wpu.link(false));
         }
     }
 }
@@ -704,63 +931,146 @@ impl Cores {
             let own = if self.by_user { (!s.room(), s.count_of(user)) } else { (false, 0) };
             (own, s.count())
         })?;
-        let h = Arc::new(Home { id: c.sched.register(user), float_unit, at: std::sync::RwLock::new(c.clone()),
-                                progs: Default::default(), moved_at: Default::default() });
+        let h = Arc::new(Home { id: c.sched.register(user), float_unit, at: std::sync::RwLock::new(vec![c.clone()]),
+                                progs: Default::default(), threads: Default::default(), active: Default::default(),
+                                gate: Default::default(), bell: self.bell.clone(), uneven: Default::default(), rest: Default::default(),
+                                moved_at: Default::default() });
         homes.retain(|h| h.strong_count() > 0);
         homes.push(Arc::downgrade(&h));
+        drop(homes);
+        self.bell.ring();                   // (a program on both cores makes room)
         Some(h)
     }
 
     /// Program `h` ended.
     fn leave(&self, h: &Home) {
-        // the notify filter holds only live programs' waits: with none live, it is empty
         // (both held: it does not move meanwhile)
         let mut progs = h.progs.lock().unwrap();
         let at = h.at.read().unwrap();
-        Home::drop_code(&progs, &at.wpu);
+        let link = progs.first().map_or(0, |p| p.group.place().link);
+        for c in at.iter() {
+            Home::drop_code(&progs, &c.wpu);
+        }
         progs.clear();
-        at.sched.leave(h.id, || {
-            let n = at.wpu.kw_in_use();
+        // the notify filter holds only live programs' waits: none of its own is left, on any core
+        for c in &self.all {
+            let n = c.wpu.kw_of(h.id);
             if n > 0 {
-                eprintln!("wpu-mgrd: notify filter: {n} entries left with no program live");
+                eprintln!("wpu-mgrd: notify filter: {n} entries of p{} left on core {} after its end", h.id, c.wpu.core);
             }
-        });
+        }
+        for c in at.iter() {
+            // (without isolation the entries do not say whose they are; there no program moves)
+            c.sched.leave(h.id, || {
+                let n = c.wpu.kw_of(0);
+                if n > 0 {
+                    eprintln!("wpu-mgrd: notify filter: {n} entries left with no program live");
+                }
+            });
+        }
+        if link != 0 {
+            self.link.off(link);
+        }
         drop(at);
-        *self.left.lock().unwrap() = true;
-        self.cv.notify_all();
+        drop(progs);
+        self.bell.ring();
+    }
+
+    fn live(&self) -> Vec<Arc<Home>> {
+        self.homes.lock().unwrap().iter().filter_map(|h| h.upgrade()).collect()
+    }
+
+    /// Puts one program on both cores, or back on one; true: it did.
+    /// - On both: a program with two threads or more, alone on its core while the other core has none.
+    /// - Back on one, the one where the fewest others are: as soon as either core has another program.
+    /// - A program on both cores whose active threads are uneven for a while gets them dealt out anew.
+    fn spread_one(&self) -> bool {
+        if self.link.cores.len() != 2 {
+            return false;
+        }
+        for h in self.live() {
+            if h.threads.get().is_none() || h.rest.lock().unwrap().is_some_and(|t| std::time::Instant::now() < t) {
+                continue;
+            }
+            let at = h.at.read().unwrap().clone();
+            let to = if at.len() == 2 {
+                let fewest = at.iter().min_by_key(|c| c.sched.count()).unwrap();
+                if at.iter().any(|c| c.sched.count() > 1) {
+                    vec![fewest.clone()]
+                } else {
+                    let n = h.loads();
+                    if n[0].abs_diff(n[1]) < 2 || h.uneven.fetch_add(1, Ordering::Relaxed) < UNEVEN {
+                        if n[0].abs_diff(n[1]) < 2 {
+                            h.uneven.store(0, Ordering::Relaxed);
+                        }
+                        continue;
+                    }
+                    at.clone()
+                }
+            } else {
+                let Some(other) = self.all.iter().find(|c| c.wpu.core != at[0].wpu.core) else { continue };
+                if h.loads()[0] < 2 || at[0].sched.count() > 1 || other.sched.count() > 0
+                    || h.float_unit && !other.wpu.float_unit {
+                    continue;
+                }
+                vec![at[0].clone(), other.clone()]
+            };
+            h.uneven.store(0, Ordering::Relaxed);
+            let t0 = std::time::Instant::now();
+            if h.go_to(&to, &self.link) {
+                eprintln!("wpu-mgrd: p{}: from {} to {} in {:.1} ms, active threads {:?}", h.id, names(&at), names(&to),
+                          t0.elapsed().as_secs_f64() * 1e3, h.loads());
+                return true;
+            }
+            *h.rest.lock().unwrap() = Some(std::time::Instant::now() + Duration::from_secs(5));
+        }
+        false
+    }
+
+    /// WPU_MOVE_EVERY=N (tests): each program goes elsewhere after so many slots, needed or not. One
+    /// with threads goes from one core to both, then to the other one.
+    fn move_all(&self, n: u64) {
+        loop {
+            std::thread::sleep(Duration::from_millis(20));
+            for h in self.live() {
+                let at = h.at.read().unwrap().clone();
+                let had = h.sched(|s, id| s.turns_ended(id)).unwrap_or(0);
+                if had < h.moved_at.load(Ordering::Relaxed) + n {
+                    continue;
+                }
+                let to = if at.len() == 2 {
+                    vec![at[1].clone()]
+                } else {
+                    let Some(other) = self.all.iter().find(|c| c.wpu.core != at[0].wpu.core && c.sched.room()
+                                                           && (c.wpu.float_unit || !h.float_unit)) else { continue };
+                    if self.link.cores.len() == 2 && h.threads.get().is_some() {
+                        vec![at[0].clone(), other.clone()]
+                    } else {
+                        vec![other.clone()]
+                    }
+                };
+                if h.go_to(&to, &self.link) {
+                    h.moved_at.store(had, Ordering::Relaxed);
+                    eprintln!("wpu-mgrd: p{}: moved from {} to {}", h.id, names(&at), names(&h.at.read().unwrap()));
+                }
+            }
+        }
     }
 
     /// Runs for good, on a thread of its own: while one core has at least two programs
     /// more than another with room, a program of it moves there. (So a program alone on its core
     /// never moves, and none moves back for the same reason.)
     fn balance(&self) {
-        // WPU_MOVE_EVERY=N (tests): move each program after so many slots, needed or not
         if let Some(n) = std::env::var("WPU_MOVE_EVERY").ok().and_then(|v| v.parse::<u64>().ok()) {
-            for k in 0.. {
-                std::thread::sleep(Duration::from_millis(20));
-                let from = &self.all[k % self.all.len()];
-                let Some(to) = self.all.iter().find(|c| c.wpu.core != from.wpu.core && c.sched.room()) else { continue };
-                let ids: Vec<Arc<Home>> = self.homes.lock().unwrap().iter().filter_map(|h| h.upgrade()).collect();
-                for h in ids.iter().filter(|h| to.wpu.float_unit || !h.float_unit) {
-                    let had = from.sched.turns_ended(h.id).unwrap_or(0);
-                    if had >= h.moved_at.load(Ordering::Relaxed) + n && h.move_to(to) {
-                        h.moved_at.store(had, Ordering::Relaxed);
-                        eprintln!("wpu-mgrd: p{}: moved from core {} to {}", h.id, from.wpu.core, to.wpu.core);
-                        break;
-                    }
-                }
-            }
+            self.move_all(n);
         }
         const AGAIN: Duration = Duration::from_millis(100);
         let mut again = AGAIN;
         loop {
-            let mut left = self.left.lock().unwrap();
-            while !*left {
-                left = self.cv.wait(left).unwrap();
-            }
-            *left = false;
-            drop(left);
-            while self.move_one() {
+            // (while a program has threads: again and again, as they become active and idle)
+            let threads = self.link.cores.len() == 2 && self.live().iter().any(|h| h.threads.get().is_some());
+            self.bell.wait(threads.then_some(LOOK));
+            while self.spread_one() || self.move_one() {
                 again = AGAIN;
             }
             // One that could not move now (it is being loaded, or stopped) may do so later:
@@ -768,7 +1078,7 @@ impl Cores {
             if self.uneven().is_some() {
                 std::thread::sleep(again);
                 again = (2 * again).min(Duration::from_secs(20));
-                *self.left.lock().unwrap() = true;
+                self.bell.ring();
             } else {
                 again = AGAIN;
             }
@@ -811,10 +1121,10 @@ impl Cores {
 
     fn move_from(&self, from: &Core, to: &Core, user: Option<u64>) -> bool {
         let Some(id) = from.sched.spare(user) else { return false };
-        let home = self.homes.lock().unwrap().iter().filter_map(|h| h.upgrade()).find(|h| h.id == id);
-        let Some(home) = home.filter(|h| to.wpu.float_unit || !h.float_unit) else { return false };
+        let home = self.live().into_iter().find(|h| h.id == id);
+        let Some(home) = home.filter(|h| (to.wpu.float_unit || !h.float_unit) && h.at.read().unwrap().len() == 1) else { return false };
         let t0 = std::time::Instant::now();
-        let moved = home.move_to(to);
+        let moved = home.go_to(std::slice::from_ref(to), &self.link);
         if moved {
             eprintln!("wpu-mgrd: p{id}: moved from core {} to {} in {:.1} ms", from.wpu.core, to.wpu.core,
                       t0.elapsed().as_secs_f64() * 1e3);
@@ -963,10 +1273,13 @@ pub fn main(wpus: Vec<Arc<Wpu>>, mut a: Vec<String>) -> Result<u8, String> {
         cores.push(Core { wpu: wpu.clone(), sched: start_clock(sched, iso)? });
     }
     let one_pool = cores.iter().all(|c| c.wpu.t.shares_mem(&*wpu.t));
-    let cores = Arc::new(Cores { all: cores, homes: Default::default(), left: Default::default(),
-                                 cv: Default::default(), by_user });
     // programs move between cores that see the same buffers (D-070), with the core's slots
-    if ncores > 1 && one_pool && iso == crate::sched::Isolation::Hw && std::env::var_os("WPU_NO_MOVES").is_none() {
+    let moves = ncores > 1 && one_pool && iso == crate::sched::Isolation::Hw && std::env::var_os("WPU_NO_MOVES").is_none();
+    // and the threads of one go on both, if these are linked (WPU_NO_SPREAD: not, to compare)
+    let linked = moves && ncores == 2 && wpus.iter().all(|w| w.has_link()) && std::env::var_os("WPU_NO_SPREAD").is_none();
+    let link = Link { cores: if linked { cores.clone() } else { Vec::new() }, used: Mutex::new(0) };
+    let cores = Arc::new(Cores { all: cores, homes: Default::default(), bell: Default::default(), by_user, link });
+    if moves {
         let c = cores.clone();
         std::thread::Builder::new().name("balance".into()).spawn(move || c.balance())
             .map_err(|e| format!("start the balancing thread: {e}"))?;
@@ -1099,7 +1412,7 @@ fn serve_client(cores: &Cores, mut s: UnixStream, who: &str, share: u32) -> Resu
     if &h[..4] != b"WPUR" || u(1) != VERSION {
         return reply(&s, 1, 0, "not a wpu-run request of this version", &[]);
     }
-    let (max_pages, threads, len) = (u(2), (u(3) & 0xFF) as usize, u(4) as usize);
+    let (max_pages, threads, one_core, len) = (u(2), (u(3) & 0xFF) as usize, u(3) & ONE_CORE != 0, u(4) as usize);
     if len > MAX_IMAGE {
         return reply(&s, 1, 0, &format!("image larger than {MAX_IMAGE} bytes"), &[]);
     }
@@ -1123,7 +1436,7 @@ fn serve_client(cores: &Cores, mut s: UnixStream, who: &str, share: u32) -> Resu
     }
     crate::mark::mark(crate::mark::M::Prog, home.id,
                       who.strip_prefix("pid ").and_then(|w| w.split(' ').next()).and_then(|p| p.parse().ok()).unwrap_or(0));
-    let ctx = match home.take(Some(sock), &|| false) {
+    let ctx = match home.take(0, Some(sock), &|| false) {
         Ok(Some(c)) => c,
         Ok(None) => {
             cores.leave(&home);
@@ -1137,7 +1450,7 @@ fn serve_client(cores: &Cores, mut s: UnixStream, who: &str, share: u32) -> Resu
     let threads = if threads == 0 { MAX_THREADS } else { threads.min(MAX_THREADS) };
     let pages = if max_pages > 0 { max_pages } else { share };
     let (r, held) = match img {
-        Loaded::One(img) => run(&home, *img, ctx, pages, threads, &mut s, who),
+        Loaded::One(img) => run(&home, *img, ctx, pages, (threads, one_core), &mut s, who),
         Loaded::Many(c) => run_comp(&home, c, ctx, pages, &mut s, who),
     };
     if let Some(c) = held {
@@ -1220,7 +1533,7 @@ fn run_comp(home: &Arc<Home>, c: Composition, ctx: u32, pages: u32,
                     home.sched(|s, id| s.give_back(id, c));
                 }
                 std::thread::sleep(Duration::from_millis(100));
-                match home.take(Some(s.as_raw_fd()), &|| false) {
+                match home.take(0, Some(s.as_raw_fd()), &|| false) {
                     Ok(Some(c)) => held = Some(c),
                     Ok(None) => return (Err("the client left while waiting for memory".into()), None),
                     Err(e) => return (Err(e), None),
@@ -1268,7 +1581,7 @@ fn run_comp_in(home: &Arc<Home>, progs: Vec<Program>, direct: Vec<Vec<Direct>>,
     let mbfd = unsafe { std::os::fd::OwnedFd::from_raw_fd(mbfd) };
     if home.sched(|s, _| s.isolation()).gated() {
         let gate = crate::mbox::Gate::map(mbfd.as_raw_fd())?;
-        home.sched(|s, id| s.set_gate(id, Box::new(move |open| gate.set(open))));
+        home.set_gate(gate);
     }
     let wpu = home.wpu();
     // every program's memory for the client to map, or none (a program without a
@@ -1366,6 +1679,10 @@ impl crate::sched::HwSlots for CoreSlots {
         self.0.kw_share(progs.len());
         self.0.slots_sched(&progs.iter().map(|p| p.0).collect::<Vec<_>>());
     }
+    fn restart(&self) -> bool {
+        self.0.slots_restart();
+        true
+    }
     fn now(&self) -> (u8, bool, u64, u64) {
         self.0.slot_now()
     }
@@ -1390,7 +1707,7 @@ impl crate::step::Slots for Wpu {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run(home: &Arc<Home>, img: Image, ctx: u32, max_pages: u32, threads: usize,
+fn run(home: &Arc<Home>, img: Image, ctx: u32, max_pages: u32, (threads, one_core): (usize, bool),
        s: &mut UnixStream, who: &str) -> (Result<(), String>, Option<u32>) {
     let lim = Limits { max_pages: max_pages.min(65536), ..Limits::default() };
     let mut grants: Vec<u32> = Wasi::imports_of(&img).iter().map(|x| x.0).collect();
@@ -1412,7 +1729,7 @@ fn run(home: &Arc<Home>, img: Image, ctx: u32, max_pages: u32, threads: usize,
                 }
                 home.sched(|s, id| s.give_back(id, ctx));
                 std::thread::sleep(Duration::from_millis(100));
-                match home.take(Some(s.as_raw_fd()), &|| false) {
+                match home.take(0, Some(s.as_raw_fd()), &|| false) {
                     Ok(Some(c)) => ctx = c,
                     Ok(None) => return (Err("the client left while waiting for memory".into()), None),
                     Err(e) => return (Err(e), None),
@@ -1422,7 +1739,6 @@ fn run(home: &Arc<Home>, img: Image, ctx: u32, max_pages: u32, threads: usize,
         }
     };
     home.loaded(std::iter::once(&p));
-    let wpu = home.wpu();
     let own = p.own_mem().is_some();
     crate::mark::mark(crate::mark::M::Buf, home.id, p.own_mem().unwrap_or(u64::MAX));
     if own {
@@ -1430,12 +1746,15 @@ fn run(home: &Arc<Home>, img: Image, ctx: u32, max_pages: u32, threads: usize,
     }
     let nslots = if threaded.is_some() { threads.max(1) } else { 1 };
     // the simulation keeps its stop waits short while a program with threads runs
-    if threaded.is_some() {
-        wpu.t.threaded(true);
+    if nslots > 1 {
+        home.wpu().t.threaded(true);
+        if !one_core {
+            let _ = home.threads.set(p.group().homes());
+        }
     }
     let r = run_program(home, &mut p, s, who, grants, lim, nslots);
-    if threaded.is_some() {
-        wpu.t.threaded(false);
+    if nslots > 1 {
+        home.at.read().unwrap().iter().for_each(|c| c.wpu.t.threaded(false));
     }
     let held = (!p.is_parked()).then_some(p.ctx);
     drop(p); // releases the regions (and the context's registers, if it holds one)
@@ -1454,7 +1773,7 @@ fn run_program(home: &Arc<Home>, p: &mut Program, s: &mut UnixStream, who: &str,
     // Slots: the client serves the program's host calls in its turns only (D-091)
     if home.sched(|s, _| s.isolation()).gated() {
         let gate = crate::mbox::Gate::map(mbfd.as_raw_fd())?;
-        home.sched(|s, id| s.set_gate(id, Box::new(move |open| gate.set(open))));
+        home.set_gate(gate);
     }
     // the program's memory, for the client to map (D-070): a buffer of its own, so
     // whatever the client keeps mapped is never another program's
@@ -1514,8 +1833,21 @@ fn run_program(home: &Arc<Home>, p: &mut Program, s: &mut UnixStream, who: &str,
 
 #[cfg(test)]
 mod tests {
-    use super::proc_stopped;
+    use super::{homes, proc_stopped};
     use std::time::Duration;
+
+    #[test]
+    fn threads_dealt_out() {
+        let on = |s: &str| s.bytes().map(|b| b == b'1').collect::<Vec<_>>();
+        assert_eq!(homes(1, None, &on("111"), &on("111")), [0, 0, 0]);
+        // the active ones evenly first, then the idle ones
+        assert_eq!(homes(2, None, &on("11111"), &on("10101")), [0, 1, 1, 0, 0]);
+        assert_eq!(homes(2, None, &on("1100"), &on("1100")), [0, 1, 0, 0]);
+        // as few as possible move
+        assert_eq!(homes(2, Some(&[0, 0, 0, 0]), &on("1111"), &on("1111")), [0, 0, 1, 1]);
+        assert_eq!(homes(2, Some(&[0, 0, 0, 1]), &on("1111"), &on("1101")), [0, 0, 0, 1]);
+        assert_eq!(homes(2, Some(&[1, 1, 0, 1]), &on("1111"), &on("1100")), [1, 0, 0, 1]);
+    }
 
     #[test]
     fn stopped_and_continued() {

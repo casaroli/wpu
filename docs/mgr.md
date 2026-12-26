@@ -335,7 +335,11 @@ with the paths the board no longer takes (memory through the mailbox).
   own window, and the next one's threads load in the pad or its own window. Its
   client serves host calls only in its slots, held at a gate (D-091), and the bytes
   a worker wrote go through the port with its domain (PORT_DOM), so they never land
-  in another domain's slot. `r2.md` §10 has the measurements.
+  in another domain's slot. `r2.md` §10 has the measurements. A program that becomes
+  live on a core where none is starts at once: the slots begin anew, the caches emptied
+  first, as nobody else is there who could learn from when they begin. (Until 26 Dec
+  2026 it waited for the end of the empty slot, 50 ms on average: a short program took
+  48 to 124 ms, now about 50.) With `users` it still waits, as the cores' slots keep step.
 - **Isolation by the manager (D-089, D-091):** `--isolate soft-slots` (the default
   from 17 to 21 Dec 2026) or `turns` (`off` shares the core; the service reads
   `WPU_MGRD_ARGS` from `/etc/default/wpu-mgrd`) runs one program at a time, its threads on every context; both caches are emptied and the notify filter
@@ -363,3 +367,5 @@ with the paths the board no longer takes (memory through the mailbox).
   through the host (the notify filter, D-085). wpu-run serves each thread's calls from a thread of its own (a mailbox
   slot each), so a blocked read does not stop another thread's output. Details:
   `r2.md` §7.
+- **Threads on both cores (R4 step E, D-114):** on a build with two linked cores a program with two threads or more
+  gets both while no other program is there. `wpu-run --one-core` keeps it on one. Details: `r4.md` §9.

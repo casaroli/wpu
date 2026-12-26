@@ -68,10 +68,11 @@ isa-doc:
 # Remove each core safety check in turn; random images must catch every mutant (~25 min)
 mutate:
 	.venv/bin/python tools/mutate_core.py
+	.venv/bin/python tools/mutate_link.py
 
 # Unbounded proofs (k-induction) and reachability covers of the core's isolation properties
 formal:
-	cd formal && sby -f wpu_core.sby
+	cd formal && sby -f wpu_core.sby && sby -f wpu_link.sby
 
 # Record every model context of the M1 suite for lockstep replay on the RTL
 corpus:

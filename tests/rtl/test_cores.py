@@ -221,8 +221,9 @@ async def balance(dut):
     assert dm.moved() == 1, [ln for ln in dm.log if "moved" in ln]
 
 
-def _moving(names, programs):
-    """A script: each of `names` alone and moving, then all at once."""
+def _moving(names, programs, moves=0):
+    """A script: each of `names` alone and moving, then all at once; then again one by one until there
+    were `moves` moves (a program moves only when the other core has room: how often is chance)."""
     def script(d):
         def run(n):
             path, args, stdin, want = programs[n]
@@ -234,20 +235,24 @@ def _moving(names, programs):
             x.start()
         for x in ths:
             x.join()
+        for n in names * 3:
+            if d.moved() >= moves:
+                break
+            run(n)
     return script
 
 
 @cocotb.test()
 async def moves(dut):
     programs = {n: (p, a, i, w) for n, p, a, i, w in _programs()}
-    dm = await _with_daemon(dut, _moving(list(programs), programs), {"WPU_MOVE_EVERY": "2"})
+    dm = await _with_daemon(dut, _moving(list(programs), programs, 11), {"WPU_MOVE_EVERY": "2"})
     assert dm.moved() > 10, dm.moved()
 
 
 @cocotb.test()
 async def users(dut):
     programs = {n: (p, a, i, w) for n, p, a, i, w in _programs()}
-    dm = await _with_daemon(dut, _moving(list(programs), programs), {"WPU_MOVE_EVERY": "2", "WPU_EACH_A_USER": "1"},
+    dm = await _with_daemon(dut, _moving(list(programs), programs, 6), {"WPU_MOVE_EVERY": "2", "WPU_EACH_A_USER": "1"},
                             isolate="users")
     assert dm.moved() > 5, dm.moved()
     assert min(dm.open) > 0 and dm.both == 0, (dm.open, dm.both)
@@ -257,10 +262,34 @@ async def users(dut):
 async def moves_threads(dut):
     from daemon_threads import PROGRAMS, write
     wasm = write(RUN / "threads")
-    names = ["t_timed", "t_exit_parked", "t_timed_notify", "t_wake", "t_grow", "t_many"]
+    names = ["t_timed", "t_exit_parked", "t_timed_notify", "t_wake", "t_grow", "t_many", "t_share", "t_spin_notify"]
     programs = {n: (wasm[n], [], b"", (PROGRAMS[n][1], None)) for n in names}
     dm = await _with_daemon(dut, _moving(names, programs), {"WPU_MOVE_EVERY": "2"})
     assert dm.moved() > 10, dm.moved()
+
+
+@cocotb.test()
+async def spread(dut):
+    """Threads of one program on both cores (R4 step E): alone it goes there, and is as right as on one; it
+    makes room when another program comes, and goes back there when that ended."""
+    from daemon_threads import PROGRAMS, write
+    wasm = write(RUN / "threads")
+
+    def script(d):
+        def both(n):
+            return lambda log: sum("to cores 0 and 1" in ln for ln in log) >= n
+        for n in ("t_wake", "t_timed_notify", "t_grow", "t_many", "t_exit", "t_exit_parked", "t_trap", "t_share"):
+            d.check(n, d.start(wasm[n]), (PROGRAMS[n][1], None))
+        n = sum("to cores 0 and 1" in ln for ln in d.log)
+        p = d.start(wasm["t_share"])
+        d.until(both(n + 1))
+        x = d.spin()                                # another program: the one with threads makes room
+        d.until(lambda log: any("from cores 0 and 1 to core" in ln for ln in log))
+        x.kill()
+        x.wait()
+        d.check("t_share, beside another", p, (0, None))
+    dm = await _with_daemon(dut, script)
+    assert sum("to cores 0 and 1" in ln for ln in dm.log) >= 3, [ln for ln in dm.log if "to core" in ln]
 
 
 @cocotb.test()
@@ -279,7 +308,7 @@ async def moves_compositions(dut):
 
 
 # every test above, the longest first
-TESTS = ["moves_threads", "moves_compositions", "moves", "users", "two_cores", "balance"]
+TESTS = ["moves_threads", "spread", "moves_compositions", "moves", "users", "two_cores", "balance"]
 
 
 def test_cores_verilator():

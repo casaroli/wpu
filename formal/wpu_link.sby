@@ -1,0 +1,33 @@
+# SymbiYosys: the link between two caches (formal/wpu_link.sv, docs/r4.md §9).
+#   prove   for all time: the statements of wpu_link_inv.svh, by k-induction
+#   bmc     every run of 24 cycles from reset, without them (10 minutes)
+#   cover   the setup reaches what matters
+[tasks]
+prove
+bmc
+cover
+
+[options]
+prove: mode prove
+prove: depth 3
+bmc: mode bmc
+bmc: depth 24
+cover: mode cover
+cover: depth 40
+
+[engines]
+smtbmc bitwuzla
+
+[script]
+prove: read_slang -DWPU_LINK_FORMAL -DLINK_INV --top wpu_link wpu_link_ram.sv wpu_mcache.sv wpu_link.sv
+bmc: read_slang -DWPU_LINK_FORMAL --top wpu_link wpu_link_ram.sv wpu_mcache.sv wpu_link.sv
+cover: read_slang -DWPU_LINK_FORMAL --top wpu_link wpu_link_ram.sv wpu_mcache.sv wpu_link.sv
+prep -top wpu_link
+memory_map
+opt -fast
+
+[files]
+wpu_link_ram.sv
+../rtl/core/wpu_mcache.sv
+wpu_link.sv
+wpu_link_inv.svh

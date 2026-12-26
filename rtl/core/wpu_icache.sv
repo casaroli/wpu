@@ -25,7 +25,7 @@
 // could otherwise bring the old words back after the invalidation).
 //
 // DDR window (second barrier): the AXI master addresses only [ddr_base, ddr_base +
-// ddr_size). A line outside it reads as zeros and counts in axi_err.
+// win_size). A line outside it reads as zeros and counts in axi_err.
 `default_nettype none
 module wpu_icache #(
     parameter int CODE_AW = 23,     // code area bytes = 2**CODE_AW
@@ -49,7 +49,7 @@ module wpu_icache #(
     output logic                 inv_ack,
     // window and status
     input  wire  [31:0]          ddr_base,
-    input  wire  [32:0]          ddr_size,
+    input  wire  [32:0]          win_size,   // (its end is at most 4 GiB)
     input  wire  [32:0]          code_off,   // the code area's offset in the window
     output logic                 idle,
     output logic [15:0]          axi_err,
@@ -72,9 +72,6 @@ module wpu_icache #(
     if (TAGW < 1 || TAGW > 15 || CODE_AW > MEM_AW) begin : g_bad_params
         $error("wpu_icache: need 1 <= CODE_AW - 6 - IC_AW <= 15 and CODE_AW <= MEM_AW");
     end
-
-    wire [32:0] win_size = (34'(ddr_base) + 34'(ddr_size) <= 34'h1_0000_0000)
-                           ? {ddr_size[32:6], 6'd0} : 33'd0;
 
     typedef enum logic [2:0] { C_INIT, C_RUN, C_DRAIN, C_AR, C_R, C_LOOK } cst_t;
     cst_t cs;

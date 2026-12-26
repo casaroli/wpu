@@ -13,7 +13,7 @@
 //!   wpu-mgr [--sim HOST:PORT] bench DIR     host-call cost (isum, fsum, writes)
 //!   wpu-mgr [--sim HOST:PORT] daemon [--socket PATH] [--spin-us N] [--no-irq] [--contexts N]
 //!           wpu-mgrd (D-069): owns the WPU; programs connect to it (daemon.rs)
-//!   wpu-mgr exec [--pages N] [--stats] PROG.wasm [ARGS...]   (also as `wpu-run`)
+//!   wpu-mgr exec [--pages N] [--threads N] [--one-core] [--stats] PROG.wasm [ARGS...]   (also as `wpu-run`)
 //!           run a program through the daemon, serving its WASI here (client.rs)
 //!
 //! Programs are images converted offline by the Python converter (tools/wpu_convert.py).

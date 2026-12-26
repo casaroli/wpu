@@ -26,7 +26,8 @@ The gate for software-only changes to the daemon and wpu-run; the simulation
      (tests/sw/compose_cases.py), one at a time, and COMP_LANES at a time; with them
      the rules of WASI 0.3's async ABI (tests/sw/p3_cases.py, p3_compose.py);
    - signals (D-102, tools/board/signals.py): SIGTERM, SIGINT and SIGHUP to programs that
-     can be told, and to one that cannot.
+     can be told, and to one that cannot; and a program that stops for the manager all
+     the time (notifies without end) makes room for others and ends when killed.
 3. Every output and status equal to the model's (threaded programs: the status
    each program computes from its own checks; pthreads: its exact output; files.c:
    what it prints under Wasmtime); the
@@ -226,9 +227,14 @@ def board_script(cs, copies: int, nctx_hint: int, tcs, comps) -> str:
     for k in range(fill):
         lines.append(f"{run} ./primes.wasm {STOP_N} < /dev/null > res/stop{k}-primes.txt 2> res/stop{k}-primes.err "
                      f"& pids=\"$pids $!\"")
-    lines += ["sleep 1", "v=$(echo $pids | cut -d' ' -f1); k=$(echo $pids | cut -d' ' -f2)",
-              "kill -STOP $v; sleep 2; kill -CONT $v",
-              "kill -STOP $k; sleep 1; kill -KILL $k",
+    # two that the daemon has started (which of them get the first contexts is open), both stopped
+    # well before their end
+    lines += ["on=''; for i in $(seq 100); do",
+              "  on=$(sudo journalctl -u wpu-mgrd --since \"$since\" --no-pager -o cat | grep ': started' |"
+              " grep -oE 'pid [0-9]+' | cut -d' ' -f2 | grep -xF \"$(echo $pids | tr ' ' '\\n')\" | head -2)",
+              "  [ $(echo $on | wc -w) = 2 ] && break; sleep 0.05; done",
+              "v=$(echo $on | cut -d' ' -f1); k=$(echo $on | cut -d' ' -f2)",
+              "sleep 0.3; kill -STOP $v $k; sleep 2; kill -CONT $v; sleep 1; kill -KILL $k",
               "wait 2>/dev/null; true",
               "echo $v > res/stopped.pid; echo $k > res/killed.pid",
               "# 4. one more after the kills",
@@ -281,6 +287,7 @@ def board_script(cs, copies: int, nctx_hint: int, tcs, comps) -> str:
 
 
 def main() -> int:
+    import wasmtime
     ap = argparse.ArgumentParser()
     ap.add_argument("--board", default="xilinx@192.168.3.1")
     ap.add_argument("--copies", type=int, default=3)
@@ -299,7 +306,7 @@ def main() -> int:
         (stage / "in" / name).write_bytes(stdin)
         (stage / f"{prog}.wasm").write_bytes(wasm_of(prog).read_bytes())
         (stage / f"{prog}.wasm").chmod(0o755)
-    from daemon_threads import write
+    from daemon_threads import NOTIFY_FOREVER, write
     tw = write(OUT / "threads")
     for name, prog, *_ in tcs:
         (stage / "in" / name).write_bytes(b"")
@@ -326,6 +333,8 @@ def main() -> int:
     for prog in ("p3-stay", "spin"):
         (stage / f"{prog}.wasm").write_bytes(wasm_of(prog).read_bytes())
         (stage / f"{prog}.wasm").chmod(0o755)
+    (stage / "notify-forever.wasm").write_bytes(wasmtime.wat2wasm(NOTIFY_FOREVER))
+    (stage / "notify-forever.wasm").chmod(0o755)
     (stage / "signals.py").write_bytes((ROOT / "tools/board/signals.py").read_bytes())
     want_files = {prog: wasmtime_files(prog) for prog in FILES}
     for prog in FILES:
@@ -467,7 +476,7 @@ def main() -> int:
         bad.append("threads: no wait was kept by the daemon")
     for ln in log:
         # (a program waiting for a buffer quotes the kernel's "os error 12": phase 6)
-        if any(w in ln.lower() for w in ("error", "panick", "failed")) and "waiting for memory" not in ln:
+        if any(w in ln.lower() for w in ("error", "panick", "failed", "notify filter:")) and "waiting for memory" not in ln:
             bad.append(f"daemon: {ln}")
     if (res / "active.txt").read_text().strip() != "active":
         bad.append("wpu-mgrd is not active at the end")

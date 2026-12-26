@@ -31,6 +31,9 @@ module wpu_core_tb #(
     logic [15:0]  m_axi_wstrb;
     logic [1:0]   m_axi_rresp, m_axi_bresp;
 
+    wire  [2*MEM_AW+75:0] i_link = '0;       // no other core
+    logic [2*MEM_AW+75:0] o_link;
+
     wpu_core #(.NCTX(NCTX), .CODE_AW(CODE_AW), .STACK_AW(STACK_AW), .CSTACK_AW(CSTACK_AW),
                .GLOBALS_AW(GLOBALS_AW), .TABLE_AW(TABLE_AW), .MEM_AW(MEM_AW), .FPU(FPU)) u_core (.*);
 

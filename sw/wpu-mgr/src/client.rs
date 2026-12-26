@@ -135,8 +135,13 @@ pub fn main(a: Vec<String>) -> Result<u8, String> {
         match f.as_str() {
             "--pages" => pages = a.first().ok_or("--pages N")?.parse().map_err(|_| "--pages N")?,
             // most threads, the main one included (R2, D-077; 0 or none: 32)
-            "--threads" => threads = a.first().ok_or("--threads N")?.parse::<u32>().map_err(|_| "--threads N")?
+            "--threads" => threads = threads & daemon::ONE_CORE | a.first().ok_or("--threads N")?.parse::<u32>().map_err(|_| "--threads N")?
                 .min(crate::threads::MAX_THREADS as u32),
+            // its threads all on one core, whatever is free (R4 step E: to compare)
+            "--one-core" => {
+                threads |= daemon::ONE_CORE;
+                continue;
+            }
             "--stats" => {
                 stats = true;
                 continue;
@@ -145,7 +150,7 @@ pub fn main(a: Vec<String>) -> Result<u8, String> {
         }
         a.remove(0);
     }
-    let path = a.first().ok_or("usage: wpu-run [--pages N] [--threads N] [--stats] PROG.wasm [ARGS...]")?.clone();
+    let path = a.first().ok_or("usage: wpu-run [--pages N] [--threads N] [--one-core] [--stats] PROG.wasm [ARGS...]")?.clone();
     let t0 = std::time::Instant::now();
     let sockp = std::env::var("WPU_SOCKET").unwrap_or_else(|_| daemon::SOCKET.into());
     let mut soft = false;

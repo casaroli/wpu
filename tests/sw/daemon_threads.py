@@ -245,6 +245,119 @@ RETURN = f"""
 )
 """
 
+# Four threads (main is one) share what a mutex guards, long enough to be put on two cores (R4 step E):
+# a counter with plain loads and stores; a time that the host writes into memory (a line that a cache
+# kept from before would show an older one than the last thread saw); a page that one of
+# them adds and the others then use. Each also counts with an atomic. Exit: 0, or what went wrong.
+SHARE = f"""
+(module
+  {SPAWN}
+  {EXIT}
+  (import "wasi_snapshot_preview1" "clock_time_get" (func $clock (param i32 i64 i32) (result i32)))
+  (memory (export "memory") 1 2 shared)
+  ;; [0] the mutex (0, 1 locked, 2 with waiters), [4] counter, [8] atomic counter, [12] done, [16] wrong,
+  ;; [64] the host's time, [128] the last one seen, [192] the new page, once it is there
+  (func $lock
+    (if (i32.atomic.rmw.cmpxchg (i32.const 0) (i32.const 0) (i32.const 1)) (then
+      (block $got (loop $l
+        (br_if $got (i32.eqz (i32.atomic.rmw.xchg (i32.const 0) (i32.const 2))))
+        (drop (memory.atomic.wait32 (i32.const 0) (i32.const 2) (i64.const -1)))
+        (br $l))))))
+  (func $unlock
+    (if (i32.eq (i32.atomic.rmw.xchg (i32.const 0) (i32.const 0)) (i32.const 2)) (then
+      (drop (memory.atomic.notify (i32.const 0) (i32.const 1))))))
+  (func $bad (param $bit i32) (drop (i32.atomic.rmw.or (i32.const 16) (local.get $bit))))
+  (func $work (param $i i32)
+    (local $n i32) (local $k i32) (local $t i64)
+    (loop $round
+      (local.set $k (i32.const 40))                              ;; work of its own
+      (loop $own (br_if $own (local.tee $k (i32.sub (local.get $k) (i32.const 1)))))
+      (drop (i32.atomic.rmw.add (i32.const 8) (i32.const 1)))
+      (call $lock)
+      (i32.store (i32.const 4) (i32.add (i32.load (i32.const 4)) (i32.const 1)))
+      (if (i32.eqz (i32.and (local.get $n) (i32.const 15))) (then
+        (if (call $clock (i32.const 1) (i64.const 0) (i32.const 64)) (then (call $bad (i32.const 2))))
+        (local.set $t (i64.load (i32.const 64)))
+        (if (i64.lt_u (local.get $t) (i64.load (i32.const 128))) (then (call $bad (i32.const 4))))
+        (i64.store (i32.const 128) (local.get $t))))
+      (if (i32.and (i32.eq (local.get $i) (i32.const 2)) (i32.eq (local.get $n) (i32.const 100))) (then
+        (if (i32.eq (memory.grow (i32.const 1)) (i32.const 1)) (then (i32.store (i32.const 192) (i32.const 65536)))
+          (else (call $bad (i32.const 8))))))
+      (if (i32.load (i32.const 192)) (then                       ;; the new page counts too
+        (i32.store offset=4 (i32.load (i32.const 192)) (i32.add (i32.load offset=4 (i32.load (i32.const 192))) (i32.const 1)))
+        (i32.store offset=8 (i32.load (i32.const 192)) (i32.add (i32.load offset=8 (i32.load (i32.const 192))) (i32.const 2)))
+        (if (i32.ne (i32.mul (i32.load offset=65540 (i32.const 0)) (i32.const 2)) (i32.load offset=65544 (i32.const 0)))
+          (then (call $bad (i32.const 16))))))
+      (call $unlock)
+      (br_if $round (i32.lt_u (local.tee $n (i32.add (local.get $n) (i32.const 1))) (i32.const 300))))
+    (drop (i32.atomic.rmw.add (i32.const 12) (i32.const 1)))
+    (drop (memory.atomic.notify (i32.const 12) (i32.const 1))))
+  (func (export "wasi_thread_start") (param i32) (param $i i32) (call $work (local.get $i)))
+  (func (export "_start") (local $v i32)
+    (drop (call $spawn (i32.const 1)))
+    (drop (call $spawn (i32.const 2)))
+    (drop (call $spawn (i32.const 3)))
+    (call $work (i32.const 0))
+    (block $all (loop $l
+      (local.set $v (i32.atomic.load (i32.const 12)))
+      (br_if $all (i32.eq (local.get $v) (i32.const 4)))
+      (drop (memory.atomic.wait32 (i32.const 12) (local.get $v) (i64.const -1)))
+      (br $l)))
+    (if (i32.or (i32.ne (i32.load (i32.const 4)) (i32.const 1200)) (i32.ne (i32.load (i32.const 8)) (i32.const 1200)))
+      (then (call $bad (i32.const 1))))
+    (call $exit (i32.load (i32.const 16))))
+)
+"""
+
+# Twenty threads wait on an address each: more than the notify filters hold, so every
+# notify of the program goes to the manager. Seven others and main then notify an address
+# where nobody waits, over and over: more threads than contexts, each stopped for the
+# manager nearly all the time. They must still give their contexts back, or the last
+# thread, whose store ends it, never runs. (NOTIFY_FOREVER: the same without an end, for
+# tools/board/signals.py: how soon it makes room, and how soon it ends when killed.)
+SPIN_NOTIFY = f"""
+(module
+  {SPAWN}
+  {EXIT}
+  (memory (export "memory") 1 1 shared)
+  (func $spin
+    (block $go (loop $l
+      (br_if $go (i32.atomic.load (i32.const 8)))
+      (drop (memory.atomic.notify (i32.const 512) (i32.const 1)))
+      (br $l))))
+  (func (export "wasi_thread_start") (param $tid i32) (param $i i32)
+    (if (i32.lt_u (local.get $i) (i32.const 20))
+      (then
+        (drop (i32.atomic.rmw.add (i32.const 4) (i32.const 1)))
+        (drop (memory.atomic.wait32 (i32.add (i32.const 64) (i32.shl (local.get $i) (i32.const 3)))
+                                    (i32.const 0) (i64.const -1)))
+        (call $exit (i32.const 1))))
+    (if (i32.eq (local.get $i) (i32.const 27))
+      (then (i32.atomic.store (i32.const 8) (i32.const 1)))
+      (else (call $spin)))
+    (drop (i32.atomic.rmw.add (i32.const 12) (i32.const 1))))
+  (func (export "_start")
+    (local $i i32)
+    (loop $l
+      (if (i32.lt_s (call $spawn (local.get $i)) (i32.const 0)) (then (call $exit (i32.const 2))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (if (i32.eq (local.get $i) (i32.const 20))
+        (then (block $all (loop $w
+          (br_if $all (i32.eq (i32.atomic.load (i32.const 4)) (i32.const 20)))
+          (br $w)))))
+      (br_if $l (i32.lt_u (local.get $i) (i32.const 28))))
+    (call $spin)
+    (block $d (loop $l
+      (br_if $d (i32.eq (i32.atomic.load (i32.const 12)) (i32.const 8)))
+      (br $l)))
+    (call $exit (i32.const 0)))
+)
+"""
+
+_ENDS = "(i32.atomic.store (i32.const 8) (i32.const 1))"
+assert _ENDS in SPIN_NOTIFY
+NOTIFY_FOREVER = SPIN_NOTIFY.replace(_ENDS, "(call $spin)")
+
 PROGRAMS: dict[str, tuple[str, int, str]] = {
     "t_wake": (WAKE, 0, ""),
     "t_timed": (TIMED, 0, ""),
@@ -255,6 +368,8 @@ PROGRAMS: dict[str, tuple[str, int, str]] = {
     "t_exit_parked": (EXIT_PARKED, 7, ""),
     "t_trap": (TRAP_THREAD, 128, "UNREACHABLE"),
     "t_return": (RETURN, 0, ""),
+    "t_share": (SHARE, 0, ""),
+    "t_spin_notify": (SPIN_NOTIFY, 0, ""),
 }
 
 

@@ -30,6 +30,8 @@ module axil_wpu #(
     parameter int NKW        = 8,      // kept-wait addresses of the notify filter
     parameter int CORES      = 1,      // cores in the build, each behind a shell of its own
     parameter bit FPU        = 1,      // the float unit (D-107)
+    parameter bit LINK       = 0,      // the link between two cores (D-114), and which of them this is
+    parameter bit LK_ID      = 0,
     parameter logic [31:0] BUILD_ID = 32'h0
 ) (
     input  wire               clk,
@@ -74,6 +76,9 @@ module axil_wpu #(
     input  wire               m_axi_bvalid,
     output logic              m_axi_bready,
 
+    output logic [2*MEM_AW+75:0] o_link,   // to the other core, and from it
+    input  wire  [2*MEM_AW+75:0] i_link,
+
     output logic              o_running,
     output logic [NCTX-1:0]   o_run,
     output logic              o_irq
@@ -86,12 +91,12 @@ module axil_wpu #(
     wpu_core #(.NCTX(NCTX), .CODE_AW(CODE_AW), .STACK_AW(STACK_AW), .CSTACK_AW(CSTACK_AW),
                .GLOBALS_AW(GLOBALS_AW), .TABLE_AW(TABLE_AW), .MEM_AW(MEM_AW),
                .CACHE_AW(CACHE_AW), .IC_AW(IC_AW), .NBP(NBP), .NWP(NWP), .NKW(NKW), .CORES(CORES),
-               .FPU(FPU), .BUILD_ID(BUILD_ID)) u_core (
+               .FPU(FPU), .LINK(LINK), .LK_ID(LK_ID), .BUILD_ID(BUILD_ID)) u_core (
         .clk, .rst_n, .h_valid, .h_we, .h_addr, .h_wdata, .h_be, .h_ready, .h_rdata, .o_running, .o_run, .o_irq,
         .m_axi_araddr, .m_axi_arvalid, .m_axi_arready, .m_axi_rdata, .m_axi_rresp, .m_axi_rlast,
         .m_axi_rvalid, .m_axi_rready, .m_axi_awaddr, .m_axi_awvalid, .m_axi_awready,
         .m_axi_wdata, .m_axi_wstrb, .m_axi_wvalid, .m_axi_wready, .m_axi_bresp, .m_axi_bvalid,
-        .m_axi_bready);
+        .m_axi_bready, .o_link, .i_link);
 
     // ---------------------------------------------------------------- AXI side
     logic              aw_have, w_have, ar_have;

@@ -83,6 +83,12 @@ pub trait HwSlots: Send + Sync {
     /// The live programs in the order of their slots, from the next slot on: the domain of
     /// each and whose it is (`register`).
     fn sched(&self, progs: &[(u8, u64)]);
+    /// Start the schedule's first slot now instead of on the grid: a program is live on a core
+    /// where none was, so it need not wait for the end of nobody's slot, and nobody else can learn
+    /// from when its slots begin. False: this core's grid stays (it goes by other cores').
+    fn restart(&self) -> bool {
+        false
+    }
     /// The domain of the slot now, whether it runs (its run window, the switch done),
     /// CYCLES at the slot's start, and CYCLES now.
     fn now(&self) -> (u8, bool, u64, u64);
@@ -139,10 +145,24 @@ struct Prog {
     leaving: bool,
 }
 
-/// A program on its way from one core's scheduler to another's (R4 step C).
+/// A program's gate, as its scheduler moves it (`Sched::set_gate`).
+pub type Gate = Box<dyn Fn(bool) + Send>;
+
+/// A program on its way from some cores' schedulers to others' (R4 steps C and E): what the next
+/// ones need to know of it.
 pub struct Moving {
-    prog: Prog,
-    gate: Option<Box<dyn Fn(bool) + Send>>,
+    new: bool,
+    user: u64,
+    turns: u64,
+    ended: u64,
+}
+
+impl Moving {
+    /// One program out of several schedulers.
+    pub fn merged(of: &[Moving]) -> Moving {
+        Moving { new: of.iter().all(|m| m.new), user: of[0].user, turns: of.iter().map(|m| m.turns).sum(),
+                 ended: of.iter().map(|m| m.ended).max().unwrap_or(0) }
+    }
 }
 
 /// `take`: the program is on another core by now, or on its way there.
@@ -165,17 +185,21 @@ struct St {
     /// Slots: the live programs in the order of their turns (the next one first)
     ring: VecDeque<u64>,
     /// Slots: each program's gate (`set_gate`)
-    gates: HashMap<u64, Box<dyn Fn(bool) + Send>>,
+    gates: HashMap<u64, Gate>,
     /// Hw: the program whose gate is open
     open: Option<u64>,
     /// Hw: the program whose slot is next or now (from the last one's gate shutting
     /// to its own): it may take every context (D-093)
     next_turn: Option<u64>,
+    /// Hw: how often the slots were started anew (`HwSlots::restart`)
+    grid: u64,
 }
 
 pub struct Sched {
     st: Mutex<St>,
     cv: Condvar,
+    /// Hw: the slots were started anew: `clock_hw` looks at once
+    clock: Condvar,
     max_alive: usize,
     /// programs holding a memory buffer of their own (D-070): one that finds none
     /// waits while any does
@@ -235,8 +259,8 @@ impl Sched {
             st: Mutex::new(St { ctx: vec![Ctx::Free; nctx as usize], progs: HashMap::new(), queue: VecDeque::new(),
                                 next: 1, alive: 0, owner: None, last: None, start_at: None, turn_end: None,
                                 ring: VecDeque::new(), gates: HashMap::new(), open: None,
-                                next_turn: None }),
-            cv: Condvar::new(), max_alive, with_mem: Default::default(), poke, step: 1, slice, tick, iso, flush,
+                                next_turn: None, grid: 0 }),
+            cv: Condvar::new(), clock: Condvar::new(), max_alive, with_mem: Default::default(), poke, step: 1, slice, tick, iso, flush,
             pad: PAD, hw: None,
         }
     }
@@ -315,6 +339,7 @@ impl Sched {
         let mut rate = HZ as f64;
         let mut last: Option<(Instant, u64)> = None;
         loop {
+            let grid = self.lock().grid;
             let (d, go, at, now) = hw.now();
             let t = Instant::now();
             if let Some((t0, c0)) = last
@@ -327,6 +352,9 @@ impl Sched {
             let ns = |c: u64| Duration::from_secs_f64((c as f64 / rate).min(1.0));
             let shut = (at + len).saturating_sub(pad + GATE_EARLY.min((len - pad) / 4));
             let mut g = self.lock();
+            if g.grid != grid {
+                continue; // what it read is of a slot that is no more
+            }
             let who = if go && now < shut {
                 g.ring.iter().copied().find(|q| g.progs.get(q).is_some_and(|p| p.dom == d))
             } else {
@@ -352,11 +380,12 @@ impl Sched {
                     self.turn_over(&mut g, o);
                 }
             }
-            drop(g);
             // the next edge: the gate shuts, or the next slot's window opens (the
             // switch takes a few microseconds of the pad: look again a little later)
             let next = if who.is_some() || go && now < shut { shut } else { at + len + pad.min(HZ / 10_000) };
-            std::thread::sleep(if next > now { ns(next - now).max(Duration::from_micros(20)) } else { Duration::from_micros(20) });
+            let wait = if next > now { ns(next - now).max(Duration::from_micros(20)) } else { Duration::from_micros(20) };
+            // (or the slots start anew)
+            drop(self.clock.wait_timeout_while(g, wait, |g| g.grid == grid).unwrap());
         }
     }
 
@@ -449,7 +478,7 @@ impl Sched {
     /// it (false). It is open in the program's turns only (set now as it should be),
     /// and is dropped when the program leaves. Other modes keep none: the client is
     /// never held.
-    pub fn set_gate(&self, id: u64, gate: Box<dyn Fn(bool) + Send>) {
+    pub fn set_gate(&self, id: u64, gate: Gate) {
         if !self.iso.gated() {
             return;
         }
@@ -887,9 +916,17 @@ impl Sched {
     fn join(&self, g: &mut St, q: u64) {
         // not the domain of the slot now, if a program that ended had it: `q` would run in the rest of
         // that slot, before the caches are emptied (it has left the schedule: no later slot is its)
-        let now = self.hw.as_ref().map_or(0, |(hw, ..)| hw.now().0);
-        let free = |d: &u8| !g.ring.iter().any(|r| g.progs.get(r).is_some_and(|p| p.dom == *d));
-        let d = (1..=15u8).find(|d| *d != now && free(d)).expect("a domain for each live program");
+        let d = (1..=15u8).find(|d| self.dom_free(g, *d)).expect("a domain for each live program");
+        self.join_as(g, q, d);
+    }
+
+    /// Hw: may a program that becomes live now have domain `d`?
+    fn dom_free(&self, g: &St, d: u8) -> bool {
+        d != self.hw.as_ref().map_or(0, |(hw, ..)| hw.now().0)
+            && !g.ring.iter().any(|r| g.progs.get(r).is_some_and(|p| p.dom == d))
+    }
+
+    fn join_as(&self, g: &mut St, q: u64, d: u8) {
         let p = g.progs.get_mut(&q).unwrap();
         p.new = false;
         p.dom = d;
@@ -902,8 +939,13 @@ impl Sched {
     }
 
     /// Hw: programs joined: the schedule, and what each held above its new share back.
-    fn share(&self, g: &mut St) {
+    /// `empty`: none was live before, so the first of them runs at once.
+    fn share(&self, g: &mut St, empty: bool) {
         self.hw_sched(g);
+        if empty && self.hw.as_ref().is_some_and(|(hw, ..)| hw.restart()) {
+            g.grid += 1;
+            self.clock.notify_all();
+        }
         let ring: Vec<u64> = g.ring.iter().copied().collect();
         for id in ring {
             let q = self.quota(g, id);
@@ -959,15 +1001,24 @@ impl Sched {
         self.cv.notify_all();
     }
 
-    /// Program `id` out of this scheduler, if it has given everything back and no thread of
-    /// it waits here. Err: not yet; None: it is not here (it ended).
-    pub fn take_out(&self, id: u64) -> Result<Option<Moving>, ()> {
+    /// Has program `id`, asked to leave (`leave_for`), given everything back, and does no thread
+    /// of it wait here? If so that stays, as `take` gives it nothing. None: it is not here (it ended).
+    pub fn is_out(&self, id: u64) -> Option<bool> {
+        self.lock().progs.get(&id)
+            .map(|p| p.leaving && !p.releasing && p.held + p.reserved + p.want + p.claimed == 0)
+    }
+
+    /// What keeps `id` from being out (`is_out`), for a message.
+    pub fn still(&self, id: u64) -> String {
+        self.lock().progs.get(&id).map_or("not there".into(), |p| {
+            format!("{} held, {} reserved, {} claimed, {} threads waiting{}", p.held, p.reserved, p.claimed, p.want,
+                    if p.releasing { ", asked for its contexts" } else { "" })
+        })
+    }
+
+    /// Program `id` out of this scheduler (`is_out`).
+    pub fn take_out(&self, id: u64) -> Option<Moving> {
         let mut g = self.lock();
-        match g.progs.get(&id) {
-            None => return Ok(None),
-            Some(p) if !p.leaving || p.releasing || p.held + p.reserved + p.want + p.claimed > 0 => return Err(()),
-            _ => {}
-        }
         let (prog, gate) = self.remove(&mut g, id);
         if let Some(f) = &gate {
             f(false);
@@ -975,25 +1026,31 @@ impl Sched {
         self.maintain(&mut g);
         drop(g);
         self.cv.notify_all();
-        Ok(prog.map(|prog| Moving { prog, gate }))
+        prog.map(|p| Moving { new: p.new, user: p.user, turns: p.turns, ended: p.ended })
     }
 
-    /// A program from another core's scheduler: live here at once if it was there.
-    pub fn put_in(&self, id: u64, m: Moving) {
-        let mut g = self.lock();
-        let live = !m.prog.new;
-        g.progs.insert(id, Prog { new: true, user: m.prog.user, active: m.prog.active, turns: m.prog.turns, ended: m.prog.ended,
-                                  ..Prog::default() });
-        if let Some(f) = m.gate {
-            g.gates.insert(id, f);
+    /// A program from other cores' schedulers into those of `to`, with so many active threads and
+    /// this gate in each. Live there at once if it was before, with the same domain in all: the
+    /// link between two cores goes by it. False: no domain is free in all of them.
+    pub fn put_in(to: Vec<(&Sched, usize, Option<Gate>)>, id: u64, m: &Moving) -> bool {
+        let mut gs: Vec<_> = to.iter().map(|t| t.0.lock()).collect();       // (one thread moves programs)
+        let dom = (1..=15u8).find(|&d| to.iter().zip(&gs).all(|(t, g)| t.0.dom_free(g, d)));
+        let Some(dom) = dom.or(m.new.then_some(0)) else { return false };
+        for (k, ((s, active, gate), g)) in to.into_iter().zip(&mut gs).enumerate() {
+            g.progs.insert(id, Prog { new: true, user: m.user, active, turns: if k == 0 { m.turns } else { 0 }, ended: m.ended,
+                                      ..Prog::default() });
+            if let Some(f) = gate {
+                g.gates.insert(id, f);
+            }
+            if !m.new {
+                let empty = g.alive == 0;
+                s.join_as(g, id, dom);
+                s.share(g, empty);
+            }
+            s.maintain(g);
+            s.cv.notify_all();
         }
-        if live {
-            self.join(&mut g, id);
-            self.share(&mut g);
-        }
-        self.maintain(&mut g);
-        drop(g);
-        self.cv.notify_all();
+        true
     }
 
     /// `dispatch` in Hw. The programs that wait for their first context join the
@@ -1007,7 +1064,7 @@ impl Sched {
     fn dispatch_hw(&self, g: &mut St) {
         let nctx = g.ctx.len();
         let cap = self.max_alive.min(nctx).min(14);
-        let mut joined = false;
+        let (mut joined, empty) = (false, g.alive == 0);
         while g.alive < cap {
             let Some(q) = g.queue.iter().copied()
                 .find(|q| g.progs.get(q).is_some_and(|p| p.new && need(p, nctx) > 0)) else { break };
@@ -1015,7 +1072,7 @@ impl Sched {
             joined = true;
         }
         if joined {
-            self.share(g);
+            self.share(g, empty);
         }
         let now = Instant::now();
         while let Some(c) = g.ctx.iter().position(|x| *x == Ctx::Free) {
@@ -1242,7 +1299,7 @@ impl Sched {
         self.cv.notify_all();
     }
 
-    fn remove(&self, g: &mut St, id: u64) -> (Option<Prog>, Option<Box<dyn Fn(bool) + Send>>) {
+    fn remove(&self, g: &mut St, id: u64) -> (Option<Prog>, Option<Gate>) {
         let p = g.progs.remove(&id);
         if p.as_ref().is_some_and(|p| !p.new) {
             g.alive -= 1;
@@ -1318,6 +1375,59 @@ mod tests {
         }
         fn now(&self) -> (u8, bool, u64, u64) {
             (0, false, 0, 0)
+        }
+    }
+
+    /// A core's slots with a clock: long ones, so that a wait for the grid shows.
+    struct ClockSlots { st: Mutex<(Vec<u8>, u8, Instant)>, t0: Instant, restarts: AtomicU32 }
+
+    impl HwSlots for ClockSlots {
+        fn sched(&self, progs: &[(u8, u64)]) {
+            self.st.lock().unwrap().0 = progs.iter().map(|p| p.0).collect();
+        }
+        fn restart(&self) -> bool {
+            let mut st = self.st.lock().unwrap();
+            (st.1, st.2) = (st.0.first().copied().unwrap_or(0), Instant::now());
+            self.restarts.fetch_add(1, Ordering::SeqCst);
+            true
+        }
+        fn now(&self) -> (u8, bool, u64, u64) {
+            let st = self.st.lock().unwrap();
+            let cyc = |t: Instant| (t - self.t0).as_nanos() as u64 / 10;
+            (st.1, true, cyc(st.2), cyc(Instant::now()))
+        }
+    }
+
+    /// A program that joins an empty core has its slot, and its gate open, at once: not after
+    /// the rest of nobody's slot (here 30 s). One that joins beside another waits for the grid.
+    #[test]
+    fn hw_empty_core_starts_at_once() {
+        let now = Instant::now();
+        let hw = Arc::new(ClockSlots { st: Mutex::new((Vec::new(), 0, now)), t0: now, restarts: AtomicU32::new(0) });
+        let s = Arc::new(Sched::with_times(4, 4, Box::new(|_| {}), SLICE, TICK, Isolation::Hw,
+                                           Box::new(|_| panic!("no flush in Hw"))).with_hw(hw.clone(), 3_000_000_000, 1000));
+        let c = s.clone();
+        std::thread::spawn(move || c.clock_hw());
+        std::thread::sleep(Duration::from_millis(30));       // it sleeps until the end of nobody's slot
+        for n in 1..=2 {
+            let (a, b) = (s.register(0), s.register(0));
+            let open = Arc::new(AtomicU32::new(0));
+            let o = open.clone();
+            s.set_gate(a, Box::new(move |up| o.store(up as u32, Ordering::SeqCst)));
+            s.active(a, true);
+            let ca = take(&s, a);
+            let t = Instant::now();
+            while open.load(Ordering::SeqCst) == 0 {
+                assert!(t.elapsed() < Duration::from_millis(400), "its gate opens at once");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            s.active(b, true);
+            let cb = take(&s, b);
+            assert_eq!(hw.restarts.load(Ordering::SeqCst), n, "only for the first on an empty core");
+            s.give_back(a, ca);
+            s.give_back(b, cb);
+            s.leave(a, || ());
+            s.leave(b, || ());
         }
     }
 
@@ -1618,13 +1728,15 @@ mod tests {
         a.set_gate(q, Box::new(move |on| o.lock().unwrap().push(on)));
         a.leave_for(q, true);
         assert!(a.releasing(q), "its threads are asked for its contexts");
-        assert!(a.take_out(q).is_err(), "it still holds one");
+        assert_eq!(a.is_out(q), Some(false), "it still holds one");
         assert_eq!(a.take(q, None, &|| false), Err(MOVED.into()));
         a.give_back(q, cq);
-        let m = a.take_out(q).unwrap().expect("it is there");
+        assert_eq!(a.is_out(q), Some(true));
+        let m = a.take_out(q).expect("it is there");
         assert_eq!(ha.0.lock().unwrap().last(), Some(&vec![1]));
         assert_eq!((a.count(), a.dom(q), b.dom(q)), (1, None, None));
-        b.put_in(q, m);
+        let o = open.clone();
+        assert!(Sched::put_in(vec![(&b, 1, Some(Box::new(move |on| o.lock().unwrap().push(on))))], q, &m));
         assert_eq!(hb.0.lock().unwrap().last(), Some(&vec![1]));
         assert_eq!((b.count(), b.dom(q)), (1, Some(1)));
         assert_eq!(a.take(q, None, &|| false), Err(MOVED.into()));
@@ -1655,8 +1767,9 @@ mod tests {
         }
         a.leave_for(q, true);
         assert_eq!(t.join().unwrap(), Err(MOVED.into()));
-        let m = a.take_out(q).unwrap().unwrap();
-        b.put_in(q, m);
+        assert_eq!(a.is_out(q), Some(true));
+        let m = a.take_out(q).unwrap();
+        assert!(Sched::put_in(vec![(&b, 0, None)], q, &m));
         assert_eq!(b.dom(q), None, "not live before its first context");
         take(&b, q);
         assert_eq!(b.dom(q), Some(1));
@@ -1664,6 +1777,78 @@ mod tests {
         a.give_back(p, c);
         a.leave_for(p, false);
         take(&a, p);
+    }
+
+    /// A program on two cores: the same domain on both, the first that is free on both; a thread
+    /// waits for a context of its own core only; and back on one with what it had on two.
+    #[test]
+    fn a_program_on_two_cores() {
+        let of = |k| {
+            let hw = Arc::new(FakeSlots(Mutex::new(Vec::new())));
+            Arc::new(Sched::new(2, 4, Box::new(|_| {}), Isolation::Hw, Box::new(|_| {}))
+                .of_core(k, 2, Default::default()).with_hw(hw, 1000, 100))
+        };
+        let (a, b) = (of(0), of(1));
+        let (p, q, r) = (a.register(7), a.register(0), b.register(0));
+        let (cp, _cq, cr) = (take(&a, p), take(&a, q), take(&b, r));
+        a.leave_for(p, true);
+        a.give_back(p, cp);
+        let m = Moving::merged(&[a.take_out(p).unwrap()]);
+        assert!(Sched::put_in(vec![(&a, 2, None), (&b, 1, None)], p, &m));
+        // (1 is r's on b, 2 q's on a)
+        assert_eq!((a.dom(q), b.dom(r)), (Some(2), Some(1)));
+        assert_eq!((a.dom(p), b.dom(p)), (Some(3), Some(3)));
+        assert_eq!((a.count_of(7), b.count_of(7), a.count(), b.count()), (1, 1, 2, 2));
+        let (x, y) = (take(&a, p), take(&b, p));
+        a.leave_for(p, true);
+        b.leave_for(p, true);
+        a.give_back(p, x);
+        assert_eq!((a.is_out(p), b.is_out(p)), (Some(true), Some(false)));
+        b.give_back(p, y);
+        assert_eq!(b.is_out(p), Some(true));
+        b.give_back(r, cr);
+        b.leave(r, || {});
+        let turns = a.turns_of(p) + b.turns_of(p);
+        let m = Moving::merged(&[a.take_out(p).unwrap(), b.take_out(p).unwrap()]);
+        assert!(Sched::put_in(vec![(&b, 3, None)], p, &m));
+        assert_eq!((a.count(), b.count(), b.dom(p), b.turns_of(p)), (1, 1, Some(1), turns));
+        assert_eq!(a.take(p, None, &|| false), Err(MOVED.into()));
+        take(&b, p);
+    }
+
+    /// Without a domain that is free on both cores a program stays on one.
+    #[test]
+    fn no_domain_on_both_cores() {
+        let of = |k| Arc::new(Sched::new(15, 14, Box::new(|_| {}), Isolation::Hw, Box::new(|_| {}))
+            .of_core(k, 2, Default::default()).with_hw(Arc::new(FakeSlots(Mutex::new(Vec::new()))), 1000, 100));
+        let (a, b) = (of(0), of(1));
+        let on = |s: &Arc<Sched>, n: usize| (0..n).map(|_| {
+            let id = s.register(0);
+            take(s, id);
+            id
+        }).collect::<Vec<_>>();
+        let (pa, pb) = (on(&a, 8), on(&b, 13));
+        // b keeps the domains from 7 on
+        for &id in &pb[..6] {
+            b.leave(id, || {});
+        }
+        let p = pa[7];
+        a.leave_for(p, true);
+        let c = (0..15).find(|&c| a.lock().ctx[c as usize] == Ctx::Held { prog: p }).unwrap();
+        a.give_back(p, c);
+        let m = a.take_out(p).unwrap();
+        // a has 1 to 7, b 7 to 13: 14 is left
+        assert!(Sched::put_in(vec![(&a, 1, None), (&b, 1, None)], p, &m));
+        assert_eq!((a.dom(p), b.dom(p)), (Some(14), Some(14)));
+        on(&b, 1);
+        let q = pa[6];
+        a.leave_for(q, true);
+        let c = (0..15).find(|&c| a.lock().ctx[c as usize] == Ctx::Held { prog: q }).unwrap();
+        a.give_back(q, c);
+        let m = a.take_out(q).unwrap();
+        // 1 to 6 and 14 on a, and on b 1 and 7 to 14: 15 is left, then none
+        assert!(Sched::put_in(vec![(&a, 1, None), (&b, 1, None)], q, &m));
+        assert_eq!((a.dom(q), b.dom(q)), (Some(15), Some(15)));
     }
 
     #[test]

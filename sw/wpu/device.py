@@ -54,7 +54,7 @@ G = dict(ID=0x000, VERSION=0x004, NCTX=0x008, BUILD=0x00C, CODE_MAX=0x010, STACK
          PORT_BASE=0x074, SWAIT=0x078, NKW=0x07C, KW=0x080,
          SLOTS=0x0C0, SLOT_LEN=0x0C4, SLOT_PAD=0x0C8, SCHED_N=0x0CC, SCHED0=0x0D0,
          SCHED1=0x0D4, SLOT_AT_LO=0x0D8, SLOT_AT_HI=0x0DC, SLOT_LATE=0x0E0, SW_MAX=0x0E4,
-         PORT_DOM=0x0E8, ENGINE=0x0EC, CALLS=0x0F0, FEATURES=0x0F4)
+         PORT_DOM=0x0E8, ENGINE=0x0EC, CALLS=0x0F0, FEATURES=0x0F4, XLINK=0x0F8)
 # SLOTS... (VERSION 11, D-089): SLOTS [0] on, read [1] a domain runs, [7:4] the slot's
 # domain, [11:8] its index; SLOT_LEN and SLOT_PAD in cycles; SCHED_N slots a round and
 # SCHED0/1 their domains, 4 bits each; SLOT_AT the cycle the slot's grid started;
@@ -73,7 +73,7 @@ R = dict(CTX=0x00, STATE=0x08, TRAP=0x0C, TRAP_PC=0x10, CMD=0x14, CTRL=0x18, ENT
          STOP_HI=0xAC, CODE_BASE=0xC0, STACK_BASE=0xC4, CSTACK_BASE=0xC8,
          GLOBALS_BASE=0xCC, TABLE_BASE=0xD0, MEM_BASE=0xD4, DEBUG=0xD8, DBG=0xDC, GEN=0xE0,
          WAIT_PA=0xB0, WAIT_INFO=0xB4, HC=0xB8, GROW=0xBC, DOM=0xE4, FILL_LEFT=0xE8, IMG=0xEC,
-         GATES=0xF0, LINK=0xF4)
+         GATES=0xF0, LINK=0xF4, GROUP=0xF8)
 CMD_INVOKE, CMD_RESUME, CMD_HALT, CMD_FILL, CMD_WAKE, CMD_PARK = 1, 2, 3, 4, 5, 6
 CMD_SAVE, CMD_LOAD = 7, 8                # the save engine (VERSION 12, D-093)
 # calls the core makes itself (VERSION 13, D-105): a context's GATES gates follow its table,
@@ -89,7 +89,7 @@ CTRL_STEP, CTRL_FUEL, CTRL_STOP, CTRL_YIELD = 1, 2, 4, 8
 DBG_NAMES = {1: "BRK", 2: "STEP", 3: "STOP", 4: "HALT", 5: "BREAKPOINT", 6: "WATCHPOINT",
              7: "ENTRY"}
 CORE_ID = 0x57505531
-VERSION = 15
+VERSION = 16
 IC_SPREAD = 64 << 10      # carve(): spread code bases over an instruction cache this size
 
 CAPS = ("CODE_MAX", "STACK_MAX", "CSTACK_MAX", "GLOBALS_MAX", "TABLE_MAX", "MEM_MAX")

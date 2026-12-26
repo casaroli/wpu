@@ -68,7 +68,7 @@ for {set i 0} {$i < $cores} {incr i} {
     if {$cores > 1} {
         set_property -dict [list CONFIG.NCTX 2 CONFIG.STACK_AW 13 CONFIG.CSTACK_AW 10 \
             CONFIG.GLOBALS_AW 9 CONFIG.TABLE_AW 11 CONFIG.CACHE_AW 9 CONFIG.IC_AW 9 \
-            CONFIG.NBP 1 CONFIG.NWP 1 CONFIG.NKW 4] $wpu
+            CONFIG.NBP 1 CONFIG.NWP 1 CONFIG.NKW 4 CONFIG.LINK 1 CONFIG.LK_ID $i] $wpu
     }
     apply_bd_automation -rule xilinx.com:bd_rule:axi4 -config [list \
         Clk_master "/zynq_ps/pl_clk0 ($mhz MHz)" \
@@ -89,6 +89,12 @@ for {set i 0} {$i < $cores} {incr i} {
             connect_bd_net [get_bd_pins zynq_ps/pl_clk0] [get_bd_pins zynq_ps/$pin]
         }
     }
+}
+
+# The link between the two (D-114, docs/r4.md section 9)
+if {$cores > 1} {
+    connect_bd_net [get_bd_pins wpu_0/o_link] [get_bd_pins wpu_1/i_link]
+    connect_bd_net [get_bd_pins wpu_1/o_link] [get_bd_pins wpu_0/i_link]
 }
 
 # The stop interrupt (D-069): PL-PS IRQ0 bit 0, GIC SPI 89 (interrupt 121). Two cores share
